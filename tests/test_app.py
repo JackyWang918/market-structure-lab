@@ -2,6 +2,7 @@ import json
 import sys
 from datetime import timedelta
 
+import pytest
 from streamlit.testing.v1 import AppTest
 
 from zec_replay import deepseek
@@ -65,7 +66,8 @@ def test_earlier_bars_remain_available_in_full_cache_mode(tmp_path, monkeypatch)
     assert page.select_slider(key="cursor").value == 5
 
 
-def test_deepseek_review_is_on_demand_and_reused_only_for_the_same_window(tmp_path, monkeypatch):
+@pytest.mark.parametrize("highlight", ["收盘站上前段最高价。", ""])
+def test_deepseek_review_is_on_demand_and_reused_only_for_the_same_window(tmp_path, monkeypatch, highlight):
     candles = from_closes((100,) * 72 + (102, 105))
     path = tmp_path / "local.csv"
     write_csv(path, candles)
@@ -75,7 +77,7 @@ def test_deepseek_review_is_on_demand_and_reused_only_for_the_same_window(tmp_pa
 
     def review(config, payload):
         submitted.append(json.loads(payload))
-        return deepseek.Review("测试解读", "收盘站上前段最高价。")
+        return deepseek.Review("测试解读", highlight)
 
     monkeypatch.setattr(deepseek, "request_review", review)
     page = AppTest.from_file(PROJECT_DIR / "app.py").run()
@@ -86,6 +88,8 @@ def test_deepseek_review_is_on_demand_and_reused_only_for_the_same_window(tmp_pa
     assert not page.exception
     assert len(submitted) == 1
     assert any(node.value == "测试解读" for node in page.text)
+    assert any(node.value == "**当前结构**" for node in page.markdown)
+    assert any(node.value == "**值得注意**" for node in page.markdown) == bool(highlight)
     assert len(submitted[0]["K线"]) == CHART_BARS
     assert submitted[0]["回放截止"] == deepseek.candle_time(candles[-1])
 

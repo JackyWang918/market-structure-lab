@@ -130,8 +130,11 @@ def show_description(candles: tuple[Candle, ...], description: WindowDescription
     breakouts = check_reference_range(candles)
     review = show_ai_review(candles, breakouts)
     if review:
-        st.text(review.headline)
-        st.text(review.body)
+        st.markdown("**当前结构**")
+        st.text(review.structure)
+        if review.highlight:
+            st.markdown("**值得注意**")
+            st.text(review.highlight)
     else:
         if description.direction is not None:
             heading = description.direction.value

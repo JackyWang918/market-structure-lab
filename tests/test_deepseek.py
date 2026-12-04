@@ -30,7 +30,7 @@ def test_lower_boundary_touch_without_close_below_is_intrabar_only():
 
 
 def test_deepseek_sends_only_the_given_market_window_and_returns_the_final_review(monkeypatch):
-    candles = from_closes((100,) * 70 + (102, 105, 500))
+    candles = from_closes((100,) * 70 + (107, 105, 500))
     window = candles[:72]
 
     def send(request, timeout):
@@ -39,12 +39,15 @@ def test_deepseek_sends_only_the_given_market_window_and_returns_the_final_revie
         body = json.loads(request.data)
         assert body["model"] == "deepseek-flash"
         assert body["response_format"] == {"type": "json_object"}
+        assert body["thinking"] == {"type": "disabled"}
         market = json.loads(body["messages"][-1]["content"])
         assert len(market["K线"]) == 72
         assert market["回放截止"] == deepseek.candle_time(window[-1])
         assert market["K线"][-1][4] == 105
+        assert market["窗口最高"] == {"时间": deepseek.candle_time(window[-2]), "价格": 108}
+        assert market["当前K线"]["高"] == 106
         assert market["前段高低位核对"][0]["前段参考价"] == 101
-        content = json.dumps({"headline": "突破前高", "body": "收盘已经站上 101。"})
+        content = json.dumps({"structure": "突破前高", "highlight": "收盘已经站上 101。"})
         response = {"choices": [{"finish_reason": "stop", "message": {"content": content}}]}
         return io.BytesIO(json.dumps(response).encode())
 
@@ -52,6 +55,20 @@ def test_deepseek_sends_only_the_given_market_window_and_returns_the_final_revie
     market = deepseek.market_payload(window, check_reference_range(window))
     review = deepseek.request_review(deepseek.DeepSeekConfig("test-credential"), market)
     assert review == deepseek.Review("突破前高", "收盘已经站上 101。")
+
+
+@pytest.mark.parametrize("highlight", ["", None, "   \n"])
+def test_deepseek_accepts_structure_without_a_highlight(highlight, monkeypatch):
+    content = json.dumps({"structure": "窄幅震荡", "highlight": highlight})
+    response = {"choices": [{"finish_reason": "stop", "message": {"content": content}}]}
+    monkeypatch.setattr(deepseek, "urlopen", lambda request, timeout: io.BytesIO(json.dumps(response).encode()))
+    assert deepseek.request_review(deepseek.DeepSeekConfig("test-credential"), "{}") == deepseek.Review("窄幅震荡")
+
+
+def test_verbose_highlight_is_reduced_to_a_complete_sentence_when_possible():
+    first = "反弹后仍守住刚刚突破的价位，最后两根 K 线收盘都在这一参考价上方。"
+    result = deepseek.compact_line(first + "复盘内容不需要逐条列出每一根收盘的价格。" * 5, 60)
+    assert result == first
 
 
 def test_blank_key_and_authentication_error_do_not_expose_credentials(monkeypatch):
