@@ -1,25 +1,28 @@
 import csv
 import json
 import math
+from bisect import bisect_right
 from calendar import monthrange
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from threading import Lock
 from time import sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
 from .config import (
-    BAR_DURATION, BINANCE_URL, HISTORY_MONTHS, INTERVAL, PAGE_LIMIT,
-    REQUEST_ATTEMPTS, REQUEST_TIMEOUT, SYMBOL,
+    BAR_DURATION, BINANCE_URL, CHART_BARS, DAILY_CONTEXT_BARS, DISPLAY_ZONE, HISTORY_MONTHS, INTERVAL, PAGE_LIMIT,
+    REPLAY_MONTHS, REQUEST_ATTEMPTS, REQUEST_TIMEOUT, SYMBOL,
 )
 
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 MILLISECOND = timedelta(milliseconds=1)
 CSV_FIELDS = ("open_time", "close_time", "open", "high", "low", "close", "volume")
+MARKET_REFRESH_LOCK = Lock()
 
 
 class DataError(RuntimeError):
@@ -35,6 +38,34 @@ class Candle:
     low: float
     close: float
     volume: float
+
+
+def replay_start(candles: tuple[Candle, ...]) -> int:
+    boundary = subtract_months(candles[-1].close_time.astimezone(DISPLAY_ZONE), REPLAY_MONTHS)
+    return bisect_right(candles, boundary, key=lambda candle: candle.close_time)
+
+
+def replay_window(candles: tuple[Candle, ...], cursor: int) -> tuple[Candle, ...]:
+    end = cursor + 1
+    return candles[max(0, end - CHART_BARS):end]
+
+
+def completed_daily_window(candles: tuple[Candle, ...], cursor: int) -> tuple[Candle, ...]:
+    """Aggregate complete UTC days from the normalized bars at or before the cursor."""
+    as_of = candles[cursor].close_time.astimezone(UTC)
+    boundary = as_of.replace(hour=0, minute=0, second=0, microsecond=0)
+    end = bisect_right(candles, boundary, hi=cursor + 1, key=lambda candle: candle.close_time)
+    bars_per_day = timedelta(days=1) // BAR_DURATION
+    day_count = min(DAILY_CONTEXT_BARS, end // bars_per_day)
+    daily = []
+    for start in range(end - day_count * bars_per_day, end, bars_per_day):
+        day = candles[start:start + bars_per_day]
+        first, last = day[0], day[-1]
+        daily.append(Candle(
+            first.open_time, last.close_time, first.open, max(bar.high for bar in day),
+            min(bar.low for bar in day), last.close, sum(bar.volume for bar in day),
+        ))
+    return tuple(daily)
 
 
 def normalize(candles: Iterable[Candle], as_of: datetime) -> tuple[Candle, ...]:
@@ -130,15 +161,7 @@ def request_json(endpoint: str, **params):
             sleep(2 ** (attempt - 1))
 
 
-def fetch_history() -> tuple[Candle, ...]:
-    server = request_json("/fapi/v1/time")
-    try:
-        as_of = EPOCH + int(server["serverTime"]) * MILLISECOND
-    except (KeyError, TypeError, ValueError, OverflowError) as exc:
-        raise DataError(f"币安服务器时间响应无效：{server!r}") from exc
-
-    cutoff = as_of - (as_of - EPOCH) % BAR_DURATION
-    start = subtract_months(cutoff, HISTORY_MONTHS)
+def _download_range(start: datetime, cutoff: datetime) -> list[Candle]:
     candles = []
     cursor = start
     while cursor < cutoff:
@@ -159,6 +182,28 @@ def fetch_history() -> tuple[Candle, ...]:
             except (IndexError, KeyError, TypeError, ValueError, OverflowError) as exc:
                 raise DataError(f"币安 K 线记录无法解析（分页起点 {cursor.isoformat()}）：{row!r}") from exc
         cursor = page_end
+    return candles
+
+
+def fetch_history(cached: tuple[Candle, ...] = ()) -> tuple[Candle, ...]:
+    server = request_json("/fapi/v1/time")
+    try:
+        as_of = EPOCH + int(server["serverTime"]) * MILLISECOND
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise DataError(f"币安服务器时间响应无效：{server!r}") from exc
+
+    cutoff = as_of - (as_of - EPOCH) % BAR_DURATION
+    if cached and cached[-1].close_time > cutoff:
+        return cached
+
+    start = subtract_months(cutoff, HISTORY_MONTHS)
+    retained = [candle for candle in cached if candle.open_time >= start]
+    if retained:
+        candles = _download_range(start, retained[0].open_time)
+        candles.extend(retained)
+        candles.extend(_download_range(retained[-1].close_time, cutoff))
+    else:
+        candles = _download_range(start, cutoff)
 
     if not candles:
         raise DataError(f"币安未返回 {SYMBOL} {INTERVAL} 的已收盘 K 线：{start.isoformat()} 至 {cutoff.isoformat()}")
@@ -169,3 +214,16 @@ def fetch_history() -> tuple[Candle, ...]:
             f"实际 {ordered[0].open_time.isoformat()} 至 {ordered[-1].close_time.isoformat()}"
         )
     return ordered
+
+
+def refresh_market_cache(path: Path) -> tuple[Candle, ...]:
+    with MARKET_REFRESH_LOCK:
+        try:
+            cached = read_csv(path)
+        except DataError:
+            cached = ()
+
+        updated = fetch_history(cached)
+        if updated != cached:
+            write_csv(path, updated)
+    return updated

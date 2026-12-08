@@ -2,6 +2,8 @@
 __pycache__/
 .pytest_cache/
 /data/*.csv
+/data/deepseek_reviews/
+/data/*simulation.sqlite3*
 .env
 .env.*
 !.env.example

@@ -93,7 +93,7 @@ def describe_leg(closes: Sequence[float], start: int, end: int, typical_range: f
 
 
 def describe_price_action(candles: Sequence[Candle]) -> WindowDescription:
-    """Describe only the candles being drawn in the current replay window."""
+    """Describe price action using only the supplied candle window."""
     highest = max(candles, key=lambda candle: candle.high)
     lowest = min(candles, key=lambda candle: candle.low)
     if len(candles) == 1:

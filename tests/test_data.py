@@ -24,9 +24,24 @@ def test_gap_is_reported(tmp_path):
         data.read_csv(path)
 
 
+def test_daily_window_uses_only_complete_utc_days_at_the_cursor():
+    bars_per_day = timedelta(days=1) // data.BAR_DURATION
+    bars = from_closes((500,) * bars_per_day + (100,) * bars_per_day + (900,) * bars_per_day)[1:]
+    second_day_close = 2 * bars_per_day - 2
+    assert data.completed_daily_window(bars, second_day_close - 1) == ()
+
+    (day,) = data.completed_daily_window(bars, second_day_close)
+    assert day.open_time == datetime(2025, 1, 2, tzinfo=UTC)
+    assert day.close_time == datetime(2025, 1, 3, tzinfo=UTC)
+    assert (day.high, day.low, day.close) == (101, 99, 100)
+    assert data.completed_daily_window(bars, second_day_close + 1) == (day,)
+    assert data.completed_daily_window(bars, second_day_close + bars_per_day - 1) == (day,)
+    assert data.completed_daily_window(bars, second_day_close + bars_per_day)[-1].close == 900
+
+
 def test_rest_download_uses_calendar_months_and_closed_bounded_pages(monkeypatch):
     cutoff = datetime(2026, 8, 31, 12, tzinfo=UTC)
-    start = datetime(2026, 2, 28, 12, tzinfo=UTC)
+    start = datetime(2025, 8, 31, 12, tzinfo=UTC)
     period = data.BAR_DURATION // data.MILLISECOND
     calls = []
 
@@ -65,3 +80,68 @@ def test_request_retries_then_reports_endpoint_and_reason(monkeypatch):
     with pytest.raises(data.DataError, match=r"尝试 3 次.*fapi/v1/time.*test timeout"):
         data.request_json("/fapi/v1/time")
     assert len(calls) == data.REQUEST_ATTEMPTS
+
+
+def test_refresh_downloads_only_missing_closed_bars_and_can_be_repeated(tmp_path, monkeypatch):
+    path = tmp_path / "market.csv"
+    start = datetime(2025, 1, 1, tzinfo=UTC)
+    previous_close = datetime(2026, 1, 1, tzinfo=UTC)
+    count = (previous_close - start) // data.BAR_DURATION
+    cached = from_closes((100,) * count)
+    data.write_csv(path, cached)
+    stamp = (previous_close - data.EPOCH) // data.MILLISECOND
+    period = data.BAR_DURATION // data.MILLISECOND
+    calls = []
+
+    def fake_request(endpoint, **params):
+        if endpoint == "/fapi/v1/time":
+            return {"serverTime": stamp + period + 100}
+        calls.append(params)
+        assert params["startTime"] == stamp and params["endTime"] == stamp + period - 1
+        return [[stamp, "100", "102", "99", "101", "100", stamp + period - 1]]
+
+    monkeypatch.setattr(data, "request_json", fake_request)
+    updated = data.refresh_market_cache(path)
+    assert updated[:-1] == cached[1:]
+    assert updated[-1].close_time == previous_close + data.BAR_DURATION
+    assert data.read_csv(path) == data.refresh_market_cache(path) == updated
+    assert len(calls) == 1
+
+    def incomplete_request(endpoint, **params):
+        if endpoint == "/fapi/v1/time":
+            return {"serverTime": stamp + 2 * period + 100}
+        return []
+
+    monkeypatch.setattr(data, "request_json", incomplete_request)
+    with pytest.raises(data.DataError, match="数据首尾有缺口"):
+        data.refresh_market_cache(path)
+    assert data.read_csv(path) == updated
+
+
+def test_refresh_backfills_short_cache_even_at_current_cutoff(tmp_path, monkeypatch):
+    path = tmp_path / "market.csv"
+    cutoff = datetime(2026, 1, 1, tzinfo=UTC)
+    start = datetime(2025, 1, 1, tzinfo=UTC)
+    count = (cutoff - start) // data.BAR_DURATION
+    cached = from_closes((100,) * count)[-48:]
+    data.write_csv(path, cached)
+    cutoff_ms = (cutoff - data.EPOCH) // data.MILLISECOND
+    period = data.BAR_DURATION // data.MILLISECOND
+    first_cached_ms = (cached[0].open_time - data.EPOCH) // data.MILLISECOND
+    calls = []
+
+    def fake_request(endpoint, **params):
+        if endpoint == "/fapi/v1/time":
+            return {"serverTime": cutoff_ms + 100}
+        calls.append(params)
+        assert params["endTime"] < first_cached_ms
+        return [[stamp, "99", "100", "98", "99", "100", stamp + period - 1]
+                for stamp in range(params["startTime"], params["endTime"] + 1, period)]
+
+    monkeypatch.setattr(data, "request_json", fake_request)
+    updated = data.refresh_market_cache(path)
+    assert len(updated) == count
+    assert updated[0].open_time == start
+    assert updated[-len(cached):] == cached
+    assert data.read_csv(path) == updated
+    assert calls[-1]["endTime"] == first_cached_ms - 1

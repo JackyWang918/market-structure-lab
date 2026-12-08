@@ -1,7 +1,7 @@
 [project]
 name = "zec-structure-replay"
 version = "0.1.0"
-description = "ZEC 结构回放器"
+description = "ETH 结构回放器"
 requires-python = ">=3.12"
 dependencies = [
     "plotly>=6.0,<7",
