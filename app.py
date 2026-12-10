@@ -1,24 +1,48 @@
 import argparse
 import sqlite3
 from bisect import bisect_left
+from datetime import datetime, timedelta
+from html import escape
+from math import isfinite
 from pathlib import Path
 
 import plotly.graph_objects as go
 import streamlit as st
 
+from zec_replay.backtest import INITIAL_EQUITY, run_backtest
 from zec_replay.config import (
-    CACHE_PATH, DEMO_PATH, DISPLAY_ZONE, INTERVAL, MARKET_LABEL, RANGE_EDGE_FRACTION, REPLAY_MONTHS, SYMBOL, TITLE,
+    BAR_DURATION, CACHE_PATH, CHART_BARS, DEMO_PATH, DISPLAY_ZONE, INTERVAL, MARKET_LABEL, RANGE_EDGE_FRACTION,
+    SYMBOL, TITLE,
 )
 from zec_replay.data import (
-    Candle, DataError, completed_daily_window, read_csv, refresh_market_cache, replay_start, replay_window,
+    Candle, DataError, _download_range, completed_daily_window, normalize, read_csv, refresh_market_cache, replay_window,
 )
 from zec_replay.deepseek import (
     DeepSeekError, Position, Review, load_review, market_payload, read_config, request_review, review_key, save_review,
 )
 from zec_replay.evidence import Breakout, check_reference_range
 from zec_replay.hourly import hourly_simulation
+from zec_replay.live import POSITION_LEVERAGE, POSITION_QUANTITY, live_monitor, position_policy_issues
+from zec_replay.live_history_table import live_history_table
 from zec_replay.price_action import describe_price_action
-from zec_replay.simulator import LEDGER_PATH, Run, SimulationError, advance, create_run, list_runs, recent_decisions
+from zec_replay.scoring import DIRECTION_THRESHOLD, score_replay
+from zec_replay.simulator import (
+    LEDGER_PATH, Decision, Run, SimulationError, advance, create_run, list_runs, recent_decisions,
+)
+
+TRADE_MARKERS = {
+    "开多": ("triangle-up", "#38BFA8"),
+    "开空": ("triangle-down", "#F47F82"),
+    "平多": ("x", "#FFC66E"),
+    "平空": ("x", "#79BCFF"),
+    "反手": ("diamond", "#C79CFF"),
+}
+LIVE_SIDE_LABELS = {"LONG": "多单", "SHORT": "空单", "FLAT": "空仓"}
+LIVE_ORDER_LABELS = {
+    "FILLED": "已成交", "NEW": "已受理", "PARTIALLY_FILLED": "部分成交", "SUBMITTING": "正在提交",
+    "SKIPPED": "未发送", "UNKNOWN": "状态待核对", "REJECTED": "已拒绝", "CANCELED": "已撤销",
+    "NOT_FOUND": "未查到委托", "EXPIRED": "已过期", "EXPIRED_IN_MATCH": "已过期",
+}
 
 
 def local_time(stamp):
@@ -66,6 +90,43 @@ def make_chart(candles: tuple[Candle, ...], previous_close: float | None = None)
         ),
         yaxis=dict(side="right", title="价格"),
     )
+    return chart
+
+
+def make_simulation_chart(candles: tuple[Candle, ...], decisions: list[Decision]) -> go.Figure:
+    chart = make_chart(candles)
+    fills = {label: [] for label in TRADE_MARKERS}
+    by_open_time = {candle.open_time: candle for candle in candles}
+    for decision in reversed(decisions):
+        candle = by_open_time.get(decision.fill_time)
+        if candle is None or decision.fill_price is None:
+            continue
+        before, after = decision.holding.position, decision.after_fill.position
+        if before == Position.FLAT:
+            label = "开多" if after == Position.LONG else "开空"
+        elif after == Position.FLAT:
+            label = "平多" if before == Position.LONG else "平空"
+        else:
+            label = "反手"
+        fills[label].append((
+            # The chart labels candles by their close, even when a fill occurred at the open.
+            local_time(candle.close_time), decision.fill_price,
+            [decision.review.assessment.action, price(decision.fill_price), time_label(candle.open_time)],
+        ))
+    for label, points in fills.items():
+        if not points:
+            continue
+        x, y, details = zip(*points)
+        symbol, color = TRADE_MARKERS[label]
+        chart.add_trace(go.Scatter(
+            x=x, y=y, mode="markers", name=label, customdata=details,
+            marker=dict(symbol=symbol, color=color, size=13, line=dict(color="#121C26", width=1)),
+            hovertemplate="%{customdata[0]}<br>模拟成交价 %{customdata[1]}"
+                          "<br>成交时间 %{customdata[2]}（北京时间）<extra></extra>",
+        ))
+    if len(chart.data) > 1:
+        chart.data[0].showlegend = False
+        chart.update_layout(legend=dict(orientation="h", x=0, y=1.02, yanchor="bottom"))
     return chart
 
 
@@ -161,12 +222,40 @@ def show_daily_context(daily: tuple[Candle, ...], current_close: float) -> None:
     st.caption(f"近 {len(daily)} 根已收盘日 K · 截至 {time_label(daily[-1].close_time)}")
 
 
+def show_replay_scores(candles: tuple[Candle, ...], cursor: int) -> None:
+    indicator, structure = score_replay(candles, cursor)
+    st.subheader("收盘评分")
+    st.caption(f"两项独立评分 · ≥+{DIRECTION_THRESHOLD} 看多 · ≤−{DIRECTION_THRESHOLD} 看空 · 中间为无方向")
+    columns = st.columns(2)
+    for column, label, score in zip(columns, ("指标评分", "价格结构评分"), (indicator, structure)):
+        with column.container(border=True):
+            st.markdown(f"#### {label}")
+            if score.points is None:
+                st.markdown(f"**{score.direction}**")
+            else:
+                st.markdown(f"**{score.direction}** · {score.points:+d} 分（−{score.max_points} 至 +{score.max_points}）")
+            for item in score.items:
+                points = f" · {item.points:+d} 分" if item.points is not None else ""
+                st.markdown(f"**{item.label}{points}** · {item.reading}")
+                st.caption(item.explanation)
+
+
+def clear_replay_page() -> None:
+    st.session_state.pop("replay_page_start", None)
+
+
 def set_cursor(index: int) -> None:
+    clear_replay_page()
     st.session_state["cursor"] = index
 
 
+def set_replay_page(start: int, end: int) -> None:
+    st.session_state["replay_page_start"] = start
+    st.session_state["cursor"] = end
+
+
 def show_simulation_run(run: Run, candles: tuple[Candle, ...], ledger: Path) -> None:
-    records = recent_decisions(run, path=ledger)
+    records = recent_decisions(run, path=ledger, limit=CHART_BARS + 1)
     if not records:
         st.info("模拟从空仓开始，首根 K 线分析完成后将在这里显示。")
         return
@@ -176,12 +265,17 @@ def show_simulation_run(run: Run, candles: tuple[Candle, ...], ledger: Path) -> 
     st.markdown(f"**当前仓位 · {holding.position} {holding.size}**")
     if holding.entry_price is not None:
         st.caption(f"开仓价 {price(holding.entry_price)}")
+    if holding.entry_setup:
+        setup = holding.entry_setup
+        st.caption(f"入场结构 · {setup.kind}　收盘失效位 · {price(setup.invalidation.price)}")
     if latest.order and latest.fill_time is None:
         st.caption(f"待成交 · {latest.review.assessment.action}，读取下一根 K 线后按其开盘价记账。")
     chart, detail = st.columns([2, 1], gap="large")
     cursor = bisect_left(candles, latest.stamp, key=lambda candle: candle.close_time)
     if cursor < len(candles) and candles[cursor].close_time == latest.stamp:
-        chart.plotly_chart(make_chart(replay_window(candles, cursor)), width="stretch")
+        if cursor + 1 < len(candles) and candles[cursor + 1].open_time == latest.fill_time:
+            cursor += 1
+        chart.plotly_chart(make_simulation_chart(replay_window(candles, cursor), records), width="stretch")
     with detail:
         st.subheader("最近一次决策")
         st.caption(f"{time_label(latest.stamp)} 北京时间")
@@ -190,18 +284,71 @@ def show_simulation_run(run: Run, candles: tuple[Candle, ...], ledger: Path) -> 
         for reference in latest.review.assessment.references:
             st.caption(f"{reference.time} · {reference.field} {price(reference.price)}")
     st.subheader("模拟记录")
-    st.dataframe([
-        {
+    rows = []
+    for item in records[:CHART_BARS]:
+        assessment = item.review.assessment
+        after_fill = item.after_fill
+        action = assessment.action
+        if action != assessment.action_with_entry_size:
+            action = f"{action}（依据写轻仓）"
+        rows.append({
             "决策时间": time_label(item.stamp),
             "分析前仓位": item.holding.position.value,
-            "AI 动作": item.review.assessment.action,
+            "AI 动作": action,
             "成交价": price(item.fill_price) if item.fill_price is not None else ("待成交" if item.order else "—"),
-            "成交后仓位": item.after_fill.position.value,
+            "成交后仓位": " · ".join(filter(None, (after_fill.position.value, after_fill.size))),
             "场景": item.review.structure,
-            "依据": item.review.assessment.reason,
-        }
-        for item in records
-    ], hide_index=True, width="stretch")
+            "依据": assessment.reason,
+        })
+    headers = "".join(f'<th scope="col">{escape(header)}</th>' for header in rows[0])
+    body = "".join(
+        "<tr>" + "".join(f"<td>{escape(value)}</td>" for value in row.values()) + "</tr>"
+        for row in rows
+    )
+    st.html(f"""
+        <style>
+            .simulation-records {{
+                max-height: 32rem;
+                overflow: auto;
+                border: 1px solid var(--st-border-color, #80808055);
+                border-radius: 0.5rem;
+            }}
+            .simulation-records table {{
+                width: 100%;
+                min-width: 48rem;
+                table-layout: fixed;
+                border-spacing: 0;
+                font-size: 0.875rem;
+                line-height: 1.5;
+            }}
+            .simulation-records th, .simulation-records td {{
+                box-sizing: border-box;
+                padding: 0.55rem 0.65rem;
+                text-align: left;
+                vertical-align: top;
+                border-bottom: 1px solid var(--st-border-color, #80808055);
+                white-space: normal;
+                overflow-wrap: anywhere;
+            }}
+            .simulation-records th {{
+                position: sticky;
+                top: 0;
+                background: var(--st-secondary-background-color, Canvas);
+            }}
+            .simulation-records th:first-child {{ width: 14%; }}
+            .simulation-records th:nth-child(2),
+            .simulation-records th:nth-child(4),
+            .simulation-records th:nth-child(5) {{ width: 8%; }}
+            .simulation-records th:nth-child(3) {{ width: 10%; }}
+            .simulation-records th:nth-child(6) {{ width: 18%; }}
+        </style>
+        <div class="simulation-records" role="region" aria-label="模拟记录" tabindex="0">
+            <table aria-label="模拟记录">
+                <thead><tr>{headers}</tr></thead>
+                <tbody>{body}</tbody>
+            </table>
+        </div>
+    """)
 
 
 def show_historical_simulation(default_path: Path) -> None:
@@ -213,12 +360,11 @@ def show_historical_simulation(default_path: Path) -> None:
         st.error(str(exc))
         return
 
-    first = replay_start(candles)
-    choices = range(first, len(candles))
-    example = next((index for index in choices if time_label(candles[index].close_time) == "2026-10-14 22:00"), first)
+    choices = range(len(candles))
+    example = next((index for index in choices if time_label(candles[index].close_time) == "2026-10-14 22:00"), 0)
     with st.expander("新建历史模拟", expanded=not runs):
         initial = st.selectbox(
-            "首根决策 K 线（北京时间）", choices, index=example - first,
+            "首根决策 K 线（北京时间）", choices, index=example,
             format_func=lambda index: time_label(candles[index].close_time),
         )
         if st.button("新建空仓模拟"):
@@ -276,6 +422,276 @@ def show_hourly_simulation() -> None:
         st.error(str(exc))
 
 
+@st.cache_data(max_entries=CHART_BARS)
+def live_chart_candles(cutoff: datetime) -> tuple[Candle, ...]:
+    start = cutoff - CHART_BARS * BAR_DURATION
+    candles = normalize(_download_range(start, cutoff, symbol=SYMBOL), cutoff)
+    if candles[-1].close_time != cutoff:
+        raise DataError("对应的小时收盘行情暂不可用。")
+    return candles
+
+
+def live_fill_price(order: dict) -> float | None:
+    try:
+        average = float(order.get("average_price"))
+        quantity = float(order.get("executed_quantity"))
+    except (TypeError, ValueError):
+        return None
+    return average if isfinite(average) and average > 0 and isfinite(quantity) and quantity > 0 else None
+
+
+def make_live_chart(candles: tuple[Candle, ...], records: list[tuple[str, dict]]) -> go.Figure:
+    chart = make_chart(candles)
+    fills = {name: [] for name in TRADE_MARKERS if name != "反手"}
+    visible_hours = {candle.close_time for candle in candles}
+    for hour, report in reversed(records):
+        stamp = datetime.fromisoformat(hour)
+        if stamp not in visible_hours:
+            continue
+        order = report.get("order", {})
+        average = live_fill_price(order)
+        if average is None:
+            continue
+        label = order.get("action")
+        if label == "全平":
+            positions = [item for item in report.get("positions", ()) if item["symbol"] == SYMBOL]
+            if len(positions) != 1:
+                continue
+            label = "平多" if positions[0]["side"] == "LONG" else "平空"
+        if label in fills:
+            fills[label].append((local_time(stamp), average, [
+                price(average), order["executed_quantity"], time_label(stamp),
+            ]))
+    for label, points in fills.items():
+        if not points:
+            continue
+        x, y, details = zip(*points)
+        symbol, color = TRADE_MARKERS[label]
+        chart.add_trace(go.Scatter(
+            x=x, y=y, mode="markers", name=label, customdata=details,
+            marker=dict(symbol=symbol, color=color, size=13, line=dict(color="#121C26", width=1)),
+            hovertemplate="币安成交均价 %{customdata[0]}<br>成交量 %{customdata[1]} ETH"
+                          "<br>决策时间 %{customdata[2]}（北京时间）<extra>%{fullData.name}</extra>",
+        ))
+    if len(chart.data) > 1:
+        chart.data[0].showlegend = False
+        chart.update_layout(legend=dict(orientation="h", x=0, y=1.02, yanchor="bottom"))
+    return chart
+
+
+def live_record_row(hour: str, report: dict) -> dict:
+    positions = [item for item in report.get("positions", ()) if item["symbol"] == SYMBOL]
+    result = report.get("results", {}).get(SYMBOL, {})
+    assessments = result.get("assessments", ())
+    order = report.get("order", {})
+    average = live_fill_price(order)
+    error = report.get("error") or result.get("error")
+    action = "分析中" if report.get("pending") else "分析失败" if error else " / ".join(item["action"] for item in assessments)
+    holding = " / ".join(f"{LIVE_SIDE_LABELS[item['side']]} {item['quantity']} ETH" for item in positions)
+    return {
+        "决策时间（北京时间）": time_label(datetime.fromisoformat(hour)),
+        "分析前仓位": holding or ("空仓" if "positions" in report else "—"),
+        "AI 动作": action or "—",
+        "成交均价": price(average) if average is not None else "—",
+        "委托结果": LIVE_ORDER_LABELS.get(order.get("status"), "—"),
+        "依据": error or " / ".join(item["reason"] for item in assessments) or "—",
+    }
+
+
+def select_live_record() -> None:
+    selected = st.session_state.get("live_records_table", {}).get("hour")
+    if isinstance(selected, str):
+        st.session_state["live_record_hour"] = selected
+
+
+def follow_latest_live_record() -> None:
+    st.session_state.pop("live_record_hour", None)
+
+
+def show_live_decision(report: dict, *, in_progress: bool) -> None:
+    if report.get("pending"):
+        st.info("正在获取持仓并生成分析。" if in_progress else "该小时检查未完成。")
+        return
+    if error := report.get("error"):
+        st.error(error)
+        return
+    st.caption(f"仓位快照于 {time_label(datetime.fromisoformat(report['checked']))} 获取")
+    positions = [item for item in report["positions"] if item["symbol"] == SYMBOL]
+    configuration = report.get("configuration")
+    if configuration:
+        margin = "逐仓" if configuration["margin_type"] == "ISOLATED" else "全仓"
+        st.caption(f"币安实际配置 · {margin} · {configuration['leverage']}×")
+    elif error := report.get("configuration_error"):
+        st.warning(f"保证金模式和杠杆暂不可核对。{error}")
+    else:
+        st.caption("本条历史记录按当时的退出规则生成。")
+    for issue in position_policy_issues(configuration, positions):
+        st.warning(issue)
+    if positions:
+        for item in positions:
+            st.caption(f"分析前仓位 · {LIVE_SIDE_LABELS[item['side']]} {item['quantity']} ETH · "
+                       f"入场 {price(float(item['entryPrice']))} · 标记价 {price(float(item['markPrice']))}")
+            st.caption(f"强平价 {price(float(item['liquidationPrice']))} · 未实现盈亏 {price(float(item['unRealizedProfit']))} USDT")
+    else:
+        st.caption(f"分析前仓位 · {SYMBOL} 空仓")
+    if result := report["results"].get(SYMBOL):
+        if error := result.get("error"):
+            st.warning(error)
+            return
+        for item in result["assessments"]:
+            st.markdown(f"**{LIVE_SIDE_LABELS[item['side']]} · {item['action']}**")
+            st.text(item["reason"])
+            st.text(item["condition"])
+            if ref := item["reference"]:
+                st.caption(f"K 线依据 · {ref['time']} · {ref['field']} {price(ref['price'])}")
+    if order := report.get("order"):
+        st.markdown(f"**币安委托 · {LIVE_ORDER_LABELS.get(order['status'], order['status'])}**")
+        if identifier := order.get("order_id"):
+            st.caption(f"订单号 {identifier} · 成交 {order.get('executed_quantity')} ETH · 均价 {order.get('average_price')}")
+        if message := order.get("message"):
+            st.text(message)
+
+
+@st.fragment(run_every=15)
+def show_live_monitor() -> None:
+    st.subheader("币安实盘持仓监控")
+    mode = "AI 自动开仓与全平" if live_monitor.execute_orders else "仅分析"
+    st.caption(f"{SYMBOL} 永续合约 · 每小时分析 · {mode}")
+    st.markdown(f"**仓位规则** · 逐仓 · {POSITION_LEVERAGE}× · 开仓固定 {POSITION_QUANTITY} ETH · 同时只持一边 · 退出全平")
+    running, pausing, error = live_monitor.status()
+    with st.container(horizontal=True, vertical_alignment="center"):
+        if running:
+            st.markdown("本轮结束后暂停" if pausing else "运行中 · 每小时检查一次", width="content")
+            if st.button("暂停实盘监控", disabled=pausing):
+                live_monitor.pause()
+                st.rerun()
+        elif st.button("启动实盘监控"):
+            live_monitor.start()
+            st.rerun()
+    with st.expander("密钥配置"):
+        st.write("在项目的本地 .env 填写下列配置，已有 DeepSeek Key 可继续使用。")
+        st.code("BINANCE_API_KEY=\nBINANCE_API_SECRET=\nDEEPSEEK_API_KEY=", language="dotenv")
+        st.caption(f"DeepSeek 接收 {SYMBOL} 的公开 K 线及对应仓位方向、数量、入场价、标记价和强平价。")
+    if error:
+        st.error(error)
+    try:
+        records = live_monitor.recent(limit=CHART_BARS)
+    except (OSError, sqlite3.Error) as exc:
+        st.error(f"实盘记录暂不可读。{exc}")
+        return
+    if not records:
+        st.info("首轮小时检查完成后，将在这里显示决策和成交记录。")
+        return
+
+    by_hour = dict(records)
+    latest_hour = records[0][0]
+    selected = st.session_state.get("live_record_hour", latest_hour)
+    if selected not in by_hour:
+        selected = latest_hour
+    stamp = datetime.fromisoformat(selected)
+    chart, detail = st.columns([2, 1], gap="large")
+    with chart:
+        try:
+            candles = live_chart_candles(stamp)
+        except DataError as exc:
+            st.warning(f"K 线暂不可用。{exc}")
+        else:
+            figure = make_live_chart(candles, records)
+            st.plotly_chart(figure, width="stretch", key=f"live_chart_{selected}")
+            if len(figure.data) > 1:
+                st.caption("成交标记按决策小时定位，价格取币安实际成交均价。")
+    with detail:
+        st.subheader("最近一次决策" if selected == latest_hour else "历史决策")
+        st.caption(f"{time_label(stamp)} 北京时间")
+        if "live_record_hour" in st.session_state:
+            st.button("回到最新", on_click=follow_latest_live_record)
+        show_live_decision(by_hour[selected], in_progress=running and selected == latest_hour)
+
+    st.subheader("实盘记录")
+    st.caption("点击记录，查看当时的 K 线和决策。")
+    rows = [(hour, live_record_row(hour, report)) for hour, report in records]
+    live_history_table(
+        key="live_records_table", on_hour_change=select_live_record,
+        data={"columns": list(rows[0][1]), "selected": selected,
+              "rows": [{"hour": hour, "values": list(row.values())} for hour, row in rows]},
+    )
+
+
+def show_rule_backtest(source: Path) -> None:
+    try:
+        candles = read_csv(source)
+    except DataError as exc:
+        st.error(str(exc))
+        return
+
+    st.subheader("规则回测")
+    st.caption("每根小时 K 线收盘出信号，下一根开盘模拟成交。初始资金 3,000 USDT，1 倍杠杆，普通仓 1 ETH，轻仓 1/3 ETH，单边手续费 0.05%。")
+    comparison_start = datetime(2026, 10, 31, 15, tzinfo=DISPLAY_ZONE)
+    comparison_end = datetime(2026, 11, 14, 14, tzinfo=DISPLAY_ZONE)
+    first, last = candles[0].close_time, candles[-1].close_time
+    if first <= comparison_start <= comparison_end <= last:
+        start, end = comparison_start, comparison_end
+    else:
+        start, end = max(first, last - timedelta(days=14) + timedelta(hours=1)), last
+    with st.form("rule_backtest_dates"):
+        left, right = st.columns(2)
+        start_text = left.text_input("开始时间（北京时间）", value=time_label(start), help="格式 YYYY-MM-DD HH:MM")
+        end_text = right.text_input("结束时间（北京时间）", value=time_label(end), help="格式 YYYY-MM-DD HH:MM")
+        st.form_submit_button("运行规则回测", type="primary")
+    try:
+        start = datetime.strptime(start_text.strip(), "%Y-%m-%d %H:%M").replace(tzinfo=DISPLAY_ZONE)
+        end = datetime.strptime(end_text.strip(), "%Y-%m-%d %H:%M").replace(tzinfo=DISPLAY_ZONE)
+    except ValueError:
+        st.error("时间格式为 YYYY-MM-DD HH:MM。")
+        return
+    try:
+        result = run_backtest(candles, start, end)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+
+    stamps, balances = zip(*result.equity)
+    st.caption(f"{time_label(stamps[0])} 至 {time_label(stamps[-1])} · {len(stamps):,} 根小时 K 线")
+    pnl, fees, drawdown, closed = st.columns(4)
+    pnl.metric("扣费净盈亏（USDT）", f"{result.net:+,.2f}", f"{result.net / INITIAL_EQUITY:+.2%}")
+    fees.metric("交易手续费（USDT）", f"{result.fees:,.2f}")
+    drawdown.metric("最大回撤", f"{result.drawdown_pct:.2f}%")
+    wins = sum(trade.net > 0 for trade in result.trades)
+    count = len(result.trades)
+    closed.metric("平仓笔数", f"{count:,}", f"{wins} 笔盈利" if count else None, delta_color="off")
+    if result.holding:
+        held = result.holding
+        st.caption(f"期末{held.setup.position} {held.setup.quantity:.4g} ETH · 入场价 {price(held.price)} · 浮盈亏 {result.unrealized:+.2f} USDT")
+    if result.pending:
+        st.caption("最后一根 K 线有待成交信号。")
+    if result.insufficient_margin:
+        st.caption(f"{result.insufficient_margin} 次开仓因模拟资金不足跳过。")
+    curve = go.Figure(go.Scatter(
+        x=[local_time(stamp) for stamp in stamps], y=balances, mode="lines",
+        line=dict(color="#47CEB1", width=2), hovertemplate="%{x}<br>权益 %{y:,.2f} USDT<extra></extra>",
+    ))
+    curve.add_hline(y=INITIAL_EQUITY, line_dash="dot", line_color="#708596")
+    curve.update_layout(height=300, margin=dict(l=12, r=16, t=15, b=32), yaxis_title="权益（USDT）")
+    st.plotly_chart(curve, width="stretch")
+    if result.trades:
+        st.subheader("交易明细")
+        st.dataframe([
+            {
+                "方向": trade.entry.setup.position.value,
+                "数量（ETH）": f"{trade.entry.setup.quantity:.4g}",
+                "开仓时间": time_label(trade.entry.opened),
+                "开仓价": trade.entry.price,
+                "开仓依据": trade.entry.setup.reason,
+                "失效位": trade.entry.setup.invalidation,
+                "平仓时间": time_label(trade.closed),
+                "平仓价": trade.exit_price,
+                "平仓依据": trade.reason,
+                "扣费盈亏（USDT）": round(trade.net, 2),
+            }
+            for trade in reversed(result.trades)
+        ], hide_index=True, width="stretch")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--csv", type=Path)
@@ -284,12 +700,20 @@ def main() -> None:
     st.set_page_config(page_title=TITLE, layout="wide")
     st.title(TITLE)
     st.caption(f"{SYMBOL} · {MARKET_LABEL} · {INTERVAL.upper()} ｜ 时间均为北京时间")
-    mode_index = int(st.query_params.get("view") == "simulation")
-    if st.radio("工作区", ("行情回放", "AI 自动模拟"), index=mode_index, horizontal=True) == "AI 自动模拟":
-        if st.radio("模拟方式", ("历史模拟", "小时自动模拟"), horizontal=True) == "历史模拟":
+    mode_index = {"simulation": 1, "live": 2}.get(st.query_params.get("view"), 0)
+    workspace = st.radio("工作区", ("行情回放", "AI 自动模拟", "实盘监控"), index=mode_index, horizontal=True)
+    if workspace == "实盘监控":
+        show_live_monitor()
+        return
+    if workspace == "AI 自动模拟":
+        modes = ("历史模拟", "小时自动模拟", "规则回测")
+        selected = st.radio("模拟方式", modes, index=2 if st.query_params.get("mode") == "rules" else 0, horizontal=True)
+        if selected == "历史模拟":
             show_historical_simulation(args.csv or default_path)
-        else:
+        elif selected == "小时自动模拟":
             show_hourly_simulation()
+        else:
+            show_rule_backtest(args.csv or default_path)
         return
 
     market_source = (SYMBOL, INTERVAL)
@@ -320,32 +744,31 @@ def main() -> None:
 
     if path.resolve() == DEMO_PATH:
         st.warning("当前显示构造的演示数据。")
-    replay_warmup = st.toggle("回放更早的缓存", key="replay_warmup")
-    range_label = "回放全部缓存" if replay_warmup else f"回放最近 {REPLAY_MONTHS} 个月"
-    st.caption(f"缓存 {len(candles):,} 根 · 截止 {time_label(candles[-1].close_time)} · {range_label}")
-    first = 0 if replay_warmup else replay_start(candles)
     last = len(candles) - 1
+    st.caption(f"全部缓存 {len(candles):,} 根 · {time_label(candles[0].close_time)} 至 {time_label(candles[last].close_time)}")
     identity = (path.resolve(), candles[0].open_time, candles[-1].close_time)
     if st.session_state.get("dataset") != identity or "cursor" not in st.session_state:
         st.session_state["dataset"] = identity
         set_cursor(last)
-    elif st.session_state["cursor"] < first:
-        set_cursor(first)
 
-    before, slider, after = st.columns([1, 8, 1], vertical_alignment="bottom")
-    before.button("上一根", disabled=st.session_state["cursor"] == first,
-                  on_click=set_cursor, args=(st.session_state["cursor"] - 1,), width="stretch")
-    after.button("下一根", disabled=st.session_state["cursor"] == last,
-                 on_click=set_cursor, args=(st.session_state["cursor"] + 1,), width="stretch")
-    if first == last:
-        current = first
-        slider.write(f"回放收盘时间 · {time_label(candles[first].close_time)}")
+    cursor = st.session_state["cursor"]
+    view_start = st.session_state.get("replay_page_start", max(0, cursor + 1 - CHART_BARS))
+    previous_page, before, slider, after, next_page = st.columns([1, 1, 7, 1, 1], vertical_alignment="bottom")
+    previous_page.button("上一页", disabled=view_start == 0, on_click=set_replay_page,
+                         args=(max(0, view_start - CHART_BARS), view_start - 1), width="stretch")
+    before.button("上一根", disabled=cursor == 0, on_click=set_cursor, args=(cursor - 1,), width="stretch")
+    after.button("下一根", disabled=cursor == last, on_click=set_cursor, args=(cursor + 1,), width="stretch")
+    next_page.button("下一页", disabled=cursor == last, on_click=set_replay_page,
+                     args=(cursor + 1, min(last, cursor + CHART_BARS)), width="stretch")
+    if last == 0:
+        current = 0
+        slider.write(f"回放收盘时间 · {time_label(candles[0].close_time)}")
     else:
-        current = slider.select_slider("回放收盘时间（北京时间）", options=range(first, last + 1), key="cursor",
-                                       format_func=lambda index: time_label(candles[index].close_time))
+        current = slider.select_slider("回放收盘时间（北京时间）", options=range(len(candles)), key="cursor",
+                                       format_func=lambda index: time_label(candles[index].close_time),
+                                       on_change=clear_replay_page)
 
-    view = replay_window(candles, current)
-    view_start = current + 1 - len(view)
+    view = candles[view_start:current + 1]
     chart, details = st.columns([2, 1], gap="large")
     with chart:
         candle = view[-1]
@@ -359,11 +782,12 @@ def main() -> None:
             st.markdown(f"振幅 **{amplitude}**", width="content")
         previous_view_close = candles[view_start - 1].close if view_start else None
         st.plotly_chart(make_chart(view, previous_view_close), width="stretch")
-        st.caption(f"图中显示最近 {len(view)} 根 K 线。悬停可查看收盘时间和行情数据。")
+        st.caption(f"本页 {len(view)} 根 K 线 · {time_label(view[0].close_time)} 至 {time_label(candle.close_time)}")
     with details:
         daily = completed_daily_window(candles, current)
         show_daily_context(daily, view[-1].close)
         show_description(view, daily)
+    show_replay_scores(candles, current)
 
 
 if __name__ == "__main__":

@@ -1,11 +1,12 @@
 import json
 import sys
 from datetime import timedelta
+from html import escape
 
 import pytest
 from streamlit.testing.v1 import AppTest
 
-from zec_replay import config, data, deepseek, simulator
+from zec_replay import config, data, deepseek, live, simulator
 from zec_replay.config import BAR_DURATION, CHART_BARS, PROJECT_DIR
 from zec_replay.data import read_csv, replay_window, write_csv
 from zec_replay.demo import from_closes
@@ -62,20 +63,20 @@ def test_description_and_chart_use_the_same_window_ending_at_the_cursor(tmp_path
     assert {"涨跌幅 **-93.33%**", "振幅 **0.67%**"}.issubset(node.value for node in page.markdown)
 
 
-def test_earlier_bars_remain_available_in_full_cache_mode(tmp_path, monkeypatch):
+def test_replay_and_historical_simulation_include_earliest_cached_bar(tmp_path, monkeypatch):
     # The demo begins on January 1, and January plus February 2025 span 59 days.
     window_bars = timedelta(days=59) // BAR_DURATION
     candles = from_closes((100,) * (window_bars + 5))
     path = tmp_path / "local.csv"
     write_csv(path, candles)
     monkeypatch.setattr(sys, "argv", ["app.py", "--csv", str(path)])
+    monkeypatch.setattr(simulator, "LEDGER_PATH", tmp_path / "simulation.sqlite3")
     page = AppTest.from_file(PROJECT_DIR / "app.py").run()
     assert not page.exception
-    assert not page.toggle(key="replay_warmup").value
-    assert any("回放最近 2 个月" in node.value for node in page.caption)
+    assert any(f"全部缓存 {len(candles):,} 根" in node.value for node in page.caption)
+    assert page.select_slider(key="cursor").value == len(candles) - 1
     assert {"涨跌幅 **0.00%**", "振幅 **2.00%**"}.issubset(node.value for node in page.markdown)
 
-    page.toggle(key="replay_warmup").set_value(True).run()
     page.select_slider(key="cursor").set_value(0).run()
     assert not page.exception
     assert {metric.label: metric.value for metric in page.metric} == {"窗口最高": "101", "窗口最低": "99"}
@@ -83,10 +84,115 @@ def test_earlier_bars_remain_available_in_full_cache_mode(tmp_path, monkeypatch)
     assert {"涨跌幅 **—**", "振幅 **—**"}.issubset(node.value for node in page.markdown)
     spec = json.loads(page.get("plotly_chart")[0].proto.spec)
     assert spec["data"][0]["hovertext"] == ["成交量 80<br>涨跌幅 —<br>振幅 —"]
+    assert next(button for button in page.button if button.label == "上一根").disabled
 
-    page.toggle(key="replay_warmup").set_value(False).run()
+    page.radio[0].set_value("AI 自动模拟").run()
     assert not page.exception
-    assert page.select_slider(key="cursor").value == 5
+    start = next(node for node in page.selectbox if node.label == "首根决策 K 线（北京时间）")
+    assert len(start.options) == len(candles)
+    assert start.options[0] == "2025-01-01 09:00"
+
+
+def test_replay_page_buttons_use_adjacent_non_overlapping_windows(tmp_path, monkeypatch):
+    candles = from_closes((100,) * (2 * CHART_BARS + 10))
+    path = tmp_path / "local.csv"
+    write_csv(path, candles)
+    monkeypatch.setattr(sys, "argv", ["app.py", "--csv", str(path)])
+    page = AppTest.from_file(PROJECT_DIR / "app.py").run()
+    slider = page.select_slider(key="cursor")
+    labels = [option.replace(" ", "T") + ":00" for option in slider.options]
+
+    def shown():
+        assert not page.exception
+        return json.loads(page.get("plotly_chart")[0].proto.spec)["data"][0]["x"]
+
+    def click(label):
+        next(button for button in page.button if button.label == label).click().run()
+
+    slider.set_value(CHART_BARS - 1).run()
+    assert shown() == labels[:CHART_BARS]
+    click("下一页")
+    assert shown() == labels[CHART_BARS:2 * CHART_BARS]
+    click("下一页")
+    assert shown() == labels[2 * CHART_BARS:]
+    assert next(button for button in page.button if button.label == "下一页").disabled
+    click("上一页")
+    assert shown() == labels[CHART_BARS:2 * CHART_BARS]
+
+    page.select_slider(key="cursor").set_value(CHART_BARS + 6).run()
+    assert shown() == labels[7:CHART_BARS + 7]
+    click("上一页")
+    assert shown() == labels[:7]
+    assert next(button for button in page.button if button.label == "上一页").disabled
+    click("下一页")
+    assert shown() == labels[7:CHART_BARS + 7]
+
+
+def test_replay_scores_follow_the_cursor_and_ignore_the_chart_page_length(tmp_path, monkeypatch):
+    candles = from_closes(200 + index ** 2 / 100 for index in range(145))
+    path = tmp_path / "local.csv"
+    write_csv(path, candles)
+    monkeypatch.setattr(sys, "argv", ["app.py", "--csv", str(path)])
+    page = AppTest.from_file(PROJECT_DIR / "app.py").run()
+
+    def shown_scores():
+        assert not page.exception
+        return [node.value for node in page.markdown if node.value.startswith("**看多**")]
+
+    latest_scores = ["**看多** · +4 分（−4 至 +4）", "**看多** · +2 分（−4 至 +4）"]
+    assert shown_scores() == latest_scores
+    page.select_slider(key="cursor").set_value(143).run()
+    next(button for button in page.button if button.label == "下一页").click().run()
+    assert json.loads(page.get("plotly_chart")[0].proto.spec)["data"][0]["close"] == [candles[-1].close]
+    assert shown_scores() == latest_scores
+    page.select_slider(key="cursor").set_value(0).run()
+    assert not page.exception
+    assert sum(node.value == "**历史不足**" for node in page.markdown) == 2
+
+
+def test_live_history_links_decision_and_chart_with_actual_fills_only(monkeypatch):
+    candles = from_closes((100, 103, 105, 107))
+    original = [{"symbol": "ETHUSDT", "side": "LONG", "quantity": "0.100", "entryPrice": "103",
+                 "markPrice": "105", "liquidationPrice": "90", "unRealizedProfit": "0.2"}]
+    records = []
+    for index, action in enumerate(("开多", "继续观察", "全平"), start=1):
+        hour = candles[index].close_time.isoformat()
+        status = ("FILLED", "REJECTED", "FILLED")[index - 1]
+        records.insert(0, (hour, {
+            "checked": hour, "positions": original if index > 1 else [],
+            "results": {"ETHUSDT": {"assessments": [{"side": "LONG" if index > 1 else "FLAT", "action": action,
+                                                    "reason": f"reason-{index}", "condition": "condition",
+                                                    "reference": None}]}},
+            "order": {"action": action, "status": status, "executed_quantity": "0.1" if status == "FILLED" else "0",
+                      "average_price": str(candles[index].close)},
+        }))
+    monkeypatch.setattr(live.live_monitor, "recent", lambda limit: records)
+    monkeypatch.setattr(live.live_monitor, "status", lambda: (True, False, None))
+    monkeypatch.setattr(data, "_download_range", lambda start, end, *, symbol: candles)
+    monkeypatch.setattr(sys, "argv", ["app.py"])
+    page = AppTest.from_file(PROJECT_DIR / "app.py")
+    page.query_params["view"] = "live"
+    page.run()
+    assert not page.exception
+    assert not page.selectbox
+    table = json.loads(page.get("bidi_component")[0].proto.json)
+    action_column = table["columns"].index("AI 动作")
+    assert [item["values"][action_column] for item in table["rows"]] == ["全平", "继续观察", "开多"]
+    assert any(node.value == "reason-3" for node in page.text)
+
+    def traces():
+        return json.loads(page.get("plotly_chart")[0].proto.spec)["data"]
+
+    assert [(item["name"], item["y"]) for item in traces()[1:]] == [("开多", [103.0]), ("平多", [107.0])]
+    page.session_state["live_record_hour"] = records[1][0]
+    page.run()
+    assert not page.exception
+    assert any(node.value == "历史决策" for node in page.subheader)
+    assert any(node.value == "reason-2" for node in page.text)
+    assert traces()[0]["close"] == [100, 103, 105]
+    assert [item["name"] for item in traces()[1:]] == ["开多"]
+    next(button for button in page.button if button.label == "回到最新").click().run()
+    assert any(node.value == "reason-3" for node in page.text)
 
 
 def test_daily_context_tracks_hourly_price_but_waits_for_the_daily_close(tmp_path, monkeypatch):
@@ -254,22 +360,32 @@ def test_simulated_position_changes_the_ai_request_and_review_cache(tmp_path, mo
 
 
 def test_automatic_replay_advances_and_carries_positions_without_a_manual_selector(tmp_path, monkeypatch):
-    candles = from_closes((100, 95, 103))
+    candles = from_closes((100, 95, 103, 105, 101))
     path = tmp_path / "local.csv"
     write_csv(path, candles)
     monkeypatch.setattr(sys, "argv", ["app.py", "--csv", str(path)])
     monkeypatch.setattr(simulator, "LEDGER_PATH", tmp_path / "simulation.sqlite3")
     monkeypatch.setattr(deepseek, "read_config", lambda: deepseek.DeepSeekConfig("test-key"))
-    actions = iter(("开空", "平空后轻仓开多", "持有多单"))
+    actions = iter(("开空", "平空后轻仓开多", "持有多单", "平多观望", "开多"))
     positions = []
+    reasons = []
 
     def decide(config, payload):
         market = json.loads(payload)
         positions.append(market["模拟持仓"])
+        reason = f"{market['回放截止']} 根据已收盘 K 线判断。" + "观察收盘与局部结构的关系。" * 12 + " <观察>"
+        if len(positions) == 1:
+            reason += "，因此轻仓参与空头延续"
+        reasons.append(reason)
+        action = next(actions)
+        setup = None
+        if "开空" in action or "开多" in action:
+            kind, field = ("向下破位", "高") if "开空" in action else ("急跌后反抽", "低")
+            setup = {"kind": kind, "invalidation": {"time": market["回放截止"], "field": field}}
         return deepseek.parse_review({
             "structure": "小时线结构变化", "downside": "跌势延续", "upside": "观察反弹",
             "assessment": {
-                "action": next(actions), "reason": "根据已收盘 K 线判断。",
+                "action": action, "reason": reason, "entry_setup": setup,
                 "references": [{"time": market["回放截止"], "field": "收"}],
             },
         }, market)
@@ -282,6 +398,21 @@ def test_automatic_replay_advances_and_carries_positions_without_a_manual_select
     next(button for button in page.button if button.label == "连续分析 5 根").click().run()
     assert not page.exception
     assert not page.error
-    assert positions == ["空仓", "持空", "持多"]
-    assert any(node.value == "**当前仓位 · 持多 轻仓**" for node in page.markdown)
-    assert page.dataframe[0].value["AI 动作"].tolist() == ["持有多单", "平空后轻仓开多", "开空"]
+    assert positions == ["空仓", "持空", "持多", "持多", "空仓"]
+    assert any("待成交 · 开多" in node.value for node in page.caption)
+    table = page.get("html")[0].proto.body
+    rows = table.split("<tbody>", 1)[1].split("</tbody>", 1)[0].split("<tr>")[1:]
+    assert len(rows) == 5
+    expected_actions = ("开多", "平多观望", "持有多单", "平空后轻仓开多", "轻仓开空")
+    for row, action, reason in zip(rows, expected_actions, reversed(reasons)):
+        assert f"<td>{action}</td>" in row
+        assert f"<td>{escape(reason)}</td>" in row
+    assert "<td>持空 · 轻仓</td>" in rows[-1]
+    traces = json.loads(page.get("plotly_chart")[0].proto.spec)["data"]
+    candles_trace, *markers = traces
+    assert {marker["name"] for marker in markers} == {"开空", "反手", "平多"}
+    for marker in markers:
+        index = {"开空": 1, "反手": 2, "平多": 4}[marker["name"]]
+        assert marker["x"] == [candles_trace["x"][index]]
+        assert marker["y"] == [candles[index].open]
+        assert marker["customdata"][0][2] == candles_trace["x"][index - 1][:16].replace("T", " ")

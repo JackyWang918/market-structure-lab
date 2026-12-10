@@ -99,6 +99,72 @@ def test_strategy_review_rejects_incompatible_actions_and_unseen_candles(monkeyp
         deepseek.request_review(deepseek.DeepSeekConfig("test-credential"), market)
 
 
+@pytest.mark.parametrize(("reason", "expected"), [
+    ("收盘破位，但刚经历急跌，因此轻仓参与空头延续", "轻仓开空"),
+    ("收盘破位，仓位宜轻。", "轻仓开空"),
+    ("上一笔以轻仓开空。本次收盘破位，不建议轻仓参与。", "开空"),
+])
+def test_position_size_uses_explicit_entry_reason_for_new_decisions(reason, expected):
+    candles = from_closes((100, 95))
+    time = deepseek.candle_time(candles[-1])
+    market = json.loads(deepseek.market_payload(candles, (), position=deepseek.Position.FLAT))
+    assessment = {
+        "action": "开空", "reason": reason, "references": [{"time": time, "field": "收", "price": 95}],
+    }
+    assert deepseek.parse_assessment(assessment, market).action == expected
+    assert deepseek.parse_assessment(assessment, None).action == "开空"
+
+
+def test_rebound_comparison_keeps_latest_two_bars_out_of_the_prior_baseline():
+    candles = from_closes((2413.8, 2411.57, 2395.57, 2397.26, 2389.68, 2384.21,
+                          2382.98, 2385.96, 2383.43, 2395.30, 2410.51))
+    market = json.loads(deepseek.market_payload(candles, (), position=deepseek.Position.FLAT))
+    assert market["两根反弹对比"] == {
+        "最近两根各自收盘变动": [11.87, 15.21],
+        "反弹前7根": {"收盘净变动": -28.14, "单根收盘绝对变动中位数": 2.98},
+        "反弹前8根": {"收盘净变动": -30.37, "单根收盘绝对变动中位数": 2.755},
+    }
+
+
+def test_simulation_does_not_open_on_a_false_two_bar_rebound():
+    candles = from_closes((2315.65, 2315.12, 2334.46))
+    market = json.loads(deepseek.market_payload(candles, (), position=deepseek.Position.FLAT, simulation={}))
+    review = deepseek.parse_review({
+        "structure": "两根收高后反弹", "downside": "观察回落", "upside": "观察突破",
+        "assessment": {
+            "action": "轻仓开多", "reason": "两根连续收高。",
+            "references": [{"time": market["回放截止"], "field": "收"}],
+            "entry_setup": {"kind": "区间两根反弹", "invalidation": {
+                "time": deepseek.candle_time(candles[1]), "field": "低",
+            }},
+        },
+    }, market)
+    assert market["最近两根连续收高"] is False
+    assert review.structure == "反弹入场条件未成立"
+    assert review.assessment.action == "空仓观望"
+    assert review.assessment.entry_setup is None
+
+
+@pytest.mark.parametrize(("recent", "expected"), [
+    ((100, 99.8, 100.1, 99.7, 110), "空仓观望"),
+    ((100, 96, 94, 90, 110), "轻仓开多"),
+])
+def test_single_bar_rebound_requires_a_prior_selloff(recent, expected):
+    candles = from_closes((100, 102) * 4 + recent)
+    market = json.loads(deepseek.market_payload(candles, (), position=deepseek.Position.FLAT, simulation={}))
+    review = deepseek.parse_review({
+        "structure": "单根拉升", "downside": "观察回落", "upside": "观察突破",
+        "assessment": {
+            "action": "轻仓开多", "reason": "单根大阳线快速回升。",
+            "references": [{"time": market["回放截止"], "field": "收"}],
+            "entry_setup": {"kind": "急跌后反抽", "invalidation": {
+                "time": deepseek.candle_time(candles[-2]), "field": "低",
+            }},
+        },
+    }, market)
+    assert review.assessment.action == expected
+
+
 def test_verbose_highlight_is_reduced_to_a_complete_sentence_when_possible():
     first = "反弹后仍守住刚刚突破的价位，最后两根 K 线收盘都在这一参考价上方。"
     result = deepseek.compact_line(first + "复盘内容不需要逐条列出每一根收盘的价格。" * 5, 60)

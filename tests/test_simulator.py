@@ -16,12 +16,16 @@ def shifted_candles(closes):
                  for bar in candles)
 
 
-def response(market, action):
+def response(market, action, setup=None):
+    if setup is None and ("开空" in action or "开多" in action):
+        kind, field = ("向下破位", "高") if "开空" in action else ("急跌后反抽", "低")
+        setup = {"kind": kind, "invalidation": {"time": market["回放截止"], "field": field}}
     return parse_review({
         "structure": "价格变化", "downside": "下跌情景", "upside": "上涨情景",
         "assessment": {
             "action": action, "reason": "根据当前结构和已有仓位判断。",
             "references": [{"time": market["回放截止"], "field": "收"}],
+            "entry_setup": setup,
         },
     }, market)
 
@@ -122,3 +126,33 @@ def test_hourly_monitor_resumes_the_same_ledger_and_skips_duplicate_closes(tmp_p
     (run,) = simulator.list_runs(source, live=True, path=database)
     assert simulator.create_run(source, candles[-1].close_time, live=True, path=database) == run
     assert simulator.recent_decisions(run, path=database)[0].holding.position == Position.SHORT
+
+
+def test_rebound_exit_reuses_original_level_after_first_pullback(tmp_path, monkeypatch):
+    candles = list(shifted_candles((100, 101, 111, 105, 98, 97)))
+    candles[3] = replace(candles[3], open=111, high=111)
+    db = tmp_path / "structure.sqlite3"
+    run = simulator.create_run(tmp_path / "market.csv", candles[2].close_time, path=db)
+    setup = {"kind": "区间两根反弹", "invalidation": {"time": candle_time(candles[0]), "field": "低"}}
+    actions = iter(("轻仓开多", "平多观望", "持有多单", "空仓观望"))
+    markets = []
+
+    def decide(config, payload):
+        market = json.loads(payload)
+        markets.append(market)
+        action = next(actions)
+        return response(market, action, setup if action == "轻仓开多" else None)
+
+    monkeypatch.setattr(simulator, "request_review", decide)
+    decisions = [simulator.advance(run, tuple(candles), DeepSeekConfig("test-key"), path=db) for _ in range(4)]
+    entry, pullback, invalidated, flat = decisions
+    assert pullback.holding.entry_setup == entry.review.assessment.entry_setup
+    assert pullback.review.assessment.action == "持有多单"
+    assert invalidated.holding.entry_setup == pullback.holding.entry_setup
+    assert invalidated.review.assessment.action == "平多观望"
+    assert flat.holding.position == Position.FLAT
+    assert flat.holding.entry_setup is None
+    first_check = markets[1]["交易模拟"]["原入场结构"]
+    second_check = markets[2]["交易模拟"]["原入场结构"]
+    assert first_check["失效位"] == second_check["失效位"] == {"time": candle_time(candles[0]), "field": "低", "price": 99}
+    assert first_check["是否开仓后首根"] and not second_check["是否开仓后首根"]

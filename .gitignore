@@ -4,6 +4,7 @@ __pycache__/
 /data/*.csv
 /data/deepseek_reviews/
 /data/*simulation.sqlite3*
+/data/live_monitor.sqlite3*
 .env
 .env.*
 !.env.example

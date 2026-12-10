@@ -10,8 +10,8 @@ from .cases import cases_before
 from .config import DISPLAY_ZONE, PROJECT_DIR
 from .data import Candle, completed_daily_window, replay_window
 from .deepseek import (
-    POSITION_ACTIONS, DeepSeekConfig, DeepSeekError, Position, Review, candle_time, market_payload, parse_review,
-    request_review,
+    POSITION_ACTIONS, Assessment, CandleReference, DeepSeekConfig, DeepSeekError, EntrySetup, Position, Review,
+    candle_time, market_payload, parse_reference, parse_review, request_review,
 )
 from .evidence import check_reference_range
 
@@ -60,6 +60,7 @@ class Holding:
     size: str = ""
     entry_time: str | None = None
     entry_price: float | None = None
+    entry_setup: EntrySetup | None = None
 
 
 @dataclass(frozen=True)
@@ -81,7 +82,7 @@ class Decision:
         position, size = self.order
         if position == Position.FLAT:
             return Holding()
-        return Holding(position, size, self.fill_time.isoformat(), self.fill_price)
+        return Holding(position, size, self.fill_time.isoformat(), self.fill_price, self.review.assessment.entry_setup)
 
 
 def connect(path: Path) -> sqlite3.Connection:
@@ -126,19 +127,46 @@ def create_run(source: Path, start: datetime, *, live: bool = False, path: Path 
 def read_decision(row: sqlite3.Row) -> Decision:
     holding = json.loads(row["holding"])
     holding["position"] = Position(holding["position"])
+    if setup := holding.get("entry_setup"):
+        holding["entry_setup"] = EntrySetup(setup["kind"], parse_reference(setup["invalidation"]))
     return Decision(
         datetime.fromisoformat(row["stamp"]), Holding(**holding), parse_review(json.loads(row["review"])),
         datetime.fromisoformat(row["fill_time"]) if row["fill_time"] else None, row["fill_price"],
     )
 
 
-def recent_decisions(run: Run, *, path: Path = LEDGER_PATH) -> list[Decision]:
+def recent_decisions(run: Run, *, path: Path = LEDGER_PATH, limit: int = 72) -> list[Decision]:
     with closing(connect(path)) as db:
         return [
             read_decision(row) for row in db.execute(
-                "SELECT * FROM decisions WHERE run_id = ? ORDER BY stamp DESC LIMIT 72", (run.id,),
+                "SELECT * FROM decisions WHERE run_id = ? ORDER BY stamp DESC LIMIT ?", (run.id, limit),
             )
         ]
+
+
+def apply_exit_rules(review: Review, holding: Holding, candle: Candle) -> Review:
+    setup = holding.entry_setup
+    if setup is None:
+        return review
+    assessment = review.assessment
+    level = setup.invalidation
+    long = holding.position == Position.LONG
+    invalidated = candle.close < level.price if long else candle.close > level.price
+    if invalidated and assessment.action == ("持有多单" if long else "持有空单"):
+        action = "平多观望" if long else "平空观望"
+        verb = "跌破" if long else "升破"
+        structure = "收盘越过原入场失效位"
+        reason = f"当前收于 {candle.close}，{verb}「{setup.kind}」入场时记录的失效位 {level.price}，按原结构平仓。"
+    elif (long and setup.kind in {"区间两根反弹", "急跌后反抽"} and not invalidated
+          and holding.entry_time == candle.open_time.isoformat() and candle.close < candle.open
+          and assessment.action == "平多观望"):
+        action = "持有多单"
+        structure = "反弹多单首次回撤，入场结构仍成立"
+        reason = f"开仓后首根收于 {candle.close}，仍守住「{setup.kind}」的原失效位 {level.price}，观察下一根。"
+    else:
+        return review
+    reference = CandleReference(candle_time(candle), "收", candle.close)
+    return replace(review, structure=structure, highlight="", assessment=Assessment(action, reason, (reference, level)))
 
 
 def advance(
@@ -183,6 +211,12 @@ def advance(
             ),
             "上根决策": prior.review.assessment.action if prior else None,
         }
+        if holding.entry_setup:
+            context["原入场结构"] = {
+                "类型": holding.entry_setup.kind,
+                "失效位": asdict(holding.entry_setup.invalidation),
+                "是否开仓后首根": holding.entry_time == candle.open_time.isoformat(),
+            }
         market = market_payload(
             window, check_reference_range(window), position=holding.position,
             daily=completed_daily_window(candles, cursor), simulation=context,
@@ -191,6 +225,7 @@ def advance(
             review = request_review(config, market)
             if review.assessment is None or review.assessment.action not in POSITION_ACTIONS[holding.position]:
                 raise DeepSeekError("模拟动作与成交后的仓位不匹配。")
+            review = apply_exit_rules(review, holding, candle)
         except DeepSeekError:
             # The prior order's fill is independent of today's model response.
             db.commit()

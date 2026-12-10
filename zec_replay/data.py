@@ -161,13 +161,13 @@ def request_json(endpoint: str, **params):
             sleep(2 ** (attempt - 1))
 
 
-def _download_range(start: datetime, cutoff: datetime) -> list[Candle]:
+def _download_range(start: datetime, cutoff: datetime, *, symbol: str = SYMBOL) -> list[Candle]:
     candles = []
     cursor = start
     while cursor < cutoff:
         page_end = min(cursor + PAGE_LIMIT * BAR_DURATION, cutoff)
         rows = request_json(
-            "/fapi/v1/klines", symbol=SYMBOL, interval=INTERVAL, limit=PAGE_LIMIT,
+            "/fapi/v1/klines", symbol=symbol, interval=INTERVAL, limit=PAGE_LIMIT,
             startTime=(cursor - EPOCH) // MILLISECOND,
             endTime=(page_end - EPOCH) // MILLISECOND - 1,
         )

@@ -1,7 +1,7 @@
 import argparse
 from pathlib import Path
 
-from .config import CACHE_PATH, DEMO_PATH, INTERVAL, SYMBOL, TITLE
+from .config import CACHE_PATH, DEMO_PATH, INTERVAL, PROJECT_DIR, SYMBOL, TITLE
 from .data import DataError, fetch_history, read_csv, replay_start, replay_window, write_csv
 from .deepseek import DeepSeekError, candle_time, load_review, market_payload, read_config, request_review, review_key, save_review
 from .demo import demo_candles
@@ -35,7 +35,25 @@ def main() -> None:
     prewarm = commands.add_parser("prewarm", help="预生成默认回放区间开头的 DeepSeek 解读")
     prewarm.add_argument("--csv", type=Path, default=CACHE_PATH)
     prewarm.add_argument("--count", type=int, default=10)
+    live = commands.add_parser("live", help="启动本机实盘和回放页面")
+    live.add_argument("--execute-orders", action="store_true", help="允许 AI 小时分析提交 ETHUSDT 实盘市价单")
     args = parser.parse_args()
+    if args.command == "live":
+        from socket import socket
+
+        from streamlit.web import cli as streamlit_cli
+
+        from .live import live_monitor
+
+        try:
+            with socket() as listener:
+                listener.bind(("127.0.0.1", 8501))
+        except OSError:
+            live.exit(1, "本机 8501 端口无法使用。请先结束旧的回放服务。\n")
+        live_monitor.start(execute_orders=args.execute_orders)
+        streamlit_cli.main(args=["run", str(PROJECT_DIR / "app.py"), "--server.address", "127.0.0.1",
+                                 "--server.port", "8501", "--server.headless", "true", "--server.fileWatcherType", "none"])
+        return
     try:
         if args.command == "prewarm":
             if args.count < 1:

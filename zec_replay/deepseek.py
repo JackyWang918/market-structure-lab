@@ -1,11 +1,13 @@
 import json
 import os
+import re
 import ssl
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
+from statistics import median
 from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
@@ -37,10 +39,12 @@ STRATEGY_PROMPT = SYSTEM_PROMPT.replace(
     "输出 JSON，只用四个字符串字段：structure、highlight、downside、upside。",
     """输出 JSON，保留四个字符串字段 structure、highlight、downside、upside，再添加对象 assessment。
 assessment 含 action、reason、references。action 从「可选动作」中原样选一个，代表回放中的模拟判断。reason 用一两句解释当前结构和持仓为什么对应这个动作。
+「开多」「开空」代表普通仓。此时判断适合轻仓入场，就选对应的「轻仓开多」或「轻仓开空」，理由中的仓位档位与动作保持一致。
 references 给 1 到 3 条小时 K 线引用，每条格式为 {"time":"北京时间收盘时间","field":"开、高、低、收中的一个"}。引用应支持 reason，系统会从原始 K 线取价。
 优先找最近且与当前走势相关的横盘、摆动高低点或回撤。候选区间是代码按长度截取的片段，须检查该片段是否真正横盘。局部结构与长窗口极值可以同时有效。
 按用户的回放策略判断动作。空仓时，如果整理期间高点始终低于前一轮结构高点，随后一到两根 K 线快速收破整理区间下沿，给出开空。这个信号以收盘破位为准，无需再等回抽。跌破上涨途中的局部支撑后只出现弱反弹，也可开空。
-空仓遇到横盘无方向时等待。向上突破且回撤守住起涨前低点，或短时间内出现明显强于此前波动的连续上涨时，可开多。原方向继续推进时考虑持仓，持仓方向失去延续且进入横盘时平仓观望。
+空仓时，向上突破且回撤守住起涨前低点是一类开多信号。箱体内的强反弹是另一类独立信号。先看「两根反弹对比」：若最近两根连续收高，合计涨幅显著大于此前单根的典型变动，且在两根内收回前面七到八根回落的大部分净跌幅，说明反弹有力，可以开多。外箱体上沿未突破，单凭这一点不能否决强反弹入场。判断观望前先核对两类开多信号。
+原方向继续推进时考虑持仓，持仓方向失去延续且进入横盘时平仓观望。箱体内双向震荡且没有独立的入场信号时，空仓等待。
 显著的反向波动可以先触发平仓。只有反向开仓条件独立成立时才考虑反手，急跌后有力反弹属于轻仓做多情形。日线提供背景，小时线提供动作依据。证据模糊时给出与持仓相符的保守动作。""",
 ).replace("不要编造未来结果、成交原因或交易建议。", "不要编造未来结果、成交原因或执行结果。")
 
@@ -49,6 +53,10 @@ SIMULATION_PROMPT = STRATEGY_PROMPT + """
 案例价位只对应历史案例，当前理由和引用必须来自本次 K 线窗口。案例中的观察或预测不等于成交。优先比较相似案例，但根据当前证据独立判断。
 模拟仓位由已成交记录给出，本次决策前已完成的成交才计入。没有明确的反向入场条件时，退出后保持空仓。判断继续持有时说明原方向如何延续，退出时说明原交易依据怎样减弱。
 弱反弹与强反弹需结合刚才的跌幅和近期 K 线的幅度来区分。深跌后的快速大幅反弹可以触发平空及轻仓做多。仅止跌、横盘或反弹力度不清楚时优先平空后观望。
+「最近两根连续收高」以程序给出的事实为准。为 false 时，不能把两根收高作为入场依据。急跌后的单根强反抽需要独立说明前段跌幅和这一根的回收力度。「前段急跌核对」显示无急跌证据时，箱体内的单根急拉不能归为「急跌后反抽」。
+开新仓或反手时，assessment 增加 entry_setup 对象，格式为 {"kind":"入场类型","invalidation":{"time":"北京时间收盘时间","field":"高、低或收"}}。
+kind 只用「区间两根反弹」「急跌后反抽」「向上突破」「向下破位」「反弹转弱」之一。用实际价位作为收盘失效位。多单取低于当前收盘的价位，空单取高于当前收盘的价位。箱体内反弹用起涨前的局部低点，突破用实际突破位或回撤低点。持仓、平仓观望和空仓观望时省略 entry_setup。
+持仓时沿用「原入场结构」里的类型和失效位。反弹多单开仓后第一根若回撤且收盘仍守住原失效位，继续持有并观察下一根。随后若继续收低或反抽再次受阻，可判断动能衰竭。收盘越过原失效位时退出。旧仓缺少原入场结构时依据现有行情判断。
 """
 
 
@@ -64,6 +72,16 @@ POSITION_ACTIONS = {
     Position.SHORT: ("持有空单", "平空观望", "平空后轻仓开多"),
 }
 CANDLE_FIELDS = ("开", "高", "低", "收")
+LONG_ENTRY_SETUPS = {"区间两根反弹", "急跌后反抽", "向上突破"}
+SHORT_ENTRY_SETUPS = {"向下破位", "反弹转弱"}
+TWO_RISING_BARS = re.compile(
+    r"(?:^|[，,。；;：:！？])\s*(?:最近|末尾)?\s*(?:连续两根|两根(?:连续)?)(?:小时)?"
+    r"\s*(?:K\s*线?)?\s*(?:均|都)?\s*(?:阳线|上涨|收[高涨阳])"
+)
+LIGHT_ENTRY = re.compile(
+    r"(?:^|[，,。；;：:！？])\s*(?:因此|所以|故)?\s*(?:本次|当前)?\s*(?:可|可以|宜|建议|考虑|先)?\s*"
+    r"(?:轻仓(?:(?:开|做)(?P<direction>多|空)|开仓|入场|参与|跟随|试探)|(?:入场)?仓位(?:宜轻|应轻))"
+)
 
 
 class DeepSeekError(RuntimeError):
@@ -85,11 +103,25 @@ class CandleReference:
 
 
 @dataclass(frozen=True)
+class EntrySetup:
+    kind: str
+    invalidation: CandleReference
+
+
+@dataclass(frozen=True)
 class Assessment:
     action: str
     reason: str
     references: tuple[CandleReference, ...]
+    entry_setup: EntrySetup | None = None
 
+    @property
+    def action_with_entry_size(self) -> str:
+        if self.action in {"开多", "开空"}:
+            for match in LIGHT_ENTRY.finditer(self.reason):
+                if match["direction"] in (None, self.action[-1]):
+                    return f"轻仓{self.action}"
+        return self.action
 
 @dataclass(frozen=True)
 class Review:
@@ -121,11 +153,23 @@ def parse_review(content: dict, market: dict | None = None) -> Review:
         raise ValueError("Incomplete review")
     assessment = None
     if market is not None or content.get("assessment"):
-        assessment = parse_assessment(content["assessment"], market)
+        assessment = parse_assessment(content["assessment"], market, structure=structure)
+        if market is not None and "开多" in content["assessment"]["action"] and "开多" not in assessment.action:
+            structure = "反弹入场条件未成立"
+            highlight = ""
     return Review(structure, highlight, downside, upside, assessment)
 
 
-def parse_assessment(content: dict, market: dict | None) -> Assessment:
+def parse_reference(item: dict, prices_by_time: dict | None = None) -> CandleReference:
+    time, field = item["time"], item["field"]
+    value = item["price"] if prices_by_time is None else prices_by_time[time][field]
+    if not isinstance(time, str) or field not in CANDLE_FIELDS or type(value) not in (float, int):
+        raise ValueError("Invalid candle reference")
+    return CandleReference(time, field, value)
+
+
+def parse_assessment(content: dict, market: dict | None, *, structure: str = "") -> Assessment:
+    prices_by_time = None
     if market is None:
         allowed = {action for options in POSITION_ACTIONS.values() for action in options}
     else:
@@ -136,14 +180,38 @@ def parse_assessment(content: dict, market: dict | None) -> Assessment:
     references = content["references"]
     if action not in allowed or not reason or not 1 <= len(references) <= 3:
         raise ValueError("Incomplete assessment")
-    verified = []
-    for item in references:
-        time, field = item["time"], item["field"]
-        value = item["price"] if market is None else prices_by_time[time][field]
-        if not isinstance(time, str) or field not in CANDLE_FIELDS or type(value) not in (float, int):
-            raise ValueError("Invalid candle reference")
-        verified.append(CandleReference(time, field, value))
-    return Assessment(action, reason, tuple(verified))
+    verified = tuple(parse_reference(item, prices_by_time) for item in references)
+    setup = content.get("entry_setup")
+    if market is None:
+        entry = EntrySetup(setup["kind"], parse_reference(setup["invalidation"])) if setup else None
+        return Assessment(action, reason, verified, entry)
+
+    if "交易模拟" in market and ("开多" in action or "开空" in action):
+        kind = setup.get("kind") if isinstance(setup, dict) else None
+        two_bar_failed = "开多" in action and not market["最近两根连续收高"] and (
+            kind == "区间两根反弹" or TWO_RISING_BARS.search(structure) or TWO_RISING_BARS.search(reason)
+        )
+        decline = market.get("前段急跌核对")
+        selloff_failed = kind == "急跌后反抽" and decline is not None and not decline["有急跌证据"]
+        if two_bar_failed or selloff_failed:
+            status = "空仓观望" if market["模拟持仓"] == Position.FLAT else "平空观望"
+            candles = market["K线"][-3:]
+            reason = ("最近两根小时 K 线没有连续收高，两根反弹做多条件未成立。" if two_bar_failed else
+                      "本根拉升之前的收盘跌幅低于急跌判定门槛，单根反抽的开多条件未成立。")
+            return Assessment(status, reason, tuple(CandleReference(bar[0], "收", bar[4]) for bar in candles))
+        if not kind:
+            raise ValueError("Missing entry setup")
+        level = parse_reference(setup["invalidation"], prices_by_time)
+        close = market["当前K线"]["收"]
+        if level.field == "开" or not (
+            (kind in LONG_ENTRY_SETUPS and "开多" in action and level.price < close)
+            or (kind in SHORT_ENTRY_SETUPS and "开空" in action and level.price > close)
+        ):
+            raise ValueError("Invalid entry setup")
+        assessment = Assessment(action, reason, verified, EntrySetup(kind, level))
+    else:
+        assessment = Assessment(action, reason, verified)
+    return replace(assessment, action=assessment.action_with_entry_size)
 
 
 def load_review(key: str) -> Review | None:
@@ -213,11 +281,21 @@ def market_payload(
             "模拟持仓": position,
             "可选动作": POSITION_ACTIONS[position],
             "局部区间候选": local_ranges(candles),
+            "最近两根连续收高": len(candles) >= 3 and candles[-3].close < candles[-2].close < current.close,
             "近期收盘净变动": {
                 f"最近{count}根": round(current.close - candles[-count - 1].close, 8)
                 for count in (1, 2) if len(candles) > count
             },
         })
+        if len(candles) >= 10:
+            market["两根反弹对比"] = rebound_comparison(candles)
+        if len(candles) >= 13:
+            drop, typical = selloff_comparison(candles)
+            market["前段急跌核对"] = {
+                "最近四根收盘间最大跌幅": round(max(drop, 0), 8),
+                "此前单根绝对收盘变动中位数": round(typical, 8),
+                "有急跌证据": drop > 0 and drop >= 2 * typical,
+            }
         if daily:
             context = describe_price_action(daily)
             market["已收盘日线背景"] = {
@@ -227,6 +305,34 @@ def market_payload(
         if simulation is not None:
             market["交易模拟"] = simulation
     return json.dumps(market, ensure_ascii=False, separators=(",", ":"))
+
+
+def selloff_comparison(candles: Sequence[Candle]) -> tuple[float, float]:
+    preceding = [candle.close for candle in candles[-5:-1]]
+    baseline = [candle.close for candle in candles[-13:-5]]
+    typical = median(abs(right - left) for left, right in zip(baseline, baseline[1:]))
+    # Measure the largest chronological close-to-close drop, excluding the signal bar.
+    drop = max(max(preceding[:index]) - close for index, close in enumerate(preceding[1:], start=1))
+    return max(drop, 0), typical
+
+
+def rebound_comparison(candles: Sequence[Candle]) -> dict:
+    def close_changes(window: Sequence[Candle]) -> list[float]:
+        return [right.close - left.close for left, right in zip(window, window[1:])]
+
+    recent = close_changes(candles[-3:])
+    comparisons = {}
+    for count in (7, 8):
+        preceding = candles[-count - 3:-2]
+        if len(preceding) == count + 1:
+            comparisons[f"反弹前{count}根"] = {
+                "收盘净变动": round(preceding[-1].close - preceding[0].close, 8),
+                "单根收盘绝对变动中位数": round(median(map(abs, close_changes(preceding))), 8),
+            }
+    return {
+        "最近两根各自收盘变动": [round(change, 8) for change in recent],
+        **comparisons,
+    }
 
 
 def local_ranges(candles: Sequence[Candle]) -> list[dict]:
@@ -260,21 +366,31 @@ def compact_line(value: str, limit: int) -> str:
 
 
 def request_review(config: DeepSeekConfig, market: str) -> Review:
+    market_data = json.loads(market)
+    strategy = "模拟持仓" in market_data
+    content = request_completion(config, market, review_prompt(market_data), 1400 if strategy else 900)
+    try:
+        return parse_review(content, market_data if strategy else None)
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+        if strategy:
+            raise DeepSeekError("DeepSeek 的模拟动作或 K 线依据未通过核对，可以重新生成。") from None
+        raise DeepSeekError("DeepSeek 没有给出完整的结构解读和双向情景，可以重新生成。") from None
+
+
+def request_completion(config: DeepSeekConfig, market: str, prompt: str, max_tokens: int) -> dict:
     if not config.api_key:
         raise DeepSeekError("请先在 .env 填写 DEEPSEEK_API_KEY。")
     if config.proxy_mode not in {"system", "direct"}:
         raise DeepSeekError("DEEPSEEK_PROXY_MODE 请选择 system 或 direct。")
-    market_data = json.loads(market)
-    strategy = "模拟持仓" in market_data
     body = json.dumps({
         "model": config.model,
         "messages": [
-            {"role": "system", "content": review_prompt(market_data)},
+            {"role": "system", "content": prompt},
             {"role": "user", "content": market},
         ],
         "response_format": {"type": "json_object"},
         "thinking": {"type": "disabled"},
-        "max_tokens": 1400 if strategy else 900,
+        "max_tokens": max_tokens,
     }).encode("utf-8")
     request = Request(API_URL, data=body, headers={
         "Authorization": f"Bearer {config.api_key}", "Content-Type": "application/json",
@@ -309,8 +425,8 @@ def request_review(config: DeepSeekConfig, market: str) -> Review:
         if choice.get("finish_reason") == "length":
             raise DeepSeekError("DeepSeek 解读未完成，可以重新生成。")
         content = json.loads(choice["message"]["content"])
-        return parse_review(content, market_data if strategy else None)
+        if isinstance(content, dict):
+            return content
     except (KeyError, IndexError, TypeError, ValueError, AttributeError):
-        if strategy:
-            raise DeepSeekError("DeepSeek 的模拟动作或 K 线依据未通过核对，可以重新生成。") from None
-        raise DeepSeekError("DeepSeek 没有给出完整的结构解读和双向情景，可以重新生成。") from None
+        pass
+    raise DeepSeekError("DeepSeek 返回了无法解析的 JSON 解读。")
