@@ -25,7 +25,9 @@ from .deepseek import (
     read_config, request_completion,
 )
 from .evidence import check_reference_range
-from .live_structure import assess_close, close_check_lines, live_structure_context, position_identity, unchanged_levels
+from .live_structure import (
+    assess_close, close_check_lines, live_structure_context, position_identity, previous_range_comparison, unchanged_levels,
+)
 from .news import BINANCE_SQUARE, FED, NEWS_LEAD, NewsSnapshot, analyze_news, news_context, prefetch_news, read_news_config, refresh_fomc
 from .wecom import DELIVERY_POLL_SECONDS, NotificationError, TradeNotifications, read_webhook
 from .worker_status import acquire_worker_lock, worker_running
@@ -45,6 +47,7 @@ UNRESOLVED_ORDER_STATUSES = {"SUBMITTING", "UNKNOWN", "NEW", "PARTIALLY_FILLED"}
 LIVE_PROMPT = """你在分析币安 USDⓈ-M 的 ETHUSDT 实盘。当前持仓由真实快照给出，分析动作可能立即执行。
 以已收盘小时 K 线为依据，优先核对最近的摆动高低点、区间边界、有效突破或失守、回踩和收盘失效条件。
 先看「趋势与短线位置」中的近24小时方向，再单独判断当前收盘与局部区间的关系。震荡下行和短线仍在区间内可以同时存在，向上走势同理。仅凭收盘仍在局部区间内，不能推翻更长窗口的方向。默认引用程序给出的趋势和已核对的收盘，避免概括未经核对的摆动点。若趋势定性不同，用实际摆动点说明原因，注明对应时间与价位。近24小时之外的高低点只作为更长窗口的背景。
+有「上轮区间对照」时，必须用同一组上轮边界解释两轮收盘的变化。若上一轮越界、本轮收回区间，明确写出收回了哪个边界以及对应价位。滚动区间的更新不能代替这个对照。这个对照是行情依据，登记失效位和自动全平仍按下述规则核验。
 成交量可用来评估价格动作的参与度。行情收盘与持仓快照是两个不同时间点，标记价仅提供快照背景。
 空仓时，用 FLAT 作为 side。收盘形成清晰的方向性结构才选开多或开空。单纯盘中越界、区间内反弹或证据矛盾时，空仓观望。
 趋势方向和价格净变动只提供背景，不能单独作为触发开仓或全平的证据。趋势与短线位置不同并不自动构成方向证据矛盾。若趋势偏空但本轮没有独立开空依据，分别说明背景与当前缺少的收盘确认，仍可给出空仓观望。
@@ -54,8 +57,10 @@ LIVE_PROMPT = """你在分析币安 USDⓈ-M 的 ETHUSDT 实盘。当前持仓�
 市场依据必须已经发生。仅设想下一根收盘可能触及的条件时，当前动作选择观察。condition 用于记录后续什么条件会改变判断，不能代替本轮动作的证据。
 价格证据须引用输入中的小时 K 线，使用北京时间和实际开、高、低、收字段。
 输出 JSON 对象，positions 是数组，每个持仓方向恰有一条，空仓时恰有一条 FLAT。每项包含 side、action（可选动作之一）、
-reason（一到两句，分别交代趋势背景和本轮执行或观望的收盘依据）、condition（一句话，给出收盘确认或失效的条件）、
-reference（形如 {"time":"YYYY-MM-DD HH:MM","field":"高"} 的对象）。只有证据不足时，reference 可以为 null。"""
+reason（先说明本轮相对上轮有什么变化，再说明为什么执行或观望。必要时补充趋势背景）、condition（一句话，给出收盘确认或失效的条件）、
+reference（本轮判断的 K 线依据，形如 {"time":"YYYY-MM-DD HH:MM","field":"高"} 的对象）、
+invalidation（候选失效位引用，与 reference 使用相同对象格式，程序从原始 K 线核对实际价格）。只有证据不足时，reference 可以为 null。
+invalidation 是独立字段。处于持仓、选择继续观察且没有登记失效位时，必须在该字段填写一个合规候选，否则在证据不足时填 null。空仓或已有登记值时填 null。仅在 condition 或 reference 中引用一个价位不会登记。"""
 
 
 class LiveError(RuntimeError):
@@ -214,6 +219,7 @@ def analyze_symbol(
     actions = HOLDING_ACTIONS if positions else FLAT_ACTIONS
     ranges = local_ranges(candles)
     structure = live_structure_context(candles, ranges)
+    comparison = previous_range_comparison(candles)
     market.update({
         "标的": symbol, "局部区间候选": ranges, "仓位快照时间": checked.isoformat(),
         "可选动作": actions, "持仓状态": "持仓" if positions else "空仓",
@@ -224,6 +230,8 @@ def analyze_symbol(
     })
     if structure is not None:
         market["趋势与短线位置"] = structure
+    if comparison is not None:
+        market["上轮区间对照"] = comparison
     if positions:
         market["已登记失效位"] = dict(close_levels or {})
     result = request_completion(config, json.dumps(market, ensure_ascii=False), LIVE_PROMPT, 1400)
@@ -249,8 +257,11 @@ def analyze_symbol(
             }
             if positions:
                 side = item["side"]
-                check = assess_close(side, action, (close_levels or {}).get(side), item.get("invalidation"),
-                                     prices, market["当前K线"]["时间"], trackable=position_identity(by_side[side]) is not None)
+                check = assess_close(
+                    side, action, (close_levels or {}).get(side), item.get("invalidation"),
+                    prices, market["当前K线"]["时间"], trackable=position_identity(by_side[side]) is not None,
+                    candidate_provided="invalidation" in item,
+                )
                 assessment["close_check"] = check
                 if action == CLOSE and check["status"] != "passed":
                     assessment["proposed_action"] = action
@@ -259,6 +270,8 @@ def analyze_symbol(
         analysis = {"assessments": assessments}
         if structure is not None:
             analysis["structure"] = structure
+        if comparison is not None:
+            analysis["previous_range_comparison"] = comparison
         return analysis
     except (AttributeError, KeyError, TypeError, ValueError):
         raise LiveError(f"{symbol} 的 AI 分析未通过仓位或 K 线引用核对。") from None

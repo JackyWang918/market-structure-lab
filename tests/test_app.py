@@ -197,7 +197,11 @@ def test_live_history_links_decision_and_chart_with_actual_fills_only(monkeypatc
     assert not page.selectbox
     table = json.loads(page.get("bidi_component")[0].proto.json)
     action_column = table["columns"].index("决策动作")
+    reason_column = table["columns"].index("行情依据")
+    execution_column = table["columns"].index("执行核验")
     assert [item["values"][action_column] for item in table["rows"]] == ["全平", "继续观察", "开多"]
+    assert table["rows"][1]["values"][reason_column] == "reason-2"
+    assert "收盘未越过失效位" in table["rows"][1]["values"][execution_column]
     assert any(node.value == "reason-3" for node in page.text)
 
     def traces():
@@ -352,12 +356,14 @@ def test_live_page_shows_opening_review_separately_from_hourly_decisions(tmp_pat
     assert not page.get("bidi_component")
 
 
-@pytest.mark.parametrize("hours_due, recorded_offsets, expected", [
-    (0, (0,), None),
-    (2, (0,), "2025-01-01 10:00 至 2025-01-01 11:00"),
-    (2, (2, 0), "2025-01-01 10:00"),
+@pytest.mark.parametrize("hours_due, recorded_offsets, expected_gap, expected_toast", [
+    (0, (0,), None, None),
+    (2, (0,), "2025-01-01 10:00 至 2025-01-01 11:00", "2025-01-01 11:00（北京时间）暂无实盘记录。"),
+    (2, (2, 0), "2025-01-01 10:00", None),
 ])
-def test_live_page_reports_unrecorded_hours_without_adding_decisions(monkeypatch, hours_due, recorded_offsets, expected):
+def test_live_page_reports_unrecorded_hours_without_adding_decisions(
+    monkeypatch, hours_due, recorded_offsets, expected_gap, expected_toast
+):
     st.cache_data.clear()
     candles = from_closes((100, 103, 105))
     first = candles[0].close_time
@@ -375,11 +381,21 @@ def test_live_page_reports_unrecorded_hours_without_adding_decisions(monkeypatch
 
     assert not page.exception
     assert any("此服务的小时监控未运行" in node.value for node in page.markdown)
-    assert [node.value for node in page.warning if "暂无实盘记录" in node.value] == (
-        [f"{expected}（北京时间）暂无实盘记录。可在「行情回放」同步并查看公开 K 线。"] if expected else []
-    )
+    assert not any("暂无实盘记录" in node.value for node in page.warning)
+    gap_sections = [node for node in page.expander if node.label == "查看记录缺口"]
+    if expected_gap:
+        assert len(gap_sections) == 1
+        assert not gap_sections[0].proto.expanded
+        assert [node.value for node in gap_sections[0].text] == [expected_gap]
+    else:
+        assert not gap_sections
+    assert [node.proto.body for node in page.get("toast")] == ([expected_toast] if expected_toast else [])
     table = json.loads(page.get("bidi_component")[0].proto.json)
     assert [row["hour"] for row in table["rows"]] == [hour for hour, _ in records]
+    if expected_toast:
+        page.run()
+        assert not page.exception
+        assert not page.get("toast")
 
 
 @pytest.mark.parametrize("translation_ok", [True, False])

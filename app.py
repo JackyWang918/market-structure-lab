@@ -28,7 +28,9 @@ from zec_replay.hourly import hourly_simulation
 from zec_replay.live import (
     CLOSE_DELAY, POSITION_LEVERAGE, POSITION_QUANTITY, hour_open, live_monitor, position_policy_issues,
 )
-from zec_replay.live_structure import close_check_lines, live_structure_context
+from zec_replay.live_structure import (
+    close_check_lines, live_structure_context, previous_range_comparison, registration_issue_line,
+)
 from zec_replay.live_history_table import live_history_table
 from zec_replay.news import FED, FED_RSS, read_source
 from zec_replay.news_translation import NewsCardTranslations, localized_news_card, localized_news_text
@@ -567,14 +569,24 @@ def live_record_row(hour: str, report: dict) -> dict:
     error = report.get("error") or result.get("error")
     action = "分析中" if report.get("pending") else "分析失败" if error else " / ".join(item["action"] for item in assessments)
     holding = " / ".join(f"{LIVE_SIDE_LABELS[item['side']]} {item['quantity']} ETH" for item in positions)
+    reasons = " / ".join(item["reason"] for item in assessments)
+    comparison = result.get("previous_range_comparison")
+    if comparison and (comparison["上轮位置"], comparison["本轮位置"]) != ("区间内", "区间内"):
+        reasons = f"{live_comparison_line(comparison)}\n{reasons}"
+    execution = []
+    for item in assessments:
+        if check := item.get("close_check"):
+            execution.append(close_check_lines(check)[0].removeprefix("结构核验 · "))
+            if issue := registration_issue_line(check):
+                execution.append(issue)
     return {
         "决策时间（北京时间）": time_label(datetime.fromisoformat(hour)),
         "分析前仓位": holding or ("空仓" if "positions" in report else "—"),
         "决策动作": action or "—",
         "成交均价": price(average) if average is not None else "—",
         "委托结果": LIVE_ORDER_LABELS.get(order.get("status"), "—"),
-        "依据": error or " / ".join(close_check_lines(check)[0] if (check := item.get("close_check"))
-                                   else item["reason"] for item in assessments) or "—",
+        "行情依据": error or reasons or "—",
+        "执行核验": "\n".join(execution) or "—",
     }
 
 
@@ -693,6 +705,12 @@ def show_live_structure(structure: dict) -> None:
                 f"当前收盘在{position}")
 
 
+def live_comparison_line(comparison: dict) -> str:
+    prior = comparison["上轮区间"]
+    return (f"{comparison['变化']}（{price(prior['低'])}–{price(prior['高'])}）"
+            f" · 上轮 {price(comparison['上轮收盘'])} → 本轮 {price(comparison['本轮收盘'])}")
+
+
 def show_live_decision(report: dict, *, in_progress: bool, candles: tuple[Candle, ...] = ()) -> None:
     if report.get("pending"):
         st.info("正在获取持仓并生成分析。" if in_progress else "该小时检查未完成。")
@@ -731,20 +749,25 @@ def show_live_decision(report: dict, *, in_progress: bool, candles: tuple[Candle
             elif structure := live_structure_context(candles):
                 show_live_structure(structure)
                 st.caption("趋势与区间按该小时行情补算，原决策保持不变。")
+            saved_comparison = result.get("previous_range_comparison")
+            if comparison := saved_comparison or previous_range_comparison(candles):
+                st.markdown(f"**上轮区间对照** · {live_comparison_line(comparison)}")
+                if not saved_comparison:
+                    st.caption("对照按当时已收盘的 K 线补算。")
         for item in assessments:
             st.markdown(f"**{LIVE_SIDE_LABELS[item['side']]} · {item['action']}**")
+            st.caption("AI 行情依据")
+            st.text(item["reason"])
             if check := item.get("close_check"):
                 for line in close_check_lines(check):
                     st.caption(line)
                 if proposed := item.get("proposed_action"):
                     st.warning(f"AI 提议{proposed}，未通过结构核验。")
-                with st.expander("AI 原始分析（仅供复核）"):
-                    st.text(item["reason"])
+                with st.expander("AI 后续观察条件（仅供参考）"):
                     st.text(item["condition"])
                     if ref := item["reference"]:
                         st.caption(f"模型引用 · {ref['time']} · {ref['field']} {price(ref['price'])}")
             else:
-                st.text(item["reason"])
                 st.text(item["condition"])
                 if ref := item["reference"]:
                     st.caption(f"K 线依据 · {ref['time']} · {ref['field']} {price(ref['price'])}")
@@ -852,8 +875,11 @@ def show_live_monitor(*, read_only: bool = False) -> None:
         start, end = older + BAR_DURATION, newer - BAR_DURATION
         if start <= end:
             missing.append(time_label(start) if start == end else f"{time_label(start)} 至 {time_label(end)}")
-    if missing:
-        st.warning(f"{'、'.join(missing)}（北京时间）暂无实盘记录。可在「行情回放」同步并查看公开 K 线。")
+    due_key = latest_due.isoformat()
+    if (datetime.fromisoformat(latest_hour) < latest_due
+            and st.session_state.get("live_missing_notice_hour") != due_key):
+        st.session_state["live_missing_notice_hour"] = due_key
+        st.toast(f"{time_label(latest_due)}（北京时间）暂无实盘记录。", icon="⚠️")
     selected = st.session_state.get("live_record_hour", latest_hour)
     if selected not in by_hour:
         selected = latest_hour
@@ -898,6 +924,11 @@ def show_live_monitor(*, read_only: bool = False) -> None:
         data={"columns": list(rows[0][1]), "selected": selected,
               "rows": [{"hour": hour, "values": list(row.values())} for hour, row in rows]},
     )
+    if missing:
+        with st.expander("查看记录缺口", expanded=False):
+            st.caption("以下时段（北京时间）暂无实盘记录。可在「行情回放」同步并查看公开 K 线。")
+            for gap in missing:
+                st.text(gap)
     show_entry_reviews()
 
 

@@ -15,7 +15,7 @@ live_history_table = st.components.v2.component(
     }
     table {
         width: 100%;
-        min-width: 43rem;
+        min-width: 55rem;
         table-layout: fixed;
         border-spacing: 0;
         font-size: .875rem;
@@ -34,10 +34,11 @@ live_history_table = st.components.v2.component(
         top: 0;
         background: var(--st-secondary-background-color, #1b2834);
     }
-    th:first-child { width: 17%; }
-    th:nth-child(2) { width: 13%; }
-    th:nth-child(3), th:nth-child(4), th:nth-child(5) { width: 9%; }
-    td:last-child { white-space: pre-wrap; }
+    th:first-child { width: 16%; }
+    th:nth-child(2) { width: 12%; }
+    th:nth-child(3), th:nth-child(4), th:nth-child(5) { width: 8%; }
+    th:last-child { width: 18%; }
+    td:nth-last-child(-n+2) { white-space: pre-wrap; }
     tbody tr { cursor: pointer; }
     tbody tr:last-child td { border-bottom: 0; }
     tbody tr:hover, tbody tr[data-selected="true"] {
@@ -58,13 +59,16 @@ live_history_table = st.components.v2.component(
     export default function ({ data, parentElement, setTriggerValue }) {
         const header = parentElement.querySelector("thead tr");
         const body = parentElement.querySelector("tbody");
-        if (!header.children.length) {
+        const columns = JSON.stringify(data.columns);
+        if (header.dataset.columns !== columns) {
+            header.replaceChildren();
             for (const name of data.columns) {
                 const cell = document.createElement("th");
                 cell.scope = "col";
                 cell.textContent = name;
                 header.appendChild(cell);
             }
+            header.dataset.columns = columns;
         }
 
         const records = JSON.stringify(data.rows);
