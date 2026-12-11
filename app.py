@@ -1,8 +1,9 @@
 import argparse
 import sqlite3
 from bisect import bisect_left, bisect_right
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from html import escape
+from itertools import pairwise
 from math import isfinite
 from pathlib import Path
 
@@ -21,9 +22,12 @@ from zec_replay.deepseek import (
     DeepSeekError, Position, Review, load_review, market_payload, read_config, request_review, review_key,
     save_review,
 )
+from zec_replay.entry_review import evidence_lines, recent_entry_reviews
 from zec_replay.evidence import Breakout, check_reference_range
 from zec_replay.hourly import hourly_simulation
-from zec_replay.live import POSITION_LEVERAGE, POSITION_QUANTITY, live_monitor, position_policy_issues
+from zec_replay.live import (
+    CLOSE_DELAY, POSITION_LEVERAGE, POSITION_QUANTITY, hour_open, live_monitor, position_policy_issues,
+)
 from zec_replay.live_structure import close_check_lines, live_structure_context
 from zec_replay.live_history_table import live_history_table
 from zec_replay.news import FED, FED_RSS, read_source
@@ -33,6 +37,7 @@ from zec_replay.scoring import DIRECTION_THRESHOLD, score_replay
 from zec_replay.simulator import (
     LEDGER_PATH, Decision, Run, SimulationError, advance, create_run, list_runs, recent_decisions,
 )
+from zec_replay.worker_status import worker_running
 
 TRADE_MARKERS = {
     "开多": ("triangle-up", "#38BFA8"),
@@ -753,25 +758,70 @@ def show_live_decision(report: dict, *, in_progress: bool, candles: tuple[Candle
         show_live_news(news)
 
 
+def show_entry_reviews() -> None:
+    try:
+        entries = recent_entry_reviews(live_monitor.ledger, limit=20)
+    except (OSError, sqlite3.Error) as exc:
+        st.warning(f"开仓复盘暂不可读。{exc}")
+        return
+    if not entries:
+        return
+    st.subheader("开仓复盘")
+    st.caption("时间为币安实际成交时间（北京时间）。这里只看成交时已收盘的行情，不影响实盘决策。")
+    for index, item in enumerate(entries):
+        stamp = datetime.fromtimestamp(item["fill_ms"] / 1000, UTC).astimezone(DISPLAY_ZONE)
+        source = "手动开仓" if item["source"] == "manual" else "外部开仓或加仓"
+        side = "多" if item["side"] == "LONG" else "空"
+        label = f"{stamp:%Y-%m-%d %H:%M:%S} · {source} · {side} {item['quantity']} ETH · {item['price']} USDT"
+        with st.expander(label, expanded=index == 0):
+            if item.get("review"):
+                st.markdown("**AI 复盘**")
+                st.text(item["review"])
+            if item.get("data_error"):
+                st.warning(item["data_error"])
+            for line in evidence_lines(item.get("facts", [])):
+                st.text(line)
+            st.caption(f"对应小时收盘 · {time_label(datetime.fromisoformat(item['review_hour']))}")
+            if item.get("order_id"):
+                st.caption(f"币安订单号 {item['order_id']} · 成交编号 {item['trade_id']}")
+
+
 @st.fragment(run_every=15)
 def show_live_monitor(*, read_only: bool = False) -> None:
     st.subheader("币安实盘持仓监控")
-    mode = "只读查看" if read_only else "AI 自动开仓与全平" if live_monitor.execute_orders else "仅分析"
+    running, pausing, error = live_monitor.status()
+    external = False
+    status_error = None
+    if not running:
+        try:
+            external = worker_running(live_monitor.ledger)
+        except (OSError, sqlite3.Error) as exc:
+            status_error = f"暂时无法检查小时监控状态。{exc}"
+    mode = ("只读查看" if read_only else "由后台服务管理" if external else
+            "AI 自动开仓与全平" if live_monitor.execute_orders else "仅分析")
     st.caption(f"{SYMBOL} 永续合约 · 每小时分析 · {mode}")
     st.markdown(f"**仓位规则** · 逐仓 · {POSITION_LEVERAGE}× · 开仓固定 {POSITION_QUANTITY} ETH · 同时只持一边 · 退出全平")
-    running, pausing, error = live_monitor.status()
     if read_only:
         st.caption("此页面读取实盘记录，实盘监控由原服务管理。")
-    else:
+    if external:
+        st.caption("后台小时监控正在运行 · 每小时检查一次")
+    if status_error:
+        st.warning(status_error)
+    if not read_only and not external:
         with st.container(horizontal=True, vertical_alignment="center"):
             if running:
                 st.markdown("本轮结束后暂停" if pausing else "运行中 · 每小时检查一次", width="content")
                 if st.button("暂停实盘监控", disabled=pausing):
                     live_monitor.pause()
                     st.rerun()
-            elif st.button("启动实盘监控"):
-                live_monitor.start()
-                st.rerun()
+            else:
+                st.markdown("此服务的小时监控未运行", width="content")
+                can_start = not status_error and callable(getattr(live_monitor, "worker_running", None))
+                if st.button("启动实盘监控", disabled=not can_start):
+                    live_monitor.start()
+                    st.rerun()
+        if not running and not status_error and not can_start:
+            st.caption("页面仍在使用旧版监控组件。重启页面服务后可在此启动监控。")
         with st.expander("密钥配置"):
             st.write("在项目的本地 .env 填写下列配置，已有 DeepSeek Key 可继续使用。")
             st.code("BINANCE_API_KEY=\nBINANCE_API_SECRET=\nDEEPSEEK_API_KEY=", language="dotenv")
@@ -790,10 +840,20 @@ def show_live_monitor(*, read_only: bool = False) -> None:
         return
     if not records:
         st.info("首轮小时检查完成后，将在这里显示决策和成交记录。")
+        show_entry_reviews()
         return
 
     by_hour = dict(records)
     latest_hour = records[0][0]
+    latest_due = hour_open(datetime.now(UTC) - CLOSE_DELAY)
+    boundaries = [latest_due + BAR_DURATION, *(datetime.fromisoformat(hour) for hour in by_hour)]
+    missing = []
+    for newer, older in pairwise(boundaries):
+        start, end = older + BAR_DURATION, newer - BAR_DURATION
+        if start <= end:
+            missing.append(time_label(start) if start == end else f"{time_label(start)} 至 {time_label(end)}")
+    if missing:
+        st.warning(f"{'、'.join(missing)}（北京时间）暂无实盘记录。可在「行情回放」同步并查看公开 K 线。")
     selected = st.session_state.get("live_record_hour", latest_hour)
     if selected not in by_hour:
         selected = latest_hour
@@ -828,7 +888,7 @@ def show_live_monitor(*, read_only: bool = False) -> None:
         st.caption(f"{time_label(stamp)} 北京时间")
         if "live_record_hour" in st.session_state:
             st.button("回到最新", on_click=follow_latest_live_record)
-        show_live_decision(by_hour[selected], in_progress=running and selected == latest_hour, candles=candles)
+        show_live_decision(by_hour[selected], in_progress=(running or external) and selected == latest_hour, candles=candles)
 
     st.subheader("实盘记录")
     st.caption("点击记录，查看当时的 K 线和决策。")
@@ -838,6 +898,7 @@ def show_live_monitor(*, read_only: bool = False) -> None:
         data={"columns": list(rows[0][1]), "selected": selected,
               "rows": [{"hour": hour, "values": list(row.values())} for hour, row in rows]},
     )
+    show_entry_reviews()
 
 
 def show_rule_backtest(source: Path) -> None:

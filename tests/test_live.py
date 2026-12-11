@@ -1,8 +1,11 @@
 import hmac
 import io
 import json
+import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from threading import Event
 from urllib.parse import urlsplit
 
 import pytest
@@ -13,6 +16,8 @@ from zec_replay.data import Candle, read_csv
 from zec_replay.deepseek import DeepSeekConfig, candle_time
 from zec_replay.demo import from_closes
 from zec_replay.live_structure import live_structure_context
+from zec_replay.news import NewsConfig
+from zec_replay.worker_status import worker_lock_path
 
 
 def position(side="LONG", amount="1"):
@@ -88,6 +93,46 @@ def test_completed_hour_is_skipped_on_restart_and_account_failure_can_be_retried
     restarted._tick(cutoff, credentials, config)
     assert attempts == [cutoff, cutoff]
     assert restarted.recent() == [(cutoff.isoformat(), {"checked": cutoff.isoformat(), "positions": [], "results": {}})]
+
+
+def test_monitor_only_starts_one_worker_per_ledger_and_releases_lock(tmp_path, monkeypatch):
+    ledger = tmp_path / "live.sqlite3"
+    owner = live.LiveMonitor(ledger)
+    duplicate = live.LiveMonitor(ledger)
+    entered = Event()
+    release = Event()
+    monkeypatch.setattr(live, "read_credentials", lambda: live.BinanceCredentials("key", "secret"))
+    monkeypatch.setattr(live, "read_config", lambda: DeepSeekConfig("test"))
+    monkeypatch.setattr(live, "read_news_config", NewsConfig)
+    monkeypatch.setattr(duplicate, "_tick", lambda *args, **kwargs: pytest.fail("Duplicate worker ran"))
+
+    def tick(*args, **kwargs):
+        entered.set()
+        release.wait(timeout=10)
+        owner.pause()
+
+    monkeypatch.setattr(owner, "_tick", tick)
+    monkeypatch.setattr(live, "hour_open", lambda now: datetime(2026, 1, 1, tzinfo=UTC))
+    assert not duplicate.worker_running()
+    assert not worker_lock_path(ledger).exists()
+    owner.start()
+    try:
+        assert entered.wait(timeout=5)
+        result = subprocess.run(
+            [sys.executable, "-c",
+             "from pathlib import Path; from zec_replay.live import LiveMonitor; "
+             "import sys; print(LiveMonitor(Path(sys.argv[1])).worker_running())", str(ledger)],
+            cwd=PROJECT_DIR, check=True, capture_output=True, text=True, timeout=10,
+        )
+        assert result.stdout.strip() == "True"
+        duplicate.start()
+        duplicate.wait()
+        assert duplicate.status() == (False, False, "已有小时监控在使用此账本。")
+    finally:
+        owner.pause()
+        release.set()
+        owner.wait()
+    assert not duplicate.worker_running()
 
 
 def test_live_policy_reads_eth_configuration_and_checks_actual_exposure(monkeypatch):

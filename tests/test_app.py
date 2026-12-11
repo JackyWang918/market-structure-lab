@@ -1,5 +1,6 @@
 import json
 import sys
+from contextlib import closing
 from datetime import timedelta
 from html import escape
 from threading import Event
@@ -14,6 +15,12 @@ from zec_replay.data import read_csv, replay_window, write_csv
 from zec_replay.demo import from_closes
 from zec_replay.evidence import check_reference_range
 from zec_replay.live_structure import live_structure_context
+from zec_replay.worker_status import acquire_worker_lock
+
+
+@pytest.fixture(autouse=True)
+def isolate_live_ledger(tmp_path, monkeypatch):
+    monkeypatch.setattr(live.live_monitor, "ledger", tmp_path / "live_monitor.sqlite3")
 
 
 def test_description_and_chart_use_the_same_window_ending_at_the_cursor(tmp_path, monkeypatch):
@@ -284,6 +291,95 @@ def test_read_only_live_page_has_no_monitor_controls(monkeypatch):
     assert not page.button
     assert not page.radio
     assert any("只读查看" in node.value for node in page.caption)
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_live_page_shows_external_monitor_without_a_second_start_button(monkeypatch, legacy):
+    if legacy:
+        monkeypatch.delattr(live.LiveMonitor, "worker_running")
+    monkeypatch.setattr(live.live_monitor, "status", lambda: (False, False, None))
+    monkeypatch.setattr(live.live_monitor, "recent", lambda limit: [])
+    monkeypatch.setattr(sys, "argv", ["app.py"])
+    page = AppTest.from_file(PROJECT_DIR / "app.py")
+    page.query_params["view"] = "live"
+    with closing(acquire_worker_lock(live.live_monitor.ledger, create=True)):
+        page.run()
+
+    assert not page.exception
+    assert any("后台小时监控正在运行" in caption.value for caption in page.caption)
+    assert not any(button.label == "启动实盘监控" for button in page.button)
+
+
+def test_live_page_disables_start_if_the_loaded_monitor_is_legacy(monkeypatch):
+    monkeypatch.delattr(live.LiveMonitor, "worker_running")
+    monkeypatch.setattr(live.live_monitor, "status", lambda: (False, False, None))
+    monkeypatch.setattr(live.live_monitor, "recent", lambda limit: [])
+    monkeypatch.setattr(sys, "argv", ["app.py"])
+    page = AppTest.from_file(PROJECT_DIR / "app.py")
+    page.query_params["view"] = "live"
+    page.run()
+
+    assert not page.exception
+    assert next(node for node in page.button if node.label == "启动实盘监控").proto.disabled
+    assert any("旧版监控组件" in caption.value for caption in page.caption)
+
+
+def test_live_page_shows_opening_review_separately_from_hourly_decisions(tmp_path, monkeypatch):
+    import sqlite3
+    from zec_replay.entry_review import SCHEMA
+
+    ledger = tmp_path / "live.sqlite3"
+    stamp = from_closes((100,))[0].close_time
+    item = {"trade_id": "1", "side": "SHORT", "source": "manual", "price": "100.01", "quantity": "0.100",
+            "fill_ms": int(stamp.timestamp() * 1000), "review_hour": stamp.isoformat(),
+            "review": "短线走弱，小时线还未确认。", "facts": [
+                {"interval": "1m", "cutoff": stamp.isoformat(), "close": "100.01", "low": "100.02", "high": "110",
+                 "lookback": 12, "relation": "below"},
+            ]}
+    with sqlite3.connect(ledger) as db:
+        db.execute(SCHEMA)
+        db.execute("INSERT INTO entry_reviews VALUES (?, ?, ?, ?)", ("1", item["fill_ms"], stamp.isoformat(), json.dumps(item)))
+    monkeypatch.setattr(live.live_monitor, "ledger", ledger)
+    monkeypatch.setattr(live.live_monitor, "recent", lambda limit: [])
+    monkeypatch.setattr(sys, "argv", ["app.py", "--live-read-only"])
+    page = AppTest.from_file(PROJECT_DIR / "app.py").run()
+
+    assert not page.exception
+    assert any(node.value == "开仓复盘" for node in page.subheader)
+    assert any("手动开仓 · 空 0.100 ETH · 100.01 USDT" in node.label for node in page.expander)
+    assert any(node.value == item["review"] for node in page.text)
+    assert any("低于区间下沿" in node.value for node in page.text)
+    assert not page.get("bidi_component")
+
+
+@pytest.mark.parametrize("hours_due, recorded_offsets, expected", [
+    (0, (0,), None),
+    (2, (0,), "2025-01-01 10:00 至 2025-01-01 11:00"),
+    (2, (2, 0), "2025-01-01 10:00"),
+])
+def test_live_page_reports_unrecorded_hours_without_adding_decisions(monkeypatch, hours_due, recorded_offsets, expected):
+    st.cache_data.clear()
+    candles = from_closes((100, 103, 105))
+    first = candles[0].close_time
+    records = [(candles[offset].close_time.isoformat(), {"pending": True}) for offset in recorded_offsets]
+    monkeypatch.setattr(live, "hour_open", lambda now: first + hours_due * BAR_DURATION)
+    monkeypatch.setattr(live.live_monitor, "status", lambda: (False, False, None))
+    monkeypatch.setattr(live.live_monitor, "recent", lambda limit: records)
+    monkeypatch.setattr(data, "_download_range", lambda start, end, *, symbol: tuple(c for c in candles if c.close_time <= end))
+    monkeypatch.setattr(news, "read_source", lambda *args, **kwargs: ((), "已取得"))
+    monkeypatch.setattr(sys, "argv", ["app.py"])
+
+    page = AppTest.from_file(PROJECT_DIR / "app.py")
+    page.query_params["view"] = "live"
+    page.run()
+
+    assert not page.exception
+    assert any("此服务的小时监控未运行" in node.value for node in page.markdown)
+    assert [node.value for node in page.warning if "暂无实盘记录" in node.value] == (
+        [f"{expected}（北京时间）暂无实盘记录。可在「行情回放」同步并查看公开 K 线。"] if expected else []
+    )
+    table = json.loads(page.get("bidi_component")[0].proto.json)
+    assert [row["hour"] for row in table["rows"]] == [hour for hour, _ in records]
 
 
 @pytest.mark.parametrize("translation_ok", [True, False])

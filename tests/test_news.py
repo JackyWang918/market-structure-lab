@@ -172,10 +172,14 @@ def test_news_is_sent_before_the_hour_check(monkeypatch, tmp_path, fomc):
         return snapshot
 
     class NewsWorker:
-        def __init__(self, **_):
-            pass
+        def __init__(self, *, thread_name_prefix, **_):
+            self.name = thread_name_prefix
 
-        def submit(self, analyze, config, context):
+        def submit(self, analyze, *args):
+            if self.name == "entry-review":
+                assert analyze == monitor._review_external_entries
+                return Future()
+            _, context = args
             steps.append(("news review submitted", now))
             assert analyze is live.analyze_news and len(context["items"]) == 1
             return Future()

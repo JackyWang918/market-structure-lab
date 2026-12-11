@@ -28,6 +28,7 @@ from .evidence import check_reference_range
 from .live_structure import assess_close, close_check_lines, live_structure_context, position_identity, unchanged_levels
 from .news import BINANCE_SQUARE, FED, NEWS_LEAD, NewsSnapshot, analyze_news, news_context, prefetch_news, read_news_config, refresh_fomc
 from .wecom import DELIVERY_POLL_SECONDS, NotificationError, TradeNotifications, read_webhook
+from .worker_status import acquire_worker_lock, worker_running
 
 LIVE_LEDGER = PROJECT_DIR / "data" / "live_monitor.sqlite3"
 LOGGER = logging.getLogger(__name__)
@@ -432,6 +433,15 @@ class LiveMonitor:
         self._stop.set()
         self._notification_wakeup.set()
 
+    def wait(self) -> None:
+        thread = self._thread
+        if thread is not None:
+            while thread.is_alive():
+                thread.join(timeout=0.5)
+
+    def worker_running(self) -> bool:
+        return worker_running(self.ledger)
+
     def notification_status(self) -> tuple[bool, str | None]:
         with self._lock:
             running = self._notification_thread is not None and self._notification_thread.is_alive()
@@ -588,14 +598,28 @@ class LiveMonitor:
             if review is not None and news is not None and news.get("review_pending"):
                 review.add_done_callback(lambda completed: self._save_news_review(slot, news["frozen"], completed))
 
+    def _review_external_entries(self, cutoff: datetime, credentials: BinanceCredentials, config: DeepSeekConfig) -> None:
+        from .entry_review import review_external_entries
+
+        try:
+            review_external_entries(self.ledger, credentials, config, cutoff - 2 * BAR_DURATION, cutoff)
+        except (DataError, LiveError, OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+            LOGGER.warning("Could not update external entry reviews", exc_info=True)
+
     def _monitor(self) -> None:
         news_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="news-review")
+        entry_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="entry-review")
+        lease = None
         try:
             credentials, config = read_credentials(), read_config()
             if not credentials.key or not credentials.secret:
                 raise LiveError("请在本地 .env 填写 BINANCE_API_KEY 和 BINANCE_API_SECRET。")
             if not config.api_key:
                 raise LiveError("请在本地 .env 填写 DEEPSEEK_API_KEY。")
+            self.ledger.parent.mkdir(parents=True, exist_ok=True)
+            lease = acquire_worker_lock(self.ledger, create=True)
+            if lease is None:
+                raise LiveError("已有小时监控在使用此账本。")
             if self.execute_orders and (webhook := read_webhook()):
                 with self._lock:
                     self._notification_thread = Thread(target=self._notify_trades, args=(credentials, webhook),
@@ -603,7 +627,7 @@ class LiveMonitor:
                     self._notification_thread.start()
             news_config = read_news_config()
             snapshot = checked_hour = fed_rechecked = None
-            context = review = None
+            context = review = entry_review = None
 
             def prepare_news(snapshot: NewsSnapshot) -> tuple[dict, Future | None]:
                 selected = news_context(snapshot, datetime.now(UTC))
@@ -625,6 +649,8 @@ class LiveMonitor:
                                 cutoff, sources={BINANCE_SQUARE: "错过预取", FED: "错过预取"},
                             ), now)
                     self._tick(cutoff, credentials, config, news=report_news, review=report_review)
+                    if not self._stop.is_set() and (entry_review is None or entry_review.done()):
+                        entry_review = entry_worker.submit(self._review_external_entries, cutoff, credentials, config)
                     checked_hour = cutoff
                     continue
 
@@ -658,7 +684,13 @@ class LiveMonitor:
             with self._lock:
                 self._error = str(exc)
         finally:
+            self.pause()
             news_worker.shutdown(wait=False, cancel_futures=True)
+            entry_worker.shutdown(wait=False, cancel_futures=True)
+            if self._notification_thread is not None:
+                self._notification_thread.join()
+            if lease is not None:
+                lease.close()
 
     def _notify_trades(self, credentials: BinanceCredentials, webhook: str) -> None:
         try:
