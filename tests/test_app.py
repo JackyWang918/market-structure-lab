@@ -218,7 +218,6 @@ def test_live_chart_links_news_to_the_hour_after_an_exact_open(monkeypatch):
     monkeypatch.setattr(live.live_monitor, "recent", lambda limit: [(report["checked"], report)])
     monkeypatch.setattr(data, "_download_range", lambda start, end, *, symbol: candles)
     monkeypatch.setattr(news, "read_source", lambda *args, **kwargs: ((news_item,), "已取得"))
-    monkeypatch.setattr(news, "summarize_news", lambda *args: (("美联储发布政策声明", "正文已给出政策要点。"),))
     monkeypatch.setattr(sys, "argv", ["app.py"])
     page = AppTest.from_file(PROJECT_DIR / "app.py")
     page.query_params["view"] = "live"
@@ -229,10 +228,46 @@ def test_live_chart_links_news_to_the_hour_after_an_exact_open(monkeypatch):
     assert marker["name"] == "新闻"
     assert marker["x"] == [chart["data"][0]["x"][1]]
     assert marker["customdata"] == [candles[1].close_time.isoformat()]
-    assert any(node.value == "美联储发布政策声明" for node in page.text)
-    assert any(node.value == "正文已给出政策要点。" for node in page.text)
-    assert not any(node.value == "Published policy summary." for node in page.text)
+    assert any(node.value == "Policy statement" for node in page.text)
+    assert any(node.value == "Published policy summary." for node in page.text)
     assert any("官方历史补充" in node.value for node in page.caption)
+
+
+def test_live_news_displays_saved_events_and_legacy_reviews_without_another_ai_call(monkeypatch):
+    st.cache_data.clear()
+    candles = from_closes((100, 103, 105))
+    stamp = candles[0].close_time.isoformat()
+    hour = candles[-1].close_time.isoformat()
+    article = {"id": "N1", "source": news.BINANCE_SQUARE, "title": "Address moves ETH",
+               "category": "ETH 直接事件", "published": stamp, "seen": hour,
+               "summary": "An address moved 256.55 ETH.", "url": "https://www.binance.com/en/square/post/123"}
+    record = {"checked": hour, "positions": [], "results": {}, "news": {
+        "frozen": hour, "items": [article], "sources": {news.BINANCE_SQUARE: "已取得"},
+        "review": {"summary": "本轮新闻主要涉及一笔链上转账。", "events": [{
+            "title": "地址转移 ETH", "fact": "链上机构报告转移了 256.55 ETH。",
+            "status": "媒体转述", "relevance": "直接", "why_eth": "交易涉及以太坊资产。",
+            "follow_up": "接收地址是否属于交易平台？", "event_time": None, "source_ids": ["N1"],
+        }]},
+    }}
+    monkeypatch.setattr(live.live_monitor, "recent", lambda limit: [(hour, record)])
+    monkeypatch.setattr(data, "_download_range", lambda *args, **kwargs: candles)
+    monkeypatch.setattr(news, "read_source", lambda *args, **kwargs: ((), "已取得"))
+    monkeypatch.setattr(news, "request_completion", lambda *args: pytest.fail("Page must not request a news summary"))
+    monkeypatch.setattr(sys, "argv", ["app.py"])
+    page = AppTest.from_file(PROJECT_DIR / "app.py")
+    page.query_params["view"] = "live"
+    page.run()
+    assert not page.exception
+    assert any(node.value == "地址转移 ETH" for node in page.subheader)
+    assert any(node.value == "地址转移 ETH" for node in page.text)
+    assert any("接收地址是否属于交易平台" in node.value for node in page.text)
+    assert any("来源发布时间" in node.value and "本轮取得时间" in node.value for node in page.caption)
+    record["news"]["review"] = {"summary": "旧版解读", "entries": [{
+        "id": "N1", "reaction": "反应不明确", "reason": "旧版理由", "reference": None,
+    }]}
+    page.run()
+    assert not page.exception
+    assert any(node.value == "反应不明确 · 旧版理由" for node in page.text)
 
 
 def test_daily_context_tracks_hourly_price_but_waits_for_the_daily_close(tmp_path, monkeypatch):

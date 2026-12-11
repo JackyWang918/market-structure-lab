@@ -1,5 +1,4 @@
 import argparse
-import re
 import sqlite3
 from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta
@@ -19,7 +18,7 @@ from zec_replay.data import (
     Candle, DataError, _download_range, completed_daily_window, normalize, read_csv, refresh_market_cache, replay_window,
 )
 from zec_replay.deepseek import (
-    DeepSeekConfig, DeepSeekError, Position, Review, load_review, market_payload, read_config, request_review, review_key,
+    DeepSeekError, Position, Review, load_review, market_payload, read_config, request_review, review_key,
     save_review,
 )
 from zec_replay.evidence import Breakout, check_reference_range
@@ -27,7 +26,7 @@ from zec_replay.hourly import hourly_simulation
 from zec_replay.live import POSITION_LEVERAGE, POSITION_QUANTITY, live_monitor, position_policy_issues
 from zec_replay.live_structure import close_check_lines
 from zec_replay.live_history_table import live_history_table
-from zec_replay.news import FED, FED_RSS, read_source, summarize_news
+from zec_replay.news import FED, FED_RSS, read_source
 from zec_replay.price_action import describe_price_action
 from zec_replay.scoring import DIRECTION_THRESHOLD, score_replay
 from zec_replay.simulator import (
@@ -460,7 +459,14 @@ def group_chart_news(
     articles = {}
     for hour, report in records:
         if datetime.fromisoformat(hour) <= closes[-1]:
-            for item in (report.get("news") or {}).get("items", ()):
+            news = report.get("news") or {}
+            events_by_source = {}
+            for event in (news.get("review") or {}).get("events", ()):
+                for source_id in event["source_ids"]:
+                    events_by_source.setdefault(source_id, event)
+            for item in news.get("items", ()):
+                if event := events_by_source.get(item["id"]):
+                    item = {**item, "event": event}
                 articles.setdefault(item["url"], item)
     for item in archive:
         articles.setdefault(item["url"], item)
@@ -561,24 +567,17 @@ def follow_latest_live_record() -> None:
     st.session_state.pop("live_record_hour", None)
 
 
-@st.cache_data(ttl=3600, max_entries=256, show_spinner=False)
-def chinese_news_digest(
-    articles: tuple[tuple[str, str, str], ...], model: str, _config: DeepSeekConfig,
-) -> tuple[tuple[str, str], ...]:
-    try:
-        return summarize_news(_config, articles)
-    except DeepSeekError:
-        return tuple((title if re.search(r"[\u4e00-\u9fff]", title) else f"{source}新闻", "中文要点暂不可用，可查看原文。")
-                     for source, title, _ in articles)
-
-
-def news_cards(items: list[dict]) -> list[tuple[str, str]]:
-    config = read_config()
-    articles = tuple((item["source"], item["title"], item.get("summary") or "") for item in items)
-    cards = []
-    for offset in range(0, len(articles), 6):
-        cards.extend(chinese_news_digest(articles[offset:offset + 6], config.model, config))
-    return cards
+def show_news_events(events: list[dict]) -> None:
+    for event in events:
+        st.subheader(event["title"])
+        st.caption(f"{event['status']} · 与 ETH 的关联程度为{event['relevance']}")
+        st.text(event["fact"])
+        st.text(f"与 ETH 的关系 · {event['why_eth']}")
+        if event["event_time"]:
+            st.caption(f"事件时间的原文表述 · {event['event_time']}")
+        if event["follow_up"]:
+            st.text(f"待核实 · {event['follow_up']}")
+        st.caption("引用新闻 · " + "、".join(event["source_ids"]))
 
 
 def show_live_news(news: dict) -> None:
@@ -590,18 +589,26 @@ def show_live_news(news: dict) -> None:
             st.info("FOMC 决议已安排发布，结果待确认。")
         if error := news.get("review_error"):
             st.warning(error)
+        if news.get("review_pending"):
+            st.caption("新闻正在独立整理，下单判断无需等待。")
         review = news.get("review") or {}
         if review:
             st.text(review["summary"])
+            show_news_events(review.get("events", []))
+            if "entries" in review:
+                st.caption("历史记录沿用当时的新闻与 K 线解读。")
         elif not news["items"] and any(status == "已取得" for status in news["sources"].values()):
             st.caption("已返回的来源没有筛选到相关快讯。")
         entries = {item["id"]: item for item in review.get("entries", ())}
-        for item, (title, summary) in zip(news["items"], news_cards(news["items"])):
-            published = item["published"] or item["seen"]
-            label = "源提供时间" if item["published"] else "本轮取得时间"
-            st.caption(f"{item['id']} · {item['source']} · {item['category']} · {label} {time_label(datetime.fromisoformat(published))}")
-            st.text(title)
-            st.text(summary)
+        for item in news["items"]:
+            times = []
+            for key, label in (("published", "来源发布时间"), ("seen", "本轮取得时间")):
+                if stamp := item.get(key):
+                    times.append(f"{label} {time_label(datetime.fromisoformat(stamp))}")
+            st.caption(" · ".join((item["id"], item["source"], item["category"], *times)))
+            st.text(item["title"])
+            if (excerpt := item.get("summary")) and excerpt != item["title"]:
+                st.text(excerpt)
             st.link_button(f"查看 {item['id']} 原文", item["url"])
             if entry := entries.get(item["id"]):
                 st.text(f"{entry['reaction']} · {entry['reason']}")
@@ -611,13 +618,15 @@ def show_live_news(news: dict) -> None:
 
 def show_chart_news(hour: datetime, items: list[dict]) -> None:
     with st.expander(f"{time_label(hour)} 收盘 K 线对应新闻（北京时间）", expanded=True):
-        for item, (title, summary) in zip(items, news_cards(items)):
+        for item in items:
+            event = item.get("event") or {}
             stamp = datetime.fromisoformat(item.get("published") or item["seen"])
             time_kind = "源时间" if item.get("published") else "取得时间"
             origin = " · 官方历史补充" if item.get("archive") else ""
             st.caption(f"{item['source']} · {time_kind} {time_label(stamp)}{origin}")
-            st.text(title)
-            st.text(summary)
+            st.text(event.get("title") or item["title"])
+            if summary := event.get("fact") or item.get("summary"):
+                st.text(summary)
             st.link_button("查看原文", item["url"])
 
 

@@ -1,7 +1,9 @@
 import hmac
 import json
+import logging
 import os
 import sqlite3
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -24,10 +26,11 @@ from .deepseek import (
 )
 from .evidence import check_reference_range
 from .live_structure import assess_close, close_check_lines, position_identity, unchanged_levels
-from .news import FED, FEEDER, NEWS_LEAD, NewsSnapshot, analyze_news, news_context, prefetch_news, read_news_config, refresh_fomc
+from .news import BINANCE_SQUARE, FED, NEWS_LEAD, NewsSnapshot, analyze_news, news_context, prefetch_news, read_news_config, refresh_fomc
 from .wecom import DELIVERY_POLL_SECONDS, NotificationError, TradeNotifications, read_webhook
 
 LIVE_LEDGER = PROJECT_DIR / "data" / "live_monitor.sqlite3"
+LOGGER = logging.getLogger(__name__)
 CLOSE_DELAY = timedelta(seconds=15)
 FOMC_REFRESH_DELAY = timedelta(seconds=2)
 POSITION_MARGIN_TYPE = "ISOLATED"
@@ -198,7 +201,7 @@ def position_policy_issues(configuration: dict | None, positions: list[dict]) ->
 
 def analyze_symbol(
     config: DeepSeekConfig, symbol: str, positions: list[dict], cutoff: datetime, checked: datetime,
-    *, captured_market: dict | None = None, close_levels: dict | None = None,
+    *, close_levels: dict | None = None,
 ) -> list[dict]:
     start = cutoff - CHART_BARS * BAR_DURATION
     candles = normalize(_download_range(start, cutoff, symbol=symbol), cutoff)
@@ -216,8 +219,6 @@ def analyze_symbol(
     })
     if positions:
         market["已登记失效位"] = dict(close_levels or {})
-    if captured_market is not None:
-        captured_market.update(market)
     result = request_completion(config, json.dumps(market, ensure_ascii=False), LIVE_PROMPT, 1400)
     prices = {row[0]: dict(zip(CANDLE_FIELDS, row[1:5])) for row in market["K线"]}
     try:
@@ -276,8 +277,7 @@ def read_order_fills(credentials: BinanceCredentials, order_id: int, cutoff: dat
 
 
 def check_account(
-    credentials: BinanceCredentials, config: DeepSeekConfig, cutoff: datetime, *, captured_market: dict | None = None,
-    previous_report: dict | None = None,
+    credentials: BinanceCredentials, config: DeepSeekConfig, cutoff: datetime, *, previous_report: dict | None = None,
 ) -> dict:
     server_ms, stamp = read_server_time()
     if hour_open(stamp) != cutoff:
@@ -295,8 +295,7 @@ def check_account(
     except (DataError, LiveError) as exc:
         account["configuration_error"] = str(exc)
     try:
-        assessments = analyze_symbol(config, SYMBOL, positions, cutoff, checked, captured_market=captured_market,
-                                     close_levels=levels)
+        assessments = analyze_symbol(config, SYMBOL, positions, cutoff, checked, close_levels=levels)
         results[SYMBOL] = {"assessments": assessments}
         for item in assessments:
             check = item.get("close_check", {})
@@ -452,19 +451,21 @@ class LiveMonitor:
     def _reconcile_orders(self, conn: sqlite3.Connection, credentials: BinanceCredentials) -> None:
         statuses = sorted(UNRESOLVED_ORDER_STATUSES)
         rows = conn.execute(
-            """SELECT hour, result FROM checks WHERE json_extract(result, '$.order.status') IN (?, ?, ?, ?)""",
+            """SELECT hour, json_extract(result, '$.order')
+               FROM checks WHERE json_extract(result, '$.order.status') IN (?, ?, ?, ?)""",
             statuses,
         ).fetchall()
         for slot, raw in rows:
-            report = json.loads(raw)
-            order = report["order"]
+            order = json.loads(raw)
             try:
                 order.update(query_order(credentials, order["client_id"]))
             except ExchangeError as exc:
                 if exc.code != -2013 or order["status"] not in {"SUBMITTING", "UNKNOWN"}:
                     raise
                 order.update(status="NOT_FOUND", message="此委托号未在币安查到，原小时不重发。")
-            self._save(conn, slot, report)
+            with conn:
+                conn.execute("UPDATE checks SET result = json_set(result, '$.order', json(?)) WHERE hour = ?",
+                             (json.dumps(order), slot))
             if order["status"] in UNRESOLVED_ORDER_STATUSES:
                 raise LiveError("前一笔委托尚未完成，等待币安确认。")
 
@@ -511,8 +512,34 @@ class LiveMonitor:
         except (DataError, LiveError) as exc:
             order.update(status="UNKNOWN", message=str(exc))
 
+    @staticmethod
+    def _news_review_result(review: Future) -> tuple[str, dict | str]:
+        try:
+            return "review", review.result()
+        except DeepSeekError as exc:
+            return "review_error", str(exc)
+        except Exception:
+            LOGGER.warning("News analysis failed", exc_info=True)
+            return "review_error", "新闻解读未完成。"
+
+    def _save_news_review(self, slot: str, frozen: str, review: Future) -> None:
+        key, value = self._news_review_result(review)
+        try:
+            with closing(self._connect()) as conn, conn:
+                # Update the news only. A concurrent order reconciliation can touch the same hour.
+                conn.execute(
+                    """UPDATE checks SET result = json_set(json_remove(result, '$.news.review_pending'),
+                                                          ?, json(?))
+                       WHERE hour = ? AND json_extract(result, '$.news.frozen') = ?
+                                      AND json_extract(result, '$.news.review_pending') = 1""",
+                    (f"$.news.{key}", json.dumps(value, ensure_ascii=False), slot, frozen),
+                )
+        except (OSError, sqlite3.Error):
+            LOGGER.warning("Could not save news analysis for %s", slot, exc_info=True)
+
     def _tick(
-        self, cutoff: datetime, credentials: BinanceCredentials, config: DeepSeekConfig, *, news: NewsSnapshot | None = None,
+        self, cutoff: datetime, credentials: BinanceCredentials, config: DeepSeekConfig, *,
+        news: dict | None = None, review: Future | None = None,
     ) -> None:
         slot = cutoff.isoformat()
         with closing(self._connect()) as conn:
@@ -523,34 +550,37 @@ class LiveMonitor:
                 ).rowcount
             if not claimed:
                 return
-            context = news_context(news, datetime.now(UTC)) if news is not None else None
-            market = {} if context and context["items"] else None
             previous = conn.execute(
                 "SELECT result FROM checks WHERE hour < ? AND json_type(result, '$.positions') = 'array' "
                 "ORDER BY hour DESC LIMIT 1", (slot,),
             ).fetchone()
-            options = {"previous_report": json.loads(previous[0])} if previous else {}
-            if market is not None:
-                options["captured_market"] = market
+            options = {}
+            if previous:
+                previous_report = json.loads(previous[0])
+                previous_report.pop("news", None)
+                options["previous_report"] = previous_report
             try:
                 result = check_account(credentials, config, cutoff, **options)
             except (DataError, DeepSeekError, LiveError) as exc:
                 result = {"error": str(exc)}
-            if context is not None:
-                result["news"] = context
             if self.execute_orders and "error" not in result:
                 self._execute(conn, slot, result, credentials, cutoff)
+            if news is not None:
+                result["news"] = news
+                if review is not None:
+                    if review.done():
+                        key, value = self._news_review_result(review)
+                        news[key] = value
+                    else:
+                        news["review_pending"] = True
             self._save(conn, slot, result)
             if result.get("order"):
                 self._notification_wakeup.set()
-            if market and not self._stop.is_set():
-                try:
-                    context["review"] = analyze_news(config, market, context)
-                except DeepSeekError as exc:
-                    context["review_error"] = str(exc)
-                self._save(conn, slot, result)
+            if review is not None and news is not None and news.get("review_pending"):
+                review.add_done_callback(lambda completed: self._save_news_review(slot, news["frozen"], completed))
 
     def _monitor(self) -> None:
+        news_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="news-review")
         try:
             credentials, config = read_credentials(), read_config()
             if not credentials.key or not credentials.secret:
@@ -564,17 +594,28 @@ class LiveMonitor:
                     self._notification_thread.start()
             news_config = read_news_config()
             snapshot = checked_hour = fed_rechecked = None
+            context = review = None
+
+            def prepare_news(snapshot: NewsSnapshot) -> tuple[dict, Future | None]:
+                selected = news_context(snapshot, datetime.now(UTC))
+                return selected, news_worker.submit(analyze_news, config, selected) if selected["items"] else None
+
             while not self._stop.is_set():
                 now = datetime.now(UTC)
                 cutoff = hour_open(now)
                 due = cutoff + CLOSE_DELAY
                 if now >= due and cutoff != checked_hour:
-                    news = None
+                    report_news = report_review = None
                     if news_config.enabled:
-                        news = snapshot if snapshot and snapshot.cutoff == cutoff else NewsSnapshot(
-                            cutoff, sources={FEEDER: "错过预取", FED: "错过预取"},
-                        )
-                    self._tick(cutoff, credentials, config, news=news)
+                        if snapshot and snapshot.cutoff == cutoff:
+                            if context is None:
+                                context, review = prepare_news(snapshot)
+                            report_news, report_review = context, review
+                        else:
+                            report_news = news_context(NewsSnapshot(
+                                cutoff, sources={BINANCE_SQUARE: "错过预取", FED: "错过预取"},
+                            ), now)
+                    self._tick(cutoff, credentials, config, news=report_news, review=report_review)
                     checked_hour = cutoff
                     continue
 
@@ -584,6 +625,9 @@ class LiveMonitor:
                     prefetch_at = next_hour - NEWS_LEAD
                     if now >= prefetch_at and (snapshot is None or snapshot.cutoff != next_hour):
                         snapshot = prefetch_news(news_config, next_hour)
+                        context = review = None
+                        if not snapshot.scheduled_fomc:
+                            context, review = prepare_news(snapshot)
                         continue
                     if now < prefetch_at:
                         wakeups.append(prefetch_at)
@@ -597,12 +641,15 @@ class LiveMonitor:
                             available = (due - now).total_seconds() - 6
                             if available >= 1:
                                 snapshot = refresh_fomc(snapshot, timeout=min(5, available))
+                                context, review = prepare_news(snapshot)
                                 continue
                 self._stop.wait(max(0, (min(wakeups) - datetime.now(UTC)).total_seconds()))
         except (LiveError, OSError, sqlite3.Error) as exc:
             self._stop.set()
             with self._lock:
                 self._error = str(exc)
+        finally:
+            news_worker.shutdown(wait=False, cancel_futures=True)
 
     def _notify_trades(self, credentials: BinanceCredentials, webhook: str) -> None:
         try:
