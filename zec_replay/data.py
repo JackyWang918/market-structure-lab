@@ -1,6 +1,8 @@
 import csv
 import json
 import math
+import os
+import re
 from bisect import bisect_right
 from calendar import monthrange
 from collections.abc import Iterable
@@ -23,10 +25,40 @@ EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 MILLISECOND = timedelta(milliseconds=1)
 CSV_FIELDS = ("open_time", "close_time", "open", "high", "low", "close", "volume")
 MARKET_REFRESH_LOCK = Lock()
+BINANCE_BACKOFF_LOCK = Lock()
+_binance_backoff_until = EPOCH
 
 
 class DataError(RuntimeError):
     pass
+
+
+def check_binance_backoff() -> None:
+    configured = os.getenv("BINANCE_API_BACKOFF_UNTIL", "")
+    with BINANCE_BACKOFF_LOCK:
+        until = _binance_backoff_until
+    if configured:
+        try:
+            until = max(until, datetime.fromisoformat(configured).astimezone(UTC))
+        except ValueError:
+            raise DataError("BINANCE_API_BACKOFF_UNTIL 应使用带时区的 ISO 8601 时间。") from None
+    if datetime.now(UTC) < until:
+        raise DataError(f"币安访问暂时限流，暂停请求至北京时间 {until.astimezone(DISPLAY_ZONE):%Y-%m-%d %H:%M:%S}。")
+
+
+def observe_binance_rate_limit(status: int, retry_after: str | None, body: str) -> None:
+    if status not in (418, 429):
+        return
+    deadline = re.search(r"banned until (\d{13})\b", body)
+    now = datetime.now(UTC)
+    if deadline:
+        until = EPOCH + int(deadline[1]) * MILLISECOND
+    else:
+        seconds = int(retry_after) if retry_after and retry_after.isdecimal() else 60
+        until = now + timedelta(seconds=max(1, seconds))
+    global _binance_backoff_until
+    with BINANCE_BACKOFF_LOCK:
+        _binance_backoff_until = max(_binance_backoff_until, until)
 
 
 @dataclass(frozen=True)
@@ -147,13 +179,19 @@ def request_json(endpoint: str, **params):
     if params:
         url = f"{url}?{urlencode(params)}"
     for attempt in range(1, REQUEST_ATTEMPTS + 1):
+        check_binance_backoff()
         try:
             with urlopen(url, timeout=REQUEST_TIMEOUT) as response:
                 return json.load(response)
         except (OSError, ValueError) as exc:
             if isinstance(exc, HTTPError):
                 with exc:
-                    reason = f"HTTP {exc.code} {exc.reason} {exc.read(400).decode('utf-8', errors='replace')}"
+                    body = exc.read(400).decode("utf-8", errors="replace")
+                    if exc.code in (418, 429):
+                        observe_binance_rate_limit(exc.code, exc.headers.get("Retry-After") if exc.headers else None, body)
+                        check_binance_backoff()
+                        raise DataError(f"币安暂时限流（HTTP {exc.code}）。") from None
+                    reason = f"HTTP {exc.code} {exc.reason} {body}"
             else:
                 reason = str(exc.reason) if isinstance(exc, URLError) else str(exc)
             if attempt == REQUEST_ATTEMPTS:

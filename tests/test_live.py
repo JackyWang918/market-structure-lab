@@ -1,19 +1,21 @@
 import hmac
 import io
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from urllib.parse import urlsplit
 
 import pytest
 
-from zec_replay import live
+from zec_replay import live, wecom
+from zec_replay.data import Candle
 from zec_replay.deepseek import DeepSeekConfig, candle_time
 from zec_replay.demo import from_closes
 
 
 def position(side="LONG", amount="1"):
     return dict(symbol="ETHUSDT", positionSide=side, positionAmt=amount, entryPrice="100",
-                markPrice="103", liquidationPrice="50", unRealizedProfit="3")
+                markPrice="103", liquidationPrice="50", unRealizedProfit="3", updateTime=122000)
 
 
 def test_binance_reads_signed_positions_and_preserves_both_hedge_legs(monkeypatch):
@@ -31,6 +33,7 @@ def test_binance_reads_signed_positions_and_preserves_both_hedge_legs(monkeypatc
     monkeypatch.setattr(live, "urlopen", open_position_request)
     positions = live.read_positions(live.BinanceCredentials("test-key", "test-secret"), 123000)
     assert [(item["side"], item["quantity"]) for item in positions] == [("LONG", "1"), ("SHORT", "2")]
+    assert all(item["updateTime"] == 122000 for item in positions)
 
 
 def test_live_analysis_sends_only_closed_candles_and_verifies_original_price(monkeypatch):
@@ -57,7 +60,8 @@ def test_live_analysis_sends_only_closed_candles_and_verifies_original_price(mon
     monkeypatch.setattr(live, "request_completion", completion)
     holdings = [{"symbol": "BTCUSDT", "side": "LONG", "unRealizedProfit": "999"}]
     (assessment,) = live.analyze_symbol(DeepSeekConfig("test"), "BTCUSDT", holdings, cutoff, cutoff)
-    assert assessment["action"] == "全平"
+    assert assessment["action"] == "继续观察"
+    assert assessment["proposed_action"] == "全平"
     assert assessment["reference"]["price"] == candles[-2].low
 
 
@@ -161,3 +165,118 @@ def test_timeout_reconciles_without_resubmitting_and_persists_order_intent(tmp_p
     assert calls == ["POST", "GET"]
     order = monitor.recent(1)[0][1]["order"]
     assert (order["status"], order["order_id"], order["executed_quantity"]) == ("FILLED", 123, "0.1")
+
+
+def test_short_close_uses_previous_hour_level_and_sends_verified_evidence(tmp_path, monkeypatch):
+    hour = timedelta(hours=1)
+    first = datetime(2026, 12, 10, 14, tzinfo=UTC)  # 22:00 Beijing
+    observed = first + 5 * hour  # 03:00 Beijing
+    disputed = observed + hour
+    candles = tuple(Candle(first + (i - 1) * hour, first + i * hour, *ohlc, 100)
+                    for i, ohlc in enumerate([
+                        (1473.25, 1494.00, 1457.57, 1469.89), (1469.88, 1482.67, 1460.32, 1462.74),
+                        (1462.73, 1465.83, 1445.14, 1456.58), (1456.57, 1476.92, 1455.53, 1471.92),
+                        (1471.92, 1476.69, 1467.25, 1468.50), (1468.50, 1473.37, 1459.72, 1463.22),
+                        (1463.23, 1478.95, 1461.42, 1471.68),
+                        (1471.68, 1501.00, 1470.00, 1494.00),  # touches on the close, exceeds intrabar
+                        (1494.00, 1501.00, 1490.00, 1495.00),  # genuinely closes beyond, AI unavailable
+                        (1495.00, 1501.00, 1492.00, 1495.50),
+                    ]))
+    position = {"symbol": "ETHUSDT", "side": "SHORT", "entryPrice": "1480.76", "quantity": "0.100",
+                "updateTime": 1796900000000}
+    credentials, config = live.BinanceCredentials("key", "secret"), DeepSeekConfig("test")
+    cutoff = observed
+    calls = []
+    ledger = tmp_path / "live.sqlite3"
+    monkeypatch.setattr(live, "read_server_time", lambda: (123, cutoff))
+    monkeypatch.setattr(live, "read_positions", lambda *_: [position])
+    monkeypatch.setattr(live, "read_hedge_mode", lambda *_: False)
+    monkeypatch.setattr(live, "read_symbol_configuration", lambda *_: {"margin_type": "ISOLATED", "leverage": 10})
+    monkeypatch.setattr(live, "_download_range", lambda *_args, **_opts: candles)
+
+    def completion(_config, payload, *_args):
+        market = json.loads(payload)
+        levels = market["已登记失效位"]
+        ref = {"time": "2026-12-10 22:00", "field": "高", "price": 1}
+        if cutoff == observed:
+            assert not levels
+            return {"positions": [{"side": "SHORT", "action": "继续观察", "reason": "仍在区间内。",
+                                    "condition": "小时收盘高于1494确认失效。", "reference": ref, "invalidation": ref}]}
+        assert levels["SHORT"]["reference"]["price"] == 1494.0
+        if cutoff == disputed + 2 * hour:
+            raise live.DeepSeekError("临时不可用")
+        return {"positions": [{"side": "SHORT", "action": "全平", "reason": "1471.92 已上破 1482.67。",
+                                "condition": "观察1459.72。",
+                                "reference": {"time": "2026-12-11 01:00", "field": "收"},
+                                "invalidation": {"time": "2026-12-11 03:00", "field": "低"}}]}
+
+    def submit(_credentials, params, *_args):
+        calls.append(params)
+        return {"order_id": 123, "status": "FILLED", "executed_quantity": "0.100", "average_price": "1495.50"}
+
+    monkeypatch.setattr(live, "request_completion", completion)
+    monkeypatch.setattr(live, "submit_order", submit)
+    for cutoff in (observed, disputed, disputed + hour, disputed + 2 * hour, disputed + 3 * hour):
+        monitor = live.LiveMonitor(ledger)
+        monitor.execute_orders = True
+        monitor._tick(cutoff, credentials, config)
+
+    confirmed, unavailable, touched, blocked, registered = [report for _, report in monitor.recent()]
+    assert registered["close_levels"]["SHORT"]["registered_at"] == "2026-12-11 03:00"
+    assert blocked["order"]["status"] == touched["order"]["status"] == "SKIPPED"
+    (assessment,) = blocked["results"]["ETHUSDT"]["assessments"]
+    assert (assessment["action"], assessment["proposed_action"]) == ("继续观察", "全平")
+    assert assessment["close_check"]["close"]["price"] == 1471.68
+    assert unavailable["close_levels"] == registered["close_levels"]
+    assert "临时不可用" == unavailable["results"]["ETHUSDT"]["error"]
+    assert confirmed["order"]["status"] == "FILLED"
+    (params,) = calls
+    assert (params["side"], params["reduceOnly"], params["quantity"]) == ("BUY", "true", "0.100")
+    _, evidence = wecom.trade_messages(confirmed, "2026-12-11 07:00:20", Decimal(0), {}, Decimal(0), {})
+    assert "严格高于 1494.0" in evidence and "2026-12-11 07:00 · 1495.5" in evidence
+    assert "2026-12-10 22:00 · 高 1494.0" in evidence
+    assert "已上破 1482.67" not in evidence and "1459.72" not in evidence
+
+
+@pytest.mark.parametrize(("price", "high", "low", "expected"), [
+    (99, 101, 98, "passed"), (100, 101, 98, "not_breached"), (101, 102, 98, "not_breached"),
+])
+def test_long_close_requires_strictly_lower_current_close(price, high, low, expected):
+    from zec_replay.live_structure import assess_close
+
+    first, now = "2026-01-01 08:00", "2026-01-01 09:00"
+    level = {"registered_at": first, "reference": {"time": first, "field": "低", "price": 100}}
+    check = assess_close("LONG", "全平", level, None, {now: {"高": high, "低": low, "收": price}}, now,
+                         trackable=True)
+    assert check["status"] == expected
+
+
+def test_changed_position_or_flat_hour_does_not_inherit_old_level():
+    from zec_replay.live_structure import unchanged_levels
+
+    position = {"side": "SHORT", "quantity": "0.100", "entryPrice": "1480.76", "updateTime": 123}
+    levels = {"SHORT": {"registered_at": "2026-12-11 03:00", "reference": {"price": 1494}}}
+    report = {"positions": [position], "close_levels": levels}
+    assert unchanged_levels(report, [{**position, "quantity": "0.1", "markPrice": "1470"}]) == levels
+    for changed in ({"updateTime": 124}, {"updateTime": None}, {"entryPrice": "1480.75"}, {"quantity": "0.2"}):
+        assert unchanged_levels(report, [{**position, **changed}]) == {}
+    assert unchanged_levels({**report, "positions": []}, [position]) == {}
+
+
+@pytest.mark.parametrize(("action", "ref_time", "field", "status"), [
+    ("全平", "2026-01-01 08:00", "高", "pending"),
+    ("继续观察", "2026-01-01 08:00", "高", "registered"),
+    ("继续观察", "2026-01-01 08:00", "低", "pending"),
+    ("继续观察", "2026-01-01 09:00", "高", "pending"),
+    ("继续观察", "2026-01-01 07:00", "高", "pending"),
+])
+def test_no_same_hour_close_and_candidate_must_cite_an_earlier_bar(action, ref_time, field, status):
+    from zec_replay.live_structure import assess_close
+
+    prices = {"2026-01-01 08:00": {"高": 110, "低": 99, "收": 105},
+              "2026-01-01 09:00": {"高": 106, "低": 102, "收": 104}}
+    check = assess_close("SHORT", action, None, {"time": ref_time, "field": field, "price": 1}, prices,
+                         "2026-01-01 09:00", trackable=True)
+    assert check["status"] == status
+    if status == "registered":
+        assert check["level"]["reference"]["price"] == 110

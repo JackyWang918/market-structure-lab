@@ -4,9 +4,10 @@ from datetime import timedelta
 from html import escape
 
 import pytest
+import streamlit as st
 from streamlit.testing.v1 import AppTest
 
-from zec_replay import config, data, deepseek, live, simulator
+from zec_replay import config, data, deepseek, live, news, simulator
 from zec_replay.config import BAR_DURATION, CHART_BARS, PROJECT_DIR
 from zec_replay.data import read_csv, replay_window, write_csv
 from zec_replay.demo import from_closes
@@ -166,9 +167,19 @@ def test_live_history_links_decision_and_chart_with_actual_fills_only(monkeypatc
             "order": {"action": action, "status": status, "executed_quantity": "0.1" if status == "FILLED" else "0",
                       "average_price": str(candles[index].close)},
         }))
+        if index == 2:
+            decision = records[0][1]["results"]["ETHUSDT"]["assessments"][0]
+            decision.update(proposed_action="全平", close_check={
+                "side": "LONG", "status": "not_breached", "close": {"time": "2025-01-01 11:00", "price": 105},
+                "level": {"registered_at": "2025-01-01 10:00", "reference": {
+                    "time": "2025-01-01 09:00", "field": "低", "price": 99,
+                }},
+            })
+            records[0][1]["order"].update(action="全平", status="SKIPPED")
     monkeypatch.setattr(live.live_monitor, "recent", lambda limit: records)
     monkeypatch.setattr(live.live_monitor, "status", lambda: (True, False, None))
     monkeypatch.setattr(data, "_download_range", lambda start, end, *, symbol: candles)
+    monkeypatch.setattr(news, "read_source", lambda *args, **kwargs: ((), "已取得"))
     monkeypatch.setattr(sys, "argv", ["app.py"])
     page = AppTest.from_file(PROJECT_DIR / "app.py")
     page.query_params["view"] = "live"
@@ -176,7 +187,7 @@ def test_live_history_links_decision_and_chart_with_actual_fills_only(monkeypatc
     assert not page.exception
     assert not page.selectbox
     table = json.loads(page.get("bidi_component")[0].proto.json)
-    action_column = table["columns"].index("AI 动作")
+    action_column = table["columns"].index("决策动作")
     assert [item["values"][action_column] for item in table["rows"]] == ["全平", "继续观察", "开多"]
     assert any(node.value == "reason-3" for node in page.text)
 
@@ -188,11 +199,40 @@ def test_live_history_links_decision_and_chart_with_actual_fills_only(monkeypatc
     page.run()
     assert not page.exception
     assert any(node.value == "历史决策" for node in page.subheader)
+    assert any("AI 提议全平，未通过结构核验" in node.value for node in page.warning)
+    assert any("小时收盘严格低于 99" in node.value for node in page.caption)
     assert any(node.value == "reason-2" for node in page.text)
     assert traces()[0]["close"] == [100, 103, 105]
     assert [item["name"] for item in traces()[1:]] == ["开多"]
     next(button for button in page.button if button.label == "回到最新").click().run()
     assert any(node.value == "reason-3" for node in page.text)
+
+
+def test_live_chart_links_news_to_the_hour_after_an_exact_open(monkeypatch):
+    st.cache_data.clear()
+    candles = from_closes((100, 103, 105))
+    stamp = candles[0].close_time
+    news_item = news.NewsItem(news.FED, "Policy statement", "https://www.federalreserve.gov/newsevents/pressreleases/test.htm",
+                              stamp, stamp, "货币政策", "Published policy summary.")
+    report = {"checked": candles[-1].close_time.isoformat(), "positions": [], "results": {}}
+    monkeypatch.setattr(live.live_monitor, "recent", lambda limit: [(report["checked"], report)])
+    monkeypatch.setattr(data, "_download_range", lambda start, end, *, symbol: candles)
+    monkeypatch.setattr(news, "read_source", lambda *args, **kwargs: ((news_item,), "已取得"))
+    monkeypatch.setattr(news, "summarize_news", lambda *args: (("美联储发布政策声明", "正文已给出政策要点。"),))
+    monkeypatch.setattr(sys, "argv", ["app.py"])
+    page = AppTest.from_file(PROJECT_DIR / "app.py")
+    page.query_params["view"] = "live"
+    page.run()
+    assert not page.exception
+    chart = json.loads(page.get("plotly_chart")[0].proto.spec)
+    marker = chart["data"][-1]
+    assert marker["name"] == "新闻"
+    assert marker["x"] == [chart["data"][0]["x"][1]]
+    assert marker["customdata"] == [candles[1].close_time.isoformat()]
+    assert any(node.value == "美联储发布政策声明" for node in page.text)
+    assert any(node.value == "正文已给出政策要点。" for node in page.text)
+    assert not any(node.value == "Published policy summary." for node in page.text)
+    assert any("官方历史补充" in node.value for node in page.caption)
 
 
 def test_daily_context_tracks_hourly_price_but_waits_for_the_daily_close(tmp_path, monkeypatch):

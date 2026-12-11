@@ -1,6 +1,7 @@
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from math import ceil
-from urllib.error import URLError
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -80,6 +81,21 @@ def test_request_retries_then_reports_endpoint_and_reason(monkeypatch):
     with pytest.raises(data.DataError, match=r"尝试 3 次.*fapi/v1/time.*test timeout"):
         data.request_json("/fapi/v1/time")
     assert len(calls) == data.REQUEST_ATTEMPTS
+
+
+def test_binance_rate_limit_pauses_requests_without_retries(monkeypatch):
+    monkeypatch.setattr(data, "_binance_backoff_until", data.EPOCH)
+    calls = []
+
+    def limited(url, timeout):
+        calls.append(url)
+        raise HTTPError(url, 429, "Too Many Requests", {"Retry-After": "60"}, BytesIO(b'{}'))
+
+    monkeypatch.setattr(data, "urlopen", limited)
+    for _ in range(2):
+        with pytest.raises(data.DataError, match="币安访问暂时限流"):
+            data.request_json("/fapi/v1/time")
+    assert len(calls) == 1
 
 
 def test_refresh_downloads_only_missing_closed_bars_and_can_be_repeated(tmp_path, monkeypatch):

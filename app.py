@@ -1,6 +1,7 @@
 import argparse
+import re
 import sqlite3
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta
 from html import escape
 from math import isfinite
@@ -18,12 +19,15 @@ from zec_replay.data import (
     Candle, DataError, _download_range, completed_daily_window, normalize, read_csv, refresh_market_cache, replay_window,
 )
 from zec_replay.deepseek import (
-    DeepSeekError, Position, Review, load_review, market_payload, read_config, request_review, review_key, save_review,
+    DeepSeekConfig, DeepSeekError, Position, Review, load_review, market_payload, read_config, request_review, review_key,
+    save_review,
 )
 from zec_replay.evidence import Breakout, check_reference_range
 from zec_replay.hourly import hourly_simulation
 from zec_replay.live import POSITION_LEVERAGE, POSITION_QUANTITY, live_monitor, position_policy_issues
+from zec_replay.live_structure import close_check_lines
 from zec_replay.live_history_table import live_history_table
+from zec_replay.news import FED, FED_RSS, read_source, summarize_news
 from zec_replay.price_action import describe_price_action
 from zec_replay.scoring import DIRECTION_THRESHOLD, score_replay
 from zec_replay.simulator import (
@@ -440,7 +444,42 @@ def live_fill_price(order: dict) -> float | None:
     return average if isfinite(average) and average > 0 and isfinite(quantity) and quantity > 0 else None
 
 
-def make_live_chart(candles: tuple[Candle, ...], records: list[tuple[str, dict]]) -> go.Figure:
+@st.cache_data(ttl=900)
+def official_chart_news() -> tuple[dict, ...]:
+    items, _ = read_source(FED, FED_RSS, timeout=5)
+    return tuple({
+        "source": item.source, "title": item.title, "url": item.url, "summary": item.summary,
+        "published": item.published.isoformat(), "archive": True,
+    } for item in items if item.published is not None)
+
+
+def group_chart_news(
+    candles: tuple[Candle, ...], records: list[tuple[str, dict]], archive: tuple[dict, ...],
+) -> dict[datetime, list[dict]]:
+    closes = [candle.close_time for candle in candles]
+    articles = {}
+    for hour, report in records:
+        if datetime.fromisoformat(hour) <= closes[-1]:
+            for item in (report.get("news") or {}).get("items", ()):
+                articles.setdefault(item["url"], item)
+    for item in archive:
+        articles.setdefault(item["url"], item)
+
+    groups: dict[datetime, list[dict]] = {}
+    for item in articles.values():
+        stamp = datetime.fromisoformat(item.get("published") or item["seen"])
+        index = bisect_right(closes, stamp)
+        if index < len(candles) and candles[index].open_time <= stamp:
+            groups.setdefault(closes[index], []).append(item)
+    for items in groups.values():
+        items.sort(key=lambda item: datetime.fromisoformat(item.get("published") or item["seen"]))
+    return groups
+
+
+def make_live_chart(
+    candles: tuple[Candle, ...], records: list[tuple[str, dict]],
+    candle_news: dict[datetime, list[dict]] | None = None,
+) -> go.Figure:
     chart = make_chart(candles)
     fills = {name: [] for name in TRADE_MARKERS if name != "反手"}
     visible_hours = {candle.close_time for candle in candles}
@@ -473,6 +512,19 @@ def make_live_chart(candles: tuple[Candle, ...], records: list[tuple[str, dict]]
             hovertemplate="币安成交均价 %{customdata[0]}<br>成交量 %{customdata[1]} ETH"
                           "<br>决策时间 %{customdata[2]}（北京时间）<extra>%{fullData.name}</extra>",
         ))
+    if candle_news:
+        news_bars = [candle for candle in candles if candle.close_time in candle_news]
+        gap = (max(candle.high for candle in candles) - min(candle.low for candle in candles)) * 0.035
+        labels = [f"{len(items)} 条 · " + "、".join(escape(source) for source in dict.fromkeys(item["source"] for item in items))
+                  for candle in news_bars if (items := candle_news[candle.close_time])]
+        chart.add_trace(go.Scatter(
+            x=[local_time(candle.close_time) for candle in news_bars],
+            y=[candle.high + gap for candle in news_bars],
+            customdata=[candle.close_time.isoformat() for candle in news_bars],
+            text=labels, name="新闻", mode="markers",
+            marker=dict(symbol="circle", color="#F5BC6B", size=10, line=dict(color="#121C26", width=1)),
+            hovertemplate="%{text}<extra>新闻</extra>",
+        ))
     if len(chart.data) > 1:
         chart.data[0].showlegend = False
         chart.update_layout(legend=dict(orientation="h", x=0, y=1.02, yanchor="bottom"))
@@ -491,10 +543,11 @@ def live_record_row(hour: str, report: dict) -> dict:
     return {
         "决策时间（北京时间）": time_label(datetime.fromisoformat(hour)),
         "分析前仓位": holding or ("空仓" if "positions" in report else "—"),
-        "AI 动作": action or "—",
+        "决策动作": action or "—",
         "成交均价": price(average) if average is not None else "—",
         "委托结果": LIVE_ORDER_LABELS.get(order.get("status"), "—"),
-        "依据": error or " / ".join(item["reason"] for item in assessments) or "—",
+        "依据": error or " / ".join(close_check_lines(check)[0] if (check := item.get("close_check"))
+                                   else item["reason"] for item in assessments) or "—",
     }
 
 
@@ -508,12 +561,74 @@ def follow_latest_live_record() -> None:
     st.session_state.pop("live_record_hour", None)
 
 
+@st.cache_data(ttl=3600, max_entries=256, show_spinner=False)
+def chinese_news_digest(
+    articles: tuple[tuple[str, str, str], ...], model: str, _config: DeepSeekConfig,
+) -> tuple[tuple[str, str], ...]:
+    try:
+        return summarize_news(_config, articles)
+    except DeepSeekError:
+        return tuple((title if re.search(r"[\u4e00-\u9fff]", title) else f"{source}新闻", "中文要点暂不可用，可查看原文。")
+                     for source, title, _ in articles)
+
+
+def news_cards(items: list[dict]) -> list[tuple[str, str]]:
+    config = read_config()
+    articles = tuple((item["source"], item["title"], item.get("summary") or "") for item in items)
+    cards = []
+    for offset in range(0, len(articles), 6):
+        cards.extend(chinese_news_digest(articles[offset:offset + 6], config.model, config))
+    return cards
+
+
+def show_live_news(news: dict) -> None:
+    with st.expander("新闻分析（仅供复核）", expanded=True):
+        st.caption(f"新闻截止于 {time_label(datetime.fromisoformat(news['frozen']))}（北京时间）")
+        for source, status in news["sources"].items():
+            st.caption(f"{source} · {status}")
+        if news.get("pending_fomc"):
+            st.info("FOMC 决议已安排发布，结果待确认。")
+        if error := news.get("review_error"):
+            st.warning(error)
+        review = news.get("review") or {}
+        if review:
+            st.text(review["summary"])
+        elif not news["items"] and any(status == "已取得" for status in news["sources"].values()):
+            st.caption("已返回的来源没有筛选到相关快讯。")
+        entries = {item["id"]: item for item in review.get("entries", ())}
+        for item, (title, summary) in zip(news["items"], news_cards(news["items"])):
+            published = item["published"] or item["seen"]
+            label = "源提供时间" if item["published"] else "本轮取得时间"
+            st.caption(f"{item['id']} · {item['source']} · {item['category']} · {label} {time_label(datetime.fromisoformat(published))}")
+            st.text(title)
+            st.text(summary)
+            st.link_button(f"查看 {item['id']} 原文", item["url"])
+            if entry := entries.get(item["id"]):
+                st.text(f"{entry['reaction']} · {entry['reason']}")
+                if reference := entry.get("reference"):
+                    st.caption(f"事件后 K 线 · {reference['time']} · {reference['field']} {price(reference['price'])}")
+
+
+def show_chart_news(hour: datetime, items: list[dict]) -> None:
+    with st.expander(f"{time_label(hour)} 收盘 K 线对应新闻（北京时间）", expanded=True):
+        for item, (title, summary) in zip(items, news_cards(items)):
+            stamp = datetime.fromisoformat(item.get("published") or item["seen"])
+            time_kind = "源时间" if item.get("published") else "取得时间"
+            origin = " · 官方历史补充" if item.get("archive") else ""
+            st.caption(f"{item['source']} · {time_kind} {time_label(stamp)}{origin}")
+            st.text(title)
+            st.text(summary)
+            st.link_button("查看原文", item["url"])
+
+
 def show_live_decision(report: dict, *, in_progress: bool) -> None:
     if report.get("pending"):
         st.info("正在获取持仓并生成分析。" if in_progress else "该小时检查未完成。")
         return
     if error := report.get("error"):
         st.error(error)
+        if news := report.get("news"):
+            show_live_news(news)
         return
     st.caption(f"仓位快照于 {time_label(datetime.fromisoformat(report['checked']))} 获取")
     positions = [item for item in report["positions"] if item["symbol"] == SYMBOL]
@@ -537,19 +652,31 @@ def show_live_decision(report: dict, *, in_progress: bool) -> None:
     if result := report["results"].get(SYMBOL):
         if error := result.get("error"):
             st.warning(error)
-            return
-        for item in result["assessments"]:
+        for item in result.get("assessments", ()):
             st.markdown(f"**{LIVE_SIDE_LABELS[item['side']]} · {item['action']}**")
-            st.text(item["reason"])
-            st.text(item["condition"])
-            if ref := item["reference"]:
-                st.caption(f"K 线依据 · {ref['time']} · {ref['field']} {price(ref['price'])}")
+            if check := item.get("close_check"):
+                for line in close_check_lines(check):
+                    st.caption(line)
+                if proposed := item.get("proposed_action"):
+                    st.warning(f"AI 提议{proposed}，未通过结构核验。")
+                with st.expander("AI 原始分析（仅供复核）"):
+                    st.text(item["reason"])
+                    st.text(item["condition"])
+                    if ref := item["reference"]:
+                        st.caption(f"模型引用 · {ref['time']} · {ref['field']} {price(ref['price'])}")
+            else:
+                st.text(item["reason"])
+                st.text(item["condition"])
+                if ref := item["reference"]:
+                    st.caption(f"K 线依据 · {ref['time']} · {ref['field']} {price(ref['price'])}")
     if order := report.get("order"):
         st.markdown(f"**币安委托 · {LIVE_ORDER_LABELS.get(order['status'], order['status'])}**")
         if identifier := order.get("order_id"):
             st.caption(f"订单号 {identifier} · 成交 {order.get('executed_quantity')} ETH · 均价 {order.get('average_price')}")
         if message := order.get("message"):
             st.text(message)
+    if news := report.get("news"):
+        show_live_news(news)
 
 
 @st.fragment(run_every=15)
@@ -574,6 +701,11 @@ def show_live_monitor() -> None:
         st.caption(f"DeepSeek 接收 {SYMBOL} 的公开 K 线及对应仓位方向、数量、入场价、标记价和强平价。")
     if error:
         st.error(error)
+    notices_running, notices_error = live_monitor.notification_status()
+    if notices_running:
+        st.caption("企业微信成交通知 · 北京时间 00:00–08:00 静默，08:00 后补发")
+    if notices_error:
+        st.warning(f"企业微信通知暂未完成。{notices_error}")
     try:
         records = live_monitor.recent(limit=CHART_BARS)
     except (OSError, sqlite3.Error) as exc:
@@ -596,9 +728,22 @@ def show_live_monitor() -> None:
         except DataError as exc:
             st.warning(f"K 线暂不可用。{exc}")
         else:
-            figure = make_live_chart(candles, records)
-            st.plotly_chart(figure, width="stretch", key=f"live_chart_{selected}")
-            if len(figure.data) > 1:
+            candle_news = group_chart_news(candles, records, official_chart_news())
+            figure = make_live_chart(candles, records, candle_news)
+            if candle_news:
+                event = st.plotly_chart(figure, width="stretch", key=f"live_chart_{selected}",
+                                        on_select="rerun", selection_mode="points")
+                news_hours = {hour.isoformat(): hour for hour in candle_news}
+                chosen = next((news_hours[point["customdata"]] for point in reversed(event.selection.points)
+                               if point.get("curve_number") == len(figure.data) - 1
+                               and isinstance(point.get("customdata"), str) and point["customdata"] in news_hours),
+                              max(candle_news))
+                st.caption("橙点标记该小时内发布或取得的新闻，点击可查看详情。")
+                show_chart_news(chosen, candle_news[chosen])
+            else:
+                st.plotly_chart(figure, width="stretch", key=f"live_chart_{selected}")
+                st.caption("当前图表窗口没有可定位的新闻。")
+            if any(trace.name in TRADE_MARKERS for trace in figure.data):
                 st.caption("成交标记按决策小时定位，价格取币安实际成交均价。")
     with detail:
         st.subheader("最近一次决策" if selected == latest_hour else "历史决策")
