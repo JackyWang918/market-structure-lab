@@ -24,9 +24,10 @@ from zec_replay.deepseek import (
 from zec_replay.evidence import Breakout, check_reference_range
 from zec_replay.hourly import hourly_simulation
 from zec_replay.live import POSITION_LEVERAGE, POSITION_QUANTITY, live_monitor, position_policy_issues
-from zec_replay.live_structure import close_check_lines
+from zec_replay.live_structure import close_check_lines, live_structure_context
 from zec_replay.live_history_table import live_history_table
 from zec_replay.news import FED, FED_RSS, read_source
+from zec_replay.news_translation import NewsCardTranslations, localized_news_card, localized_news_text
 from zec_replay.price_action import describe_price_action
 from zec_replay.scoring import DIRECTION_THRESHOLD, score_replay
 from zec_replay.simulator import (
@@ -452,6 +453,18 @@ def official_chart_news() -> tuple[dict, ...]:
     } for item in items if item.published is not None)
 
 
+@st.cache_resource
+def news_card_translations() -> NewsCardTranslations:
+    return NewsCardTranslations()
+
+
+def news_review_pending(news: dict) -> bool:
+    if not news.get("review_pending"):
+        return False
+    frozen = datetime.fromisoformat(news["frozen"])
+    return datetime.now(frozen.tzinfo) < frozen + timedelta(minutes=2)
+
+
 def group_chart_news(
     candles: tuple[Candle, ...], records: list[tuple[str, dict]], archive: tuple[dict, ...],
 ) -> dict[datetime, list[dict]]:
@@ -460,14 +473,17 @@ def group_chart_news(
     for hour, report in records:
         if datetime.fromisoformat(hour) <= closes[-1]:
             news = report.get("news") or {}
-            events_by_source = {}
-            for event in (news.get("review") or {}).get("events", ()):
-                for source_id in event["source_ids"]:
-                    events_by_source.setdefault(source_id, event)
+            cards = (news.get("review") or {}).get("cards", {})
+            pending = news_review_pending(news)
             for item in news.get("items", ()):
-                if event := events_by_source.get(item["id"]):
-                    item = {**item, "event": event}
-                articles.setdefault(item["url"], item)
+                url = item["url"]
+                card = cards.get(item["id"])
+                if url not in articles:
+                    articles[url] = {**item, "card": card, "review_pending": pending}
+                elif card and not articles[url]["card"] and all(
+                    item.get(field) == articles[url].get(field) for field in ("title", "summary")
+                ):
+                    articles[url]["card"] = card
     for item in archive:
         articles.setdefault(item["url"], item)
 
@@ -569,15 +585,46 @@ def follow_latest_live_record() -> None:
 
 def show_news_events(events: list[dict]) -> None:
     for event in events:
-        st.subheader(event["title"])
+        st.subheader(localized_news_text(event["title"]) or "新闻事件")
         st.caption(f"{event['status']} · 与 ETH 的关联程度为{event['relevance']}")
-        st.text(event["fact"])
-        st.text(f"与 ETH 的关系 · {event['why_eth']}")
+        if fact := localized_news_text(event["fact"]):
+            st.text(fact)
+        if why_eth := localized_news_text(event["why_eth"]):
+            st.text(f"与 ETH 的关系 · {why_eth}")
         if event["event_time"]:
-            st.caption(f"事件时间的原文表述 · {event['event_time']}")
-        if event["follow_up"]:
-            st.text(f"待核实 · {event['follow_up']}")
+            time_zh = localized_news_text(event.get("event_time_zh")) or localized_news_text(event["event_time"])
+            st.caption(f"事件时间 · {time_zh}" if time_zh else "事件时间见来源原文。")
+        if follow_up := localized_news_text(event["follow_up"]):
+            st.text(f"待核实 · {follow_up}")
         st.caption("引用新闻 · " + "、".join(event["source_ids"]))
+
+
+def show_news_card(item: dict, card: dict | None = None, *, pending: bool = False) -> None:
+    title = item["title"]
+    summary = item.get("summary") or ""
+    if summary == title:
+        summary = ""
+    localized = localized_news_card(card or item, has_summary=bool(summary))
+    message = "简体中文译文正在生成。"
+    if not localized and not pending:
+        config = read_config()
+        if config.api_key:
+            future = news_card_translations().get(config, title, summary)
+            if future and future.done():
+                try:
+                    localized = future.result()
+                except DeepSeekError:
+                    message = "简体中文译文暂不可用，可查看原文。"
+        else:
+            message = "简体中文译文暂不可用，可查看原文。"
+    if localized:
+        st.text(localized["title"])
+        if localized["summary"] and localized["summary"] != localized["title"]:
+            st.text(localized["summary"])
+        return
+    if title_zh := localized_news_text(title):
+        st.text(title_zh)
+    st.caption(message)
 
 
 def show_live_news(news: dict) -> None:
@@ -589,11 +636,15 @@ def show_live_news(news: dict) -> None:
             st.info("FOMC 决议已安排发布，结果待确认。")
         if error := news.get("review_error"):
             st.warning(error)
-        if news.get("review_pending"):
+        pending = news_review_pending(news)
+        if pending:
             st.caption("新闻正在独立整理，下单判断无需等待。")
+        elif news.get("review_pending"):
+            st.caption("当时的新闻解读未保存，可查看逐条译文。")
         review = news.get("review") or {}
         if review:
-            st.text(review["summary"])
+            if summary := localized_news_text(review["summary"]):
+                st.text(summary)
             show_news_events(review.get("events", []))
             if "entries" in review:
                 st.caption("历史记录沿用当时的新闻与 K 线解读。")
@@ -606,12 +657,12 @@ def show_live_news(news: dict) -> None:
                 if stamp := item.get(key):
                     times.append(f"{label} {time_label(datetime.fromisoformat(stamp))}")
             st.caption(" · ".join((item["id"], item["source"], item["category"], *times)))
-            st.text(item["title"])
-            if (excerpt := item.get("summary")) and excerpt != item["title"]:
-                st.text(excerpt)
+            show_news_card(item, (review.get("cards") or {}).get(item["id"]), pending=pending)
             st.link_button(f"查看 {item['id']} 原文", item["url"])
             if entry := entries.get(item["id"]):
-                st.text(f"{entry['reaction']} · {entry['reason']}")
+                legacy_detail = " · ".join(filter(None, map(localized_news_text, (entry["reaction"], entry["reason"]))))
+                if legacy_detail:
+                    st.text(legacy_detail)
                 if reference := entry.get("reference"):
                     st.caption(f"事件后 K 线 · {reference['time']} · {reference['field']} {price(reference['price'])}")
 
@@ -619,18 +670,25 @@ def show_live_news(news: dict) -> None:
 def show_chart_news(hour: datetime, items: list[dict]) -> None:
     with st.expander(f"{time_label(hour)} 收盘 K 线对应新闻（北京时间）", expanded=True):
         for item in items:
-            event = item.get("event") or {}
             stamp = datetime.fromisoformat(item.get("published") or item["seen"])
             time_kind = "源时间" if item.get("published") else "取得时间"
             origin = " · 官方历史补充" if item.get("archive") else ""
             st.caption(f"{item['source']} · {time_kind} {time_label(stamp)}{origin}")
-            st.text(event.get("title") or item["title"])
-            if summary := event.get("fact") or item.get("summary"):
-                st.text(summary)
+            show_news_card(item, item.get("card"), pending=bool(item.get("review_pending")))
             st.link_button("查看原文", item["url"])
 
 
-def show_live_decision(report: dict, *, in_progress: bool) -> None:
+def show_live_structure(structure: dict) -> None:
+    trend = structure["趋势"]
+    st.markdown(f"**{trend['周期']}趋势** · {trend['方向']}")
+    st.caption(f"{trend['起止'][0]} 至 {trend['起止'][1]} · 首尾收盘差 {trend['首尾收盘差']:+,.2f} USDT")
+    short_range = structure["前8小时区间"]
+    position = {"区间内": "区间内", "上方": "区间上方", "下方": "区间下方"}[short_range["当前收盘相对区间"]]
+    st.markdown(f"**前 8 小时区间** · {price(short_range['低'])}–{price(short_range['高'])} · "
+                f"当前收盘在{position}")
+
+
+def show_live_decision(report: dict, *, in_progress: bool, candles: tuple[Candle, ...] = ()) -> None:
     if report.get("pending"):
         st.info("正在获取持仓并生成分析。" if in_progress else "该小时检查未完成。")
         return
@@ -661,7 +719,14 @@ def show_live_decision(report: dict, *, in_progress: bool) -> None:
     if result := report["results"].get(SYMBOL):
         if error := result.get("error"):
             st.warning(error)
-        for item in result.get("assessments", ()):
+        assessments = result.get("assessments", ())
+        if assessments:
+            if structure := result.get("structure"):
+                show_live_structure(structure)
+            elif structure := live_structure_context(candles):
+                show_live_structure(structure)
+                st.caption("趋势与区间按该小时行情补算，原决策保持不变。")
+        for item in assessments:
             st.markdown(f"**{LIVE_SIDE_LABELS[item['side']]} · {item['action']}**")
             if check := item.get("close_check"):
                 for line in close_check_lines(check):
@@ -689,25 +754,28 @@ def show_live_decision(report: dict, *, in_progress: bool) -> None:
 
 
 @st.fragment(run_every=15)
-def show_live_monitor() -> None:
+def show_live_monitor(*, read_only: bool = False) -> None:
     st.subheader("币安实盘持仓监控")
-    mode = "AI 自动开仓与全平" if live_monitor.execute_orders else "仅分析"
+    mode = "只读查看" if read_only else "AI 自动开仓与全平" if live_monitor.execute_orders else "仅分析"
     st.caption(f"{SYMBOL} 永续合约 · 每小时分析 · {mode}")
     st.markdown(f"**仓位规则** · 逐仓 · {POSITION_LEVERAGE}× · 开仓固定 {POSITION_QUANTITY} ETH · 同时只持一边 · 退出全平")
     running, pausing, error = live_monitor.status()
-    with st.container(horizontal=True, vertical_alignment="center"):
-        if running:
-            st.markdown("本轮结束后暂停" if pausing else "运行中 · 每小时检查一次", width="content")
-            if st.button("暂停实盘监控", disabled=pausing):
-                live_monitor.pause()
+    if read_only:
+        st.caption("此页面读取实盘记录，实盘监控由原服务管理。")
+    else:
+        with st.container(horizontal=True, vertical_alignment="center"):
+            if running:
+                st.markdown("本轮结束后暂停" if pausing else "运行中 · 每小时检查一次", width="content")
+                if st.button("暂停实盘监控", disabled=pausing):
+                    live_monitor.pause()
+                    st.rerun()
+            elif st.button("启动实盘监控"):
+                live_monitor.start()
                 st.rerun()
-        elif st.button("启动实盘监控"):
-            live_monitor.start()
-            st.rerun()
-    with st.expander("密钥配置"):
-        st.write("在项目的本地 .env 填写下列配置，已有 DeepSeek Key 可继续使用。")
-        st.code("BINANCE_API_KEY=\nBINANCE_API_SECRET=\nDEEPSEEK_API_KEY=", language="dotenv")
-        st.caption(f"DeepSeek 接收 {SYMBOL} 的公开 K 线及对应仓位方向、数量、入场价、标记价和强平价。")
+        with st.expander("密钥配置"):
+            st.write("在项目的本地 .env 填写下列配置，已有 DeepSeek Key 可继续使用。")
+            st.code("BINANCE_API_KEY=\nBINANCE_API_SECRET=\nDEEPSEEK_API_KEY=", language="dotenv")
+            st.caption(f"DeepSeek 接收 {SYMBOL} 的公开 K 线及对应仓位方向、数量、入场价、标记价和强平价。")
     if error:
         st.error(error)
     notices_running, notices_error = live_monitor.notification_status()
@@ -730,6 +798,7 @@ def show_live_monitor() -> None:
     if selected not in by_hour:
         selected = latest_hour
     stamp = datetime.fromisoformat(selected)
+    candles = ()
     chart, detail = st.columns([2, 1], gap="large")
     with chart:
         try:
@@ -759,7 +828,7 @@ def show_live_monitor() -> None:
         st.caption(f"{time_label(stamp)} 北京时间")
         if "live_record_hour" in st.session_state:
             st.button("回到最新", on_click=follow_latest_live_record)
-        show_live_decision(by_hour[selected], in_progress=running and selected == latest_hour)
+        show_live_decision(by_hour[selected], in_progress=running and selected == latest_hour, candles=candles)
 
     st.subheader("实盘记录")
     st.caption("点击记录，查看当时的 K 线和决策。")
@@ -849,11 +918,15 @@ def show_rule_backtest(source: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--csv", type=Path)
+    parser.add_argument("--live-read-only", action="store_true", help="仅查看实盘记录，不提供监控控制")
     args = parser.parse_args()
     default_path = CACHE_PATH if CACHE_PATH.is_file() or not DEMO_PATH.is_file() else DEMO_PATH
     st.set_page_config(page_title=TITLE, layout="wide")
     st.title(TITLE)
     st.caption(f"{SYMBOL} · {MARKET_LABEL} · {INTERVAL.upper()} ｜ 时间均为北京时间")
+    if args.live_read_only:
+        show_live_monitor(read_only=True)
+        return
     mode_index = {"simulation": 1, "live": 2}.get(st.query_params.get("view"), 0)
     workspace = st.radio("工作区", ("行情回放", "AI 自动模拟", "实盘监控"), index=mode_index, horizontal=True)
     if workspace == "实盘监控":

@@ -25,7 +25,7 @@ from .deepseek import (
     read_config, request_completion,
 )
 from .evidence import check_reference_range
-from .live_structure import assess_close, close_check_lines, position_identity, unchanged_levels
+from .live_structure import assess_close, close_check_lines, live_structure_context, position_identity, unchanged_levels
 from .news import BINANCE_SQUARE, FED, NEWS_LEAD, NewsSnapshot, analyze_news, news_context, prefetch_news, read_news_config, refresh_fomc
 from .wecom import DELIVERY_POLL_SECONDS, NotificationError, TradeNotifications, read_webhook
 
@@ -43,15 +43,17 @@ OPENING_DIRECTIONS = {OPEN_LONG: "LONG", OPEN_SHORT: "SHORT"}
 UNRESOLVED_ORDER_STATUSES = {"SUBMITTING", "UNKNOWN", "NEW", "PARTIALLY_FILLED"}
 LIVE_PROMPT = """你在分析币安 USDⓈ-M 的 ETHUSDT 实盘。当前持仓由真实快照给出，分析动作可能立即执行。
 以已收盘小时 K 线为依据，优先核对最近的摆动高低点、区间边界、有效突破或失守、回踩和收盘失效条件。
+先看「趋势与短线位置」中的近24小时方向，再单独判断当前收盘与局部区间的关系。震荡下行和短线仍在区间内可以同时存在，向上走势同理。仅凭收盘仍在局部区间内，不能推翻更长窗口的方向。默认引用程序给出的趋势和已核对的收盘，避免概括未经核对的摆动点。若趋势定性不同，用实际摆动点说明原因，注明对应时间与价位。近24小时之外的高低点只作为更长窗口的背景。
 成交量可用来评估价格动作的参与度。行情收盘与持仓快照是两个不同时间点，标记价仅提供快照背景。
 空仓时，用 FLAT 作为 side。收盘形成清晰的方向性结构才选开多或开空。单纯盘中越界、区间内反弹或证据矛盾时，空仓观望。
+趋势方向和价格净变动只提供背景，不能单独作为触发开仓或全平的证据。趋势与短线位置不同并不自动构成方向证据矛盾。若趋势偏空但本轮没有独立开空依据，分别说明背景与当前缺少的收盘确认，仍可给出空仓观望。
 有仓时，逐方向评估对应真实持仓。只有当前收盘已经破坏原方向结构，才选全平，退出该方向全部实际持仓。不得加仓、减仓或反手。
 有「已登记失效位」时沿用它。空单只在本轮收盘严格高于该价时考虑全平，多单只在本轮收盘严格低于该价时考虑全平。不要因为盘中越过、箱体内反弹或盈利回吐而全平。
 有仓但尚未登记失效位时，选择继续观察，并提供 invalidation 对象，格式同 reference。引用早于本轮的真实 K 线。空单选前高或前收盘价，多单选前低或前收盘价。当前收盘应仍在结构有效的一侧。登记本轮不可用于全平。无法给出有效失效位时选择证据不足。
 市场依据必须已经发生。仅设想下一根收盘可能触及的条件时，当前动作选择观察。condition 用于记录后续什么条件会改变判断，不能代替本轮动作的证据。
 价格证据须引用输入中的小时 K 线，使用北京时间和实际开、高、低、收字段。
 输出 JSON 对象，positions 是数组，每个持仓方向恰有一条，空仓时恰有一条 FLAT。每项包含 side、action（可选动作之一）、
-reason（一到两句，解释结构和仓位的关系）、condition（一句话，给出收盘确认或失效的条件）、
+reason（一到两句，分别交代趋势背景和本轮执行或观望的收盘依据）、condition（一句话，给出收盘确认或失效的条件）、
 reference（形如 {"time":"YYYY-MM-DD HH:MM","field":"高"} 的对象）。只有证据不足时，reference 可以为 null。"""
 
 
@@ -202,21 +204,25 @@ def position_policy_issues(configuration: dict | None, positions: list[dict]) ->
 def analyze_symbol(
     config: DeepSeekConfig, symbol: str, positions: list[dict], cutoff: datetime, checked: datetime,
     *, close_levels: dict | None = None,
-) -> list[dict]:
+) -> dict:
     start = cutoff - CHART_BARS * BAR_DURATION
     candles = normalize(_download_range(start, cutoff, symbol=symbol), cutoff)
     if candles[-1].close_time != cutoff:
         raise LiveError(f"{symbol} 最新一小时 K 线尚不可用。")
     market = json.loads(market_payload(candles, check_reference_range(candles)))
     actions = HOLDING_ACTIONS if positions else FLAT_ACTIONS
+    ranges = local_ranges(candles)
+    structure = live_structure_context(candles, ranges)
     market.update({
-        "标的": symbol, "局部区间候选": local_ranges(candles), "仓位快照时间": checked.isoformat(),
+        "标的": symbol, "局部区间候选": ranges, "仓位快照时间": checked.isoformat(),
         "可选动作": actions, "持仓状态": "持仓" if positions else "空仓",
         "仓位规则": {"保证金模式": "逐仓", "杠杆": POSITION_LEVERAGE, "固定开仓数量ETH": str(POSITION_QUANTITY),
                      "同时持仓方向数上限": 1, "退出方式": "全平实际持仓"},
         "当前持仓": [{k: v for k, v in position.items() if k not in {"unRealizedProfit", "updateTime"}}
                      for position in positions],
     })
+    if structure is not None:
+        market["趋势与短线位置"] = structure
     if positions:
         market["已登记失效位"] = dict(close_levels or {})
     result = request_completion(config, json.dumps(market, ensure_ascii=False), LIVE_PROMPT, 1400)
@@ -249,7 +255,10 @@ def analyze_symbol(
                     assessment["proposed_action"] = action
                     assessment["action"] = "继续观察"
             assessments.append(assessment)
-        return assessments
+        analysis = {"assessments": assessments}
+        if structure is not None:
+            analysis["structure"] = structure
+        return analysis
     except (AttributeError, KeyError, TypeError, ValueError):
         raise LiveError(f"{symbol} 的 AI 分析未通过仓位或 K 线引用核对。") from None
 
@@ -295,9 +304,8 @@ def check_account(
     except (DataError, LiveError) as exc:
         account["configuration_error"] = str(exc)
     try:
-        assessments = analyze_symbol(config, SYMBOL, positions, cutoff, checked, close_levels=levels)
-        results[SYMBOL] = {"assessments": assessments}
-        for item in assessments:
+        results[SYMBOL] = analyze_symbol(config, SYMBOL, positions, cutoff, checked, close_levels=levels)
+        for item in results[SYMBOL]["assessments"]:
             check = item.get("close_check", {})
             if check.get("status") == "registered":
                 levels[item["side"]] = check["level"]
@@ -439,7 +447,8 @@ class LiveMonitor:
     def recent(self, limit: int = 24) -> list[tuple[str, dict]]:
         if not self.ledger.is_file():
             return []
-        with closing(self._connect()) as conn:
+        uri = f"{self.ledger.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
             rows = conn.execute("SELECT hour, result FROM checks ORDER BY hour DESC LIMIT ?", (limit,)).fetchall()
         return [(hour, json.loads(raw) if raw is not None else {"pending": True}) for hour, raw in rows]
 

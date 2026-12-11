@@ -1,7 +1,30 @@
+from collections.abc import Sequence
 from dataclasses import asdict
 from decimal import Decimal, InvalidOperation
 
-from .deepseek import parse_reference
+from .data import Candle
+from .deepseek import candle_time, local_ranges, parse_reference
+from .price_action import describe_price_action
+
+LIVE_TREND_BARS = 24
+
+
+def live_structure_context(candles: Sequence[Candle], ranges: Sequence[dict] | None = None) -> dict | None:
+    """Describe the broader trend and the close's short-term position independently."""
+    if len(candles) < LIVE_TREND_BARS:
+        return None
+    window = candles[-LIVE_TREND_BARS:]
+    trend = describe_price_action(window)
+    previous_range = (local_ranges(candles) if ranges is None else ranges)[0]
+    return {
+        "趋势": {
+            "周期": "近24小时",
+            "方向": trend.direction.value,
+            "起止": [candle_time(window[0]), candle_time(window[-1])],
+            "首尾收盘差": round(window[-1].close - window[0].close, 8),
+        },
+        "前8小时区间": previous_range,
+    }
 
 
 def position_identity(position: dict) -> tuple | None:

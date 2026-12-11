@@ -19,6 +19,7 @@ from dotenv import dotenv_values
 
 from .config import PROJECT_DIR
 from .deepseek import DeepSeekConfig, DeepSeekError, request_completion
+from .news_translation import localized_news_card, localized_news_text
 
 NEWS_LEAD = timedelta(minutes=3)
 FED_RSS = "https://www.federalreserve.gov/feeds/press_monetary.xml"
@@ -39,9 +40,10 @@ NEWS_PROMPT = """你是 ETH 新闻编辑，为人工复核整理事件。只使�
 用简体中文写清谁做了什么，保留关键数字。媒体报道须注明归属。广场发布或多家转载不能当作事件已获官方确认。转账不等于出售，提案不等于实施。缺少证据时只写「本轮资料未提供」，不要断言其他渠道没有发布过。
 合并同一事件的报道，在 source_ids 保留用到的全部输入编号。同一项 FOMC 决议优先使用美联储原文。纯价格播报和无明确关联的内容可省略。
 解释与 ETH 的具体关系，指出一项尚待核实的事实。不要预测价格、评定利多利空、给出交易动作或归因。
-event_time 仅在引文明确描述事件时间时照录时间短语，保留原语言和时区。相对时间照录，不换算。缺少时填 null，不能用新闻的发布时间或取得时间代替。
+event_time 仅在引文明确描述事件时间时照录时间短语，保留原语言和时区。另在 event_time_zh 逐义翻成简体中文，保留原时区和相对时间，不换算。缺少时两项都填 null，不能用新闻的发布时间或取得时间代替。
+cards 按输入编号逐条翻译标题和摘录，覆盖每一条新闻，包括未写入 events 的条目。每条仅基于其自身内容，保留出处、时间、关键数字及不确定性。原文末尾被截断时，省略未表达完整的部分。没有摘录时 summary 填空字符串。
 只返回 JSON 对象。summary 用一句话概括已掌握的要点。没有值得记录的事件时 events 为 []。
-格式为 {"summary":"…","events":[{"title":"简短标题","fact":"有出处的事实","status":"官方已确认、媒体转述、待公布、推测或未证实四选一","relevance":"直接、间接、无明确关联三选一","why_eth":"一句话解释关系","follow_up":"一项可核实的问题，无则填 null","event_time":null,"source_ids":["N1"]}]}。"""
+格式为 {"summary":"…","events":[{"title":"简短标题","fact":"有出处的事实","status":"官方已确认、媒体转述、待公布、推测或未证实四选一","relevance":"直接、间接、无明确关联三选一","why_eth":"一句话解释关系","follow_up":null,"event_time":null,"event_time_zh":null,"source_ids":["N1"]}],"cards":[{"id":"N1","title":"简体中文标题","summary":"简体中文摘录"}]}。"""
 
 
 class NewsError(ValueError):
@@ -289,22 +291,21 @@ def analyze_news(config: DeepSeekConfig, context: dict) -> dict:
     articles = [{key: item[key] for key in keys} for item in context["items"]]
     by_id = {item["id"]: item for item in articles}
     payload = {"新闻截止": context["frozen"], "FOMC结果待确认": context["pending_fomc"], "新闻": articles}
-    result = request_completion(config, json.dumps(payload, ensure_ascii=False), NEWS_PROMPT, 2200)
+    result = request_completion(config, json.dumps(payload, ensure_ascii=False), NEWS_PROMPT, 3400)
     try:
-        summary = result["summary"].strip()
+        summary = localized_news_text(result["summary"])
         rows = result["events"]
         if not summary or not isinstance(rows, list) or len(rows) > len(articles):
             raise ValueError
         events = []
         for row in rows:
-            title, fact, why_eth = (row[field].strip() for field in ("title", "fact", "why_eth"))
+            title, fact, why_eth = (localized_news_text(row[field]) for field in ("title", "fact", "why_eth"))
             status, relevance, ids = row["status"], row["relevance"], row["source_ids"]
             if not title or not fact or not why_eth or status not in NEWS_STATUSES or relevance not in ETH_RELEVANCE:
                 raise ValueError
             if not isinstance(ids, list) or not ids or any(identifier not in by_id for identifier in ids):
                 raise ValueError
-            follow_up = row["follow_up"]
-            follow_up = (follow_up.strip() or None) if follow_up is not None else None
+            follow_up = localized_news_text(row["follow_up"]) or None
             event_time = row["event_time"]
             event_time = " ".join(event_time.split()) if event_time is not None else ""
             # Keep the reported time verbatim only when it occurs in an actual cited source.
@@ -313,7 +314,16 @@ def analyze_news(config: DeepSeekConfig, context: dict) -> dict:
                 event_time = ""
             events.append({"title": title, "fact": fact, "status": status, "relevance": relevance,
                            "why_eth": why_eth, "follow_up": follow_up, "event_time": event_time or None,
+                           "event_time_zh": (localized_news_text(row.get("event_time_zh")) or
+                                             localized_news_text(event_time) or None) if event_time else None,
                            "source_ids": list(dict.fromkeys(ids))})
-        return {"summary": summary, "events": events}
+        cards = {}
+        if isinstance(rows := result.get("cards"), list):
+            for row in rows:
+                if not isinstance(row, dict) or not isinstance(identifier := row.get("id"), str):
+                    continue
+                if identifier in by_id and (card := localized_news_card(row, has_summary=bool(by_id[identifier]["summary"]))):
+                    cards.setdefault(identifier, card)
+        return {"summary": summary, "events": events, "cards": cards}
     except (AttributeError, KeyError, TypeError, ValueError):
         raise DeepSeekError("新闻解读未通过格式或来源核验。") from None

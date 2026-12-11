@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "ETH 结构回放器"
 requires-python = ">=3.12"
 dependencies = [
+    "opencc-python-reimplemented>=0.1.7,<0.2",
     "plotly>=6.0,<7",
     "python-dotenv>=1.0,<2",
     "streamlit>=1.54,<2",

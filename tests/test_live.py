@@ -8,9 +8,11 @@ from urllib.parse import urlsplit
 import pytest
 
 from zec_replay import live, wecom
-from zec_replay.data import Candle
+from zec_replay.config import PROJECT_DIR
+from zec_replay.data import Candle, read_csv
 from zec_replay.deepseek import DeepSeekConfig, candle_time
 from zec_replay.demo import from_closes
+from zec_replay.live_structure import live_structure_context
 
 
 def position(side="LONG", amount="1"):
@@ -59,7 +61,7 @@ def test_live_analysis_sends_only_closed_candles_and_verifies_original_price(mon
 
     monkeypatch.setattr(live, "request_completion", completion)
     holdings = [{"symbol": "BTCUSDT", "side": "LONG", "unRealizedProfit": "999"}]
-    (assessment,) = live.analyze_symbol(DeepSeekConfig("test"), "BTCUSDT", holdings, cutoff, cutoff)
+    (assessment,) = live.analyze_symbol(DeepSeekConfig("test"), "BTCUSDT", holdings, cutoff, cutoff)["assessments"]
     assert assessment["action"] == "继续观察"
     assert assessment["proposed_action"] == "全平"
     assert assessment["reference"]["price"] == candles[-2].low
@@ -122,6 +124,50 @@ def test_flat_hour_also_calls_ai_with_actual_empty_position(monkeypatch):
     monkeypatch.setattr(live, "request_completion", completion)
     report = live.check_account(live.BinanceCredentials("key", "secret"), DeepSeekConfig("test"), cutoff)
     assert report["results"]["ETHUSDT"]["assessments"][0]["action"] == "开多"
+
+
+def test_downtrend_inside_local_range_keeps_observation_without_creating_order(tmp_path, monkeypatch):
+    path = PROJECT_DIR / "tests" / "fixtures" / "ethusdt_2026-12-11_1100.csv"
+    candles = read_csv(path)
+    cutoff = candles[-1].close_time
+    unfinished = from_closes((999,))[0]
+    unfinished = Candle(cutoff, cutoff + timedelta(hours=1), unfinished.open, unfinished.high, unfinished.low,
+                        unfinished.close, unfinished.volume)
+    monkeypatch.setattr(live, "_download_range", lambda *args, **kwargs: (*candles, unfinished))
+    monkeypatch.setattr(live, "read_server_time", lambda: (123, cutoff))
+    monkeypatch.setattr(live, "read_positions", lambda *args: [])
+    monkeypatch.setattr(live, "read_symbol_configuration", lambda *args: {"margin_type": "ISOLATED", "leverage": 10})
+    monkeypatch.setattr(live, "prepare_order", lambda *args: pytest.fail("Trend must not create an order"))
+    monkeypatch.setattr(live, "submit_order", lambda *args: pytest.fail("Observation must not submit an order"))
+    captured = []
+
+    def completion(_config, payload, prompt, _max_tokens):
+        market = json.loads(payload)
+        assert "趋势方向和价格净变动只提供背景" in prompt
+        assert market["当前K线"]["收"] == 1447.59
+        structure = market["趋势与短线位置"]
+        captured.append(structure)
+        assert structure["趋势"]["方向"] == "整体向下"
+        assert structure["趋势"]["首尾收盘差"] == -32.78
+        assert structure["前8小时区间"] == market["局部区间候选"][0]
+        assert structure["前8小时区间"]["低"] == 1435.28
+        assert structure["前8小时区间"]["高"] == 1478.95
+        assert structure["前8小时区间"]["当前收盘相对区间"] == "区间内"
+        return {"positions": [{"side": "FLAT", "action": "空仓观望",
+                               "reason": "近24小时整体向下，当前收盘仍在短线区间内。",
+                               "condition": "等待后续收盘确认。",
+                               "reference": {"time": "2026-12-11 08:00", "field": "低"}}]}
+
+    monkeypatch.setattr(live, "request_completion", completion)
+    monitor = live.LiveMonitor(tmp_path / "live.sqlite3")
+    monitor.execute_orders = True
+    monitor._tick(cutoff, live.BinanceCredentials("test", "test"), DeepSeekConfig("test"))
+    (_, report), = monitor.recent()
+    assert "order" not in report
+    result = report["results"]["ETHUSDT"]
+    assert result["structure"] == captured[0]
+    assert result["assessments"][0]["action"] == "空仓观望"
+    assert live_structure_context(candles[:-1]) is None
 
 
 @pytest.mark.parametrize(("action", "positions", "hedge", "side", "position_side", "quantity", "reduce_only"), [

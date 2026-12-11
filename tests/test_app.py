@@ -2,16 +2,18 @@ import json
 import sys
 from datetime import timedelta
 from html import escape
+from threading import Event
 
 import pytest
 import streamlit as st
 from streamlit.testing.v1 import AppTest
 
-from zec_replay import config, data, deepseek, live, news, simulator
+from zec_replay import config, data, deepseek, live, news, news_translation, simulator
 from zec_replay.config import BAR_DURATION, CHART_BARS, PROJECT_DIR
 from zec_replay.data import read_csv, replay_window, write_csv
 from zec_replay.demo import from_closes
 from zec_replay.evidence import check_reference_range
+from zec_replay.live_structure import live_structure_context
 
 
 def test_description_and_chart_use_the_same_window_ending_at_the_cursor(tmp_path, monkeypatch):
@@ -210,10 +212,16 @@ def test_live_history_links_decision_and_chart_with_actual_fills_only(monkeypatc
 
 def test_live_chart_links_news_to_the_hour_after_an_exact_open(monkeypatch):
     st.cache_data.clear()
+    st.cache_resource.clear()
     candles = from_closes((100, 103, 105))
     stamp = candles[0].close_time
     news_item = news.NewsItem(news.FED, "Policy statement", "https://www.federalreserve.gov/newsevents/pressreleases/test.htm",
                               stamp, stamp, "货币政策", "Published policy summary.")
+    translators = news_translation.NewsCardTranslations()
+    credentials = deepseek.DeepSeekConfig("fed-translation-test")
+    monkeypatch.setattr(news_translation, "NewsCardTranslations", lambda: translators)
+    monkeypatch.setattr(deepseek, "read_config", lambda: credentials)
+    monkeypatch.setattr(news_translation, "request_completion", lambda *_: {"title": "貨幣政策聲明", "summary": "已發佈政策摘要。"})
     report = {"checked": candles[-1].close_time.isoformat(), "positions": [], "results": {}}
     monkeypatch.setattr(live.live_monitor, "recent", lambda limit: [(report["checked"], report)])
     monkeypatch.setattr(data, "_download_range", lambda start, end, *, symbol: candles)
@@ -222,19 +230,66 @@ def test_live_chart_links_news_to_the_hour_after_an_exact_open(monkeypatch):
     page = AppTest.from_file(PROJECT_DIR / "app.py")
     page.query_params["view"] = "live"
     page.run()
+    translators.get(credentials, news_item.title, news_item.summary).result(timeout=5)
+    page.run()
     assert not page.exception
     chart = json.loads(page.get("plotly_chart")[0].proto.spec)
     marker = chart["data"][-1]
     assert marker["name"] == "新闻"
     assert marker["x"] == [chart["data"][0]["x"][1]]
     assert marker["customdata"] == [candles[1].close_time.isoformat()]
-    assert any(node.value == "Policy statement" for node in page.text)
-    assert any(node.value == "Published policy summary." for node in page.text)
+    assert {"货币政策声明", "已发布政策摘要。"}.issubset(node.value for node in page.text)
+    assert not {news_item.title, news_item.summary}.intersection(node.value for node in page.text)
     assert any("官方历史补充" in node.value for node in page.caption)
 
 
-def test_live_news_displays_saved_events_and_legacy_reviews_without_another_ai_call(monkeypatch):
+@pytest.mark.parametrize("saved_structure", [False, True])
+def test_live_page_separates_trend_location_and_historical_action(monkeypatch, saved_structure):
     st.cache_data.clear()
+    path = PROJECT_DIR / "tests" / "fixtures" / "ethusdt_2026-12-11_1100.csv"
+    candles = read_csv(path)
+    hour = candles[-1].close_time.isoformat()
+    result = {"assessments": [{
+        "side": "FLAT", "action": "空仓观望", "reason": "当时记录的决策理由。",
+        "condition": "等待收盘确认。", "reference": None,
+    }]}
+    if saved_structure:
+        result["structure"] = live_structure_context(candles)
+    report = {"checked": hour, "positions": [], "results": {"ETHUSDT": result}}
+    monkeypatch.setattr(live.live_monitor, "recent", lambda limit: [(hour, report)])
+    monkeypatch.setattr(news, "read_source", lambda *args, **kwargs: ((), "已取得"))
+    monkeypatch.setattr(sys, "argv", ["app.py", "--live-read-only"])
+
+    def download(*args, **kwargs):
+        if saved_structure:
+            raise data.DataError("测试行情不可用")
+        return candles
+
+    monkeypatch.setattr(data, "_download_range", download)
+    page = AppTest.from_file(PROJECT_DIR / "app.py").run()
+    assert not page.exception
+    assert {"**近24小时趋势** · 整体向下",
+            "**前 8 小时区间** · 1,435.28–1,478.95 · 当前收盘在区间内",
+            "**空仓 · 空仓观望**"}.issubset(node.value for node in page.markdown)
+    assert "当时记录的决策理由。" in {node.value for node in page.text}
+    assert any("按该小时行情补算" in node.value for node in page.caption) == (not saved_structure)
+
+
+def test_read_only_live_page_has_no_monitor_controls(monkeypatch):
+    monkeypatch.setattr(live.live_monitor, "recent", lambda limit: [])
+    monkeypatch.setattr(live.live_monitor, "start", lambda *args, **kwargs: pytest.fail("Read-only page started the monitor"))
+    monkeypatch.setattr(sys, "argv", ["app.py", "--live-read-only"])
+    page = AppTest.from_file(PROJECT_DIR / "app.py").run()
+    assert not page.exception
+    assert not page.button
+    assert not page.radio
+    assert any("只读查看" in node.value for node in page.caption)
+
+
+@pytest.mark.parametrize("translation_ok", [True, False])
+def test_live_news_displays_saved_chinese_and_reuses_translation_for_legacy_records(monkeypatch, translation_ok):
+    st.cache_data.clear()
+    st.cache_resource.clear()
     candles = from_closes((100, 103, 105))
     stamp = candles[0].close_time.isoformat()
     hour = candles[-1].close_time.isoformat()
@@ -247,27 +302,62 @@ def test_live_news_displays_saved_events_and_legacy_reviews_without_another_ai_c
             "title": "地址转移 ETH", "fact": "链上机构报告转移了 256.55 ETH。",
             "status": "媒体转述", "relevance": "直接", "why_eth": "交易涉及以太坊资产。",
             "follow_up": "接收地址是否属于交易平台？", "event_time": None, "source_ids": ["N1"],
-        }]},
+        }], "cards": {"N1": {"title": "一個地址轉移 ETH", "summary": "一個地址轉移了 256.55 ETH。"}}},
     }}
     monkeypatch.setattr(live.live_monitor, "recent", lambda limit: [(hour, record)])
     monkeypatch.setattr(data, "_download_range", lambda *args, **kwargs: candles)
     monkeypatch.setattr(news, "read_source", lambda *args, **kwargs: ((), "已取得"))
-    monkeypatch.setattr(news, "request_completion", lambda *args: pytest.fail("Page must not request a news summary"))
+    monkeypatch.setattr(news_translation, "request_completion", lambda *args: pytest.fail("Page must use saved cards"))
     monkeypatch.setattr(sys, "argv", ["app.py"])
     page = AppTest.from_file(PROJECT_DIR / "app.py")
     page.query_params["view"] = "live"
     page.run()
     assert not page.exception
     assert any(node.value == "地址转移 ETH" for node in page.subheader)
-    assert any(node.value == "地址转移 ETH" for node in page.text)
+    assert sum(node.value == "一个地址转移 ETH" for node in page.text) == 2
+    assert sum(node.value == "一个地址转移了 256.55 ETH。" for node in page.text) == 2
     assert any("接收地址是否属于交易平台" in node.value for node in page.text)
     assert any("来源发布时间" in node.value and "本轮取得时间" in node.value for node in page.caption)
     record["news"]["review"] = {"summary": "旧版解读", "entries": [{
         "id": "N1", "reaction": "反应不明确", "reason": "旧版理由", "reference": None,
     }]}
+    calls = []
+    allow_translation = Event()
+    translators = news_translation.NewsCardTranslations()
+    credentials = deepseek.DeepSeekConfig("legacy-translation-test")
+    monkeypatch.setattr(news_translation, "NewsCardTranslations", lambda: translators)
+    monkeypatch.setattr(deepseek, "read_config", lambda: credentials)
+
+    def complete(_config, payload, prompt, _max_tokens):
+        assert allow_translation.wait(timeout=10)
+        calls.append(json.loads(payload))
+        assert "翻译成简体中文" in prompt
+        return ({"title": "地址转出了 ETH", "summary": "转账金额为 256.55 ETH。"} if translation_ok else
+                {"title": article["title"], "summary": article["summary"]})
+
+    monkeypatch.setattr(news_translation, "request_completion", complete)
+    try:
+        page.run()
+        assert not page.exception
+        assert sum("简体中文译文正在生成" in node.value for node in page.caption) == 2
+    finally:
+        allow_translation.set()
+    future = translators.get(credentials, article["title"], article["summary"])
+    if translation_ok:
+        future.result(timeout=5)
+    else:
+        assert isinstance(future.exception(timeout=5), deepseek.DeepSeekError)
     page.run()
     assert not page.exception
     assert any(node.value == "反应不明确 · 旧版理由" for node in page.text)
+    assert calls == [{"title": article["title"], "summary": article["summary"]}]
+    assert not {article["title"], article["summary"]}.intersection(node.value for node in page.text)
+    if translation_ok:
+        assert sum(node.value == "地址转出了 ETH" for node in page.text) == 2
+        assert sum(node.value == "转账金额为 256.55 ETH。" for node in page.text) == 2
+    else:
+        assert sum("简体中文译文暂不可用" in node.value for node in page.caption) == 2
+    assert [node.proto.url for node in page.get("link_button")].count(article["url"]) == 2
 
 
 def test_daily_context_tracks_hourly_price_but_waits_for_the_daily_close(tmp_path, monkeypatch):

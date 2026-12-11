@@ -106,13 +106,34 @@ def test_news_only_merges_sources_and_keeps_supported_event_times(monkeypatch, r
         data = json.loads(payload)
         assert set(data) == {"新闻截止", "FOMC结果待确认", "新闻"}
         assert set(data["新闻"][0]) == {"id", "source", "title", "summary", "url", "published", "seen", "category"}
-        return {"summary": "两篇新闻报道了同一笔 ETH 转账。", "events": [transfer_event(reported_time)]}
+        event = {**transfer_event(reported_time), "event_time_zh": "約 9 小時前"}
+        return {"summary": "兩篇新聞報導了同一筆 ETH 轉帳。", "events": [event], "cards": [
+            {"id": "N1", "title": "地址轉移 ETH", "summary": "據報地址轉移了 256.55 ETH。"},
+            {"id": "N2", "title": "地址转账 256.55 ETH", "summary": "链上监测机构报告了一笔转账。"},
+            {"id": "N9", "title": "未引用的新闻", "summary": "来源不属于本轮。"},
+        ]}
 
     monkeypatch.setattr(news, "request_completion", completion)
-    (event,) = news.analyze_news(DeepSeekConfig("test"), context)["events"]
+    review = news.analyze_news(DeepSeekConfig("test"), context)
+    (event,) = review["events"]
     assert event["status"] == "媒体转述"
     assert event["event_time"] == saved_time
+    assert event["event_time_zh"] == ("约 9 小时前" if saved_time else None)
     assert event["source_ids"] == ["N1", "N2"]
+    assert set(review["cards"]) == {"N1", "N2"}
+    assert review["cards"]["N1"] == {"title": "地址转移 ETH", "summary": "据报地址转移了 256.55 ETH。"}
+
+
+def test_news_keeps_chinese_review_if_one_card_failed_translation(monkeypatch):
+    monkeypatch.setattr(news, "request_completion", lambda *_: {
+        "summary": "本轮没有需要合并的事件。", "events": [], "cards": [
+            {"id": "N1", "title": "以太坊地址转出资金", "summary": "有报道提及一笔转账。"},
+            {"id": "N2", "title": "Address moves ETH again", "summary": "This press report is still in English."},
+        ],
+    })
+    review = news.analyze_news(DeepSeekConfig("test"), event_context())
+    assert review["events"] == []
+    assert set(review["cards"]) == {"N1"}
 
 
 @pytest.mark.parametrize(("status", "source_ids"), [("官方已确认", ["N9"]), ("利多", ["N1"])])
