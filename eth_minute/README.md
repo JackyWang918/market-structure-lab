@@ -77,4 +77,10 @@ docker compose -f eth_minute/compose.yml cp collector:/data/live.csv eth_minute/
 uv sync --locked
 uv run --locked -m eth_minute collect
 uv run --locked streamlit run eth_minute/dashboard.py --server.port 8502
+
+# 停止采集并自动释放防空闲睡眠
+docker compose -f eth_minute/compose.yml stop collector
+
+# 恢复采集
+docker compose -f eth_minute/compose.yml start collector
 ```
