@@ -3,6 +3,7 @@ import sqlite3
 from bisect import bisect_left
 from contextlib import closing
 from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 from time import monotonic, time_ns
 from zoneinfo import ZoneInfo
 
@@ -59,14 +60,31 @@ def price_chart(rows: list[sqlite3.Row], *, live: bool) -> None:
 
 
 def minute_metrics(row: sqlite3.Row | None, book: tuple) -> None:
-    price, buy, sell, coverage = st.columns(4)
-    price.metric("ETH 价格", f"{float(row['close']):,.2f} USDT" if row else "—")
-    for col, side, label in ((buy, "buy", "主动买入"), (sell, "sell", "主动卖出")):
-        col.metric(label, f"{float(row[f'taker_{side}_eth']):,.3f} ETH" if row else "—",
-                   f"{float(row[f'taker_{side}_usdt']):,.2f} USDT" if row else None, delta_color="off", delta_arrow="off")
-    coverage.metric("盘口覆盖", f"{book[2]:.1%}", f"{book[0]} 个样本", delta_color="off",
-                    delta_arrow="off",
-                    help="已覆盖时长占整分钟的比例。采集断线或分钟尚未结束时，比例可能低于 100%。")
+    price_range = change_pct = amplitude = "—"
+    change_usdt = None
+    change = Decimal(0)
+    if row is not None:
+        open_price, high, low, close = (Decimal(row[field]) for field in ("open", "high", "low", "close"))
+        price_range = f"{high - low:,.2f} USDT"
+        change = close - open_price
+        sign = "+" if change > 0 else ""
+        change_usdt = f"{sign}{change:,.2f} USDT"
+        if open_price > 0:
+            change_pct = f"{sign}{change / open_price:.3%}"
+            amplitude = f"{(high - low) / open_price:.3%}"
+
+    with st.container(horizontal=True, horizontal_alignment="distribute", gap="small"):
+        st.metric("ETH 价格", f"{float(row['close']):,.2f} USDT" if row else "—", width="content")
+        for side, label in (("buy", "主动买入"), ("sell", "主动卖出")):
+            st.metric(label, f"{float(row[f'taker_{side}_eth']):,.3f} ETH" if row else "—",
+                      f"{float(row[f'taker_{side}_usdt']):,.2f} USDT" if row else None,
+                      delta_color="off", delta_arrow="off", width="content")
+        st.metric("K 线价差", price_range, help="本根 K 线最高价减最低价。", width="content")
+        st.metric("K 线涨跌", change_pct, change_usdt, delta_color="normal" if change else "off", delta_arrow="off",
+                  help="收盘价减开盘价，涨跌幅以本根 K 线开盘价为基准。实时使用当前价。", width="content")
+        st.metric("振幅", amplitude, help="本根 K 线的最高价减最低价，再除以开盘价。", width="content")
+        st.metric("盘口覆盖", f"{book[2]:.1%}", f"{book[0]} 个样本", delta_color="off", delta_arrow="off", width="content",
+                  help="已覆盖时长占整分钟的比例。采集断线或分钟尚未结束时，比例可能低于 100%。")
 
 
 def depth_chart(samples: list[sqlite3.Row]) -> None:

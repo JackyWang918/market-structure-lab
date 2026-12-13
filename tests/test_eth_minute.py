@@ -99,7 +99,7 @@ def test_dashboard_can_switch_to_replay_and_step_to_next_candle(monkeypatch, tmp
     minute = now // 60_000 * 60_000
     replay_start = minute // 86_400_000 * 86_400_000 - 86_400_000
     with closing(open_database(db_path)) as db, db:
-        for stamp, price in ((replay_start, "2001"), (replay_start + 60_000, "2002")):
+        for stamp, price in ((replay_start, "2001"), (replay_start + 60_000, "1999.50")):
             db.execute(candles.UPSERT, candles.stream_record(kline_event(stamp, price))[2])
             for offset in (500, 1500):
                 db.execute("INSERT INTO book_samples VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", snapshot(stamp + offset))
@@ -110,13 +110,19 @@ def test_dashboard_can_switch_to_replay_and_step_to_next_candle(monkeypatch, tmp
     app = AppTest.from_file(dashboard, default_timeout=10).run()
     assert not app.exception
     assert app.metric[0].value == "2,003.00 USDT"
+    assert [(metric.label, metric.value) for metric in app.metric[-4:]] == [
+        ("K 线价差", "4.00 USDT"), ("K 线涨跌", "+0.150%"), ("振幅", "0.200%"), ("盘口覆盖", "0.0%"),
+    ]
     app.get("segmented_control")[0].set_value("回放").run()
     assert not app.exception
     assert app.metric[0].value == "2,001.00 USDT"
+    assert app.metric[4].delta == "+1.00 USDT"
     assert len(app.dataframe) == 1
     next(button for button in app.button if button.label == "下一根").click().run()
     assert not app.exception
-    assert app.metric[0].value == "2,002.00 USDT"
+    assert app.metric[0].value == "1,999.50 USDT"
+    assert app.metric[4].value == "-0.025%"
+    assert app.metric[4].delta == "-0.50 USDT"
     app.get("segmented_control")[1].set_value("秒级细看").run()
     assert not app.exception
     assert any("暂无秒级主动成交" in caption.value for caption in app.caption)
