@@ -1,0 +1,26 @@
+name: market-structure-eth-minute
+
+x-app: &app
+  image: market-structure-eth-minute:local
+  build:
+    context: ..
+    dockerfile: eth_minute/Dockerfile
+  init: true
+  restart: unless-stopped
+  environment:
+    ETH_MINUTE_DB: /data/live.sqlite3
+  volumes:
+    - minute-data:/data
+
+services:
+  collector:
+    <<: *app
+    command: [python, -m, eth_minute, collect]
+  dashboard:
+    <<: *app
+    command: [python, -m, streamlit, run, eth_minute/dashboard.py, --server.address=0.0.0.0, --server.port=8502, --client.toolbarMode=minimal]
+    ports:
+      - "127.0.0.1:8502:8502"
+
+volumes:
+  minute-data:
