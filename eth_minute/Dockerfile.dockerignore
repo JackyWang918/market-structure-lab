@@ -1,0 +1,8 @@
+*
+!pyproject.toml
+!uv.lock
+!.streamlit/
+!.streamlit/config.toml
+!eth_minute/
+eth_minute/*
+!eth_minute/*.py
