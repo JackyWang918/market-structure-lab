@@ -398,6 +398,28 @@ def test_live_page_reports_unrecorded_hours_without_adding_decisions(
         assert not page.get("toast")
 
 
+@pytest.mark.parametrize("workspace", ["实盘监控", "AI 自动模拟"])
+def test_returning_to_replay_restores_the_selected_csv(tmp_path, monkeypatch, workspace):
+    default = tmp_path / "default.csv"
+    custom = tmp_path / "custom.csv"
+    write_csv(default, from_closes((100, 101)))
+    write_csv(custom, from_closes((200, 201, 202)))
+    monkeypatch.setattr(sys, "argv", ["app.py", "--csv", str(default)])
+    monkeypatch.setattr(live.live_monitor, "recent", lambda limit: [])
+    monkeypatch.setattr(simulator, "LEDGER_PATH", tmp_path / "simulation.sqlite3")
+
+    page = AppTest.from_file(PROJECT_DIR / "app.py").run()
+    page.text_input(key="csv_path").set_value(str(custom)).run()
+    page.radio[0].set_value(workspace).run()
+    assert not page.exception
+    assert all(field.key != "csv_path" for field in page.text_input)
+
+    page.radio[0].set_value("行情回放").run()
+    assert not page.exception
+    assert page.text_input(key="csv_path").value == str(custom)
+    assert len(page.select_slider(key="cursor").options) == 3
+
+
 @pytest.mark.parametrize("translation_ok", [True, False])
 def test_live_news_displays_saved_chinese_and_reuses_translation_for_legacy_records(monkeypatch, translation_ok):
     st.cache_data.clear()

@@ -15,6 +15,7 @@ from zec_replay.config import (
     BAR_DURATION, CACHE_PATH, CHART_BARS, DEMO_PATH, DISPLAY_ZONE, INTERVAL, MARKET_LABEL, RANGE_EDGE_FRACTION,
     SYMBOL, TITLE,
 )
+from zec_replay.daily_dashboard import show_daily_market
 from zec_replay.data import (
     Candle, DataError, _download_range, completed_daily_window, normalize, read_csv, refresh_market_cache, replay_window,
 )
@@ -1015,12 +1016,17 @@ def main() -> None:
     default_path = CACHE_PATH if CACHE_PATH.is_file() or not DEMO_PATH.is_file() else DEMO_PATH
     st.set_page_config(page_title=TITLE, layout="wide")
     st.title(TITLE)
-    st.caption(f"{SYMBOL} · {MARKET_LABEL} · {INTERVAL.upper()} ｜ 时间均为北京时间")
+    market_caption = st.empty()
     if args.live_read_only:
+        market_caption.caption(f"{SYMBOL} · {MARKET_LABEL} · {INTERVAL.upper()} ｜ 时间均为北京时间")
         show_live_monitor(read_only=True)
         return
-    mode_index = {"simulation": 1, "live": 2}.get(st.query_params.get("view"), 0)
-    workspace = st.radio("工作区", ("行情回放", "AI 自动模拟", "实盘监控"), index=mode_index, horizontal=True)
+    mode_index = {"simulation": 1, "live": 2, "daily": 3}.get(st.query_params.get("view"), 0)
+    workspace = st.radio("工作区", ("行情回放", "AI 自动模拟", "实盘监控", "ETH 日线"), index=mode_index, horizontal=True)
+    if workspace == "ETH 日线":
+        show_daily_market()
+        return
+    market_caption.caption(f"{SYMBOL} · {MARKET_LABEL} · {INTERVAL.upper()} ｜ 时间均为北京时间")
     if workspace == "实盘监控":
         show_live_monitor()
         return
@@ -1039,6 +1045,8 @@ def main() -> None:
     if st.session_state.get("market_source") != market_source:
         st.session_state["market_source"] = market_source
         st.session_state["csv_path"] = str(args.csv or default_path)
+    elif "csv_path" not in st.session_state:
+        st.session_state["csv_path"] = st.session_state.get("replay_csv_path", str(args.csv or default_path))
     if st.button("获取最新 K 线", key="refresh_market", help="更新币安行情缓存并切到最新收盘位置。"):
         try:
             with st.spinner("正在获取币安已收盘的 K 线…"):
@@ -1053,6 +1061,8 @@ def main() -> None:
     with st.expander("本地数据", expanded=not Path(st.session_state["csv_path"]).expanduser().is_file()):
         path_value = st.text_input("CSV 路径", key="csv_path")
         st.code("uv run -m zec_replay fetch\nuv run -m zec_replay demo", language="powershell")
+    # Streamlit clears the input's widget state while another workspace is shown.
+    st.session_state["replay_csv_path"] = path_value
     path = Path(path_value).expanduser()
     try:
         candles = read_csv(path)

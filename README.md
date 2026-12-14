@@ -4,6 +4,14 @@
 
 ETHUSDT 的 1 分钟 K 线、主动成交与盘口由独立的 WebSocket 服务采集，可在本地实时查看和回放。见 [ETH 分钟行情](eth_minute/README.md)。
 
+「ETH 日线」工作区显示币安 ETHUSDT U 本位永续的最近 365 根已收盘日 K、主动买卖量和日末未平仓量（OI）。在本地服务打开 `/?view=daily`，可切换显示区间或下载完整 CSV。
+
+```powershell
+uv run -m zec_replay.daily_market
+```
+
+命令将 `data/ETHUSDT_1d_market.csv` 更新到币安归档中价格与 OI 均已发布的最新日期，也可以用 `--end YYYY-MM-DD` 指定结束日期。日期按 UTC。主动卖出量等于总成交量减主动买入量，OI 取当日最后一条有效快照；CSV 保留快照时间和 USDT 名义价值。 [币安公开市场数据](https://github.com/binance/binance-public-data)
+
 ## 安装、取数和启动
 
 在项目根目录执行以下命令。项目使用 uv 和 Python 3.12，并通过 `uv.lock` 固定依赖。
