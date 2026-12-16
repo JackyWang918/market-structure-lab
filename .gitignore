@@ -10,3 +10,4 @@ __pycache__/
 .env
 .env.*
 !.env.example
+/eth_pulse_live/data/

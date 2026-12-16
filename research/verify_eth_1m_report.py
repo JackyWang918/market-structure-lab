@@ -592,14 +592,13 @@ def build_1m_drilldown_chart(
         )
 
     fig.update_layout(
-        title=dict(text=title, font=dict(size=14)),
         height=460,
         barmode="relative",
-        margin=dict(l=12, r=20, t=42, b=28),
+        margin=dict(l=12, r=20, t=40, b=28),
         hovermode="x unified",
         xaxis_rangeslider_visible=False,
         xaxis2_rangeslider_visible=False,
-        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
     )
     fig.update_yaxes(side="right", title_text="价格 (USDT)", row=1, col=1)
     fig.update_yaxes(side="right", title_text="主买/主卖 (M)", row=2, col=1)
@@ -630,11 +629,11 @@ def main() -> None:
 
     # 1. 顶部核心指标核验
     m1, m2, m3, m4, m5 = st.columns(5)
-    m1.metric("全年已平仓笔数", f"{len(all_trades)} 笔", "报告: 647 笔")
-    m2.metric("全年已平仓净盈亏", f"{realized_net:+.2f} USDT", "报告: -91.37")
-    m3.metric("全年胜率", f"{win_rate:.1f}%", "报告: 39.1%")
-    m4.metric("累计手续费", f"{total_fees:.2f} USDT", "报告: 634.70")
-    m5.metric("有 1m 脉冲占比", f"{sum(it.has_pulse for it in all_trades)} / {len(all_trades)}", "≥0.5% 实体")
+    m1.metric("全年已平仓笔数", f"{len(all_trades)} 笔", "报告: 647 笔", delta_color="off")
+    m2.metric("全年已平仓净盈亏", f"{realized_net:+.2f} USDT", "报告: -91.37", delta_color="off")
+    m3.metric("全年胜率", f"{win_rate:.1f}%", "报告: 39.1%", delta_color="off")
+    m4.metric("累计手续费", f"{total_fees:.2f} USDT", "报告: 634.70", delta_color="off")
+    m5.metric("有 1m 脉冲占比", f"{sum(it.has_pulse for it in all_trades)} / {len(all_trades)}", "≥0.5% 实体", delta_color="off")
 
     with st.expander("📊 展开核对：研究报告第五节《与小时级规则系统的联动检验》实时复现表", expanded=False):
         st.dataframe(build_report_summary_rows(all_trades), hide_index=True, width="stretch")
@@ -794,15 +793,16 @@ def main() -> None:
     t = item.trade
 
     # 单笔详情卡片
-    c1, c2, c3, c4, c5, c6 = st.columns(6)
-    c1.metric("方向 / 数量", f"{t.entry.setup.position.value} · {t.entry.setup.quantity:.3g} ETH", t.entry.setup.reason)
-    c2.metric("开仓价 → 平仓价", f"{t.entry.price:,.2f} → {t.exit_price:,.2f}", f"失效位 {t.entry.setup.invalidation:,.2f}")
-    c3.metric("扣费净盈亏", f"{t.net:+.2f} USDT", f"手续费 {t.entry.entry_fee + t.exit_fee:.2f} U")
-    c4.metric("持仓期 MFE / MAE", f"{item.mfe_usdt:+.1f} / {item.mae_usdt:+.1f} U", f"持仓 {item.hold_hours} 小时")
+    c1, c2, c3, c4, c5, c6 = st.columns([1.0, 1.35, 1.1, 1.15, 1.1, 1.0])
+    c1.metric("方向 / 数量", f"{t.entry.setup.position.value} · {t.entry.setup.quantity:.3g} ETH", t.entry.setup.reason, delta_color="off")
+    c2.metric("开仓价 → 平仓价", f"{t.entry.price:.2f} → {t.exit_price:.2f}", f"失效位 {t.entry.setup.invalidation:,.2f}", delta_color="off")
+    c3.metric("扣费净盈亏", f"{t.net:+.2f} USDT", f"手续费 {t.entry.entry_fee + t.exit_fee:.2f} U", delta_color="off")
+    c4.metric("持仓期 MFE / MAE", f"{item.mfe_usdt:+.1f} / {item.mae_usdt:+.1f} U", f"持仓 {item.hold_hours} 小时", delta_color="off")
     c5.metric(
         "信号小时 1m 脉冲",
         f"{'⚡ 有' if item.has_pulse else '无'} ({item.max_1m_body_pct:.2f}%)",
         f"最大振幅 {item.max_1m_range_pct:.2f}% · {item.pulse_count}根≥0.5%",
+        delta_color="off",
     )
     post_24_text = f"{item.post_24h_missed_usdt:+.1f} U" if item.post_24h_missed_usdt is not None else "—"
     post_6_text = f"6h: {item.post_6h_missed_usdt:+.1f} U" if item.post_6h_missed_usdt is not None else ""
@@ -810,6 +810,7 @@ def main() -> None:
         "平仓后24h继续持有差额",
         post_24_text,
         post_6_text,
+        delta_color="off",
         help="正数表示平仓后价格继续沿原持仓方向走（卖飞）；负数表示平仓后价格反向走（躲过回撤/止损正确）。",
     )
 
@@ -851,6 +852,7 @@ def main() -> None:
     if fig_1m is None:
         st.info("该时间段在本地 1m SQLite 数据库中暂无分钟 K 线数据。")
     else:
+        st.caption(m1_title)
         st.plotly_chart(fig_1m, width="stretch")
         if pulse_records:
             with st.expander(f"⚡ 当前 1m 视图内共捕捉到 {len(pulse_records)} 根 |实体| ≥ 0.5% 的脉冲分钟线", expanded=False):

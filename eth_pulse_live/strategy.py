@@ -1,0 +1,265 @@
+"""纯规则策略引擎：1h 结构信号 + 1m 脉冲质检（3 个正期望组合）+ 小时收盘出场逻辑。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import datetime
+from decimal import Decimal
+
+from zec_replay.backtest import Holding, Setup, exit_reason, find_entry
+from zec_replay.data import Candle, completed_daily_window, replay_window
+from zec_replay.deepseek import Position
+from zec_replay.price_action import describe_price_action
+
+from .config import LIGHT_QUANTITY, NORMAL_QUANTITY, PULSE_THRESHOLD
+
+# 允许入场的 3 个正期望组合：reason -> 是否要求信号当小时有 1m 脉冲
+ALLOWED_COMBINATIONS: dict[str, bool] = {
+    "横盘收破下沿": True,   # 空：必须有 1m 脉冲 (>= 0.5%)
+    "两根强反弹": True,     # 多：必须有 1m 脉冲 (>= 0.5%)
+    "急跌后急反抽": False,  # 多：必须无 1m 脉冲 (< 0.5%)
+}
+
+
+@dataclass(frozen=True)
+class PulseMetrics:
+    bar_count: int
+    max_body_pct: float   # 百分比，如 0.72 表示 0.72%
+    max_range_pct: float  # 百分比
+    pulse_count: int
+    has_pulse: bool
+
+    def to_dict(self) -> dict:
+        return {
+            "bar_count": self.bar_count,
+            "max_body_pct": round(self.max_body_pct, 4),
+            "max_range_pct": round(self.max_range_pct, 4),
+            "pulse_count": self.pulse_count,
+            "has_pulse": self.has_pulse,
+        }
+
+
+@dataclass(frozen=True)
+class ActivePosition:
+    side: str               # "LONG" | "SHORT"
+    quantity: Decimal
+    entry_price: float
+    opened_at: datetime
+    reason: str
+    invalidation: float
+    entry_fee: float = 0.0
+
+    def to_holding(self) -> Holding:
+        pos = Position.LONG if self.side == "LONG" else Position.SHORT
+        setup = Setup(position=pos, quantity=float(self.quantity), reason=self.reason, invalidation=self.invalidation)
+        return Holding(setup=setup, opened=self.opened_at, price=self.entry_price, entry_fee=self.entry_fee)
+
+    def to_dict(self) -> dict:
+        return {
+            "side": self.side,
+            "quantity": str(self.quantity),
+            "entry_price": self.entry_price,
+            "opened_at": self.opened_at.isoformat(),
+            "reason": self.reason,
+            "invalidation": self.invalidation,
+            "entry_fee": self.entry_fee,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict | None) -> ActivePosition | None:
+        if not raw:
+            return None
+        return cls(
+            side=str(raw["side"]),
+            quantity=Decimal(str(raw["quantity"])),
+            entry_price=float(raw["entry_price"]),
+            opened_at=datetime.fromisoformat(str(raw["opened_at"])),
+            reason=str(raw["reason"]),
+            invalidation=float(raw["invalidation"]),
+            entry_fee=float(raw.get("entry_fee", 0.0)),
+        )
+
+
+@dataclass(frozen=True)
+class StrategyDecision:
+    action: str                      # "HOLD_FLAT" | "HOLD_POSITION" | "OPEN_LONG" | "OPEN_SHORT" | "CLOSE" | "REVERSE_LONG" | "REVERSE_SHORT"
+    daily_direction: str | None
+    raw_signal: Setup | None
+    filtered_signal: Setup | None
+    filter_note: str
+    exit_note: str | None
+    open_quantity: Decimal | None
+    open_side: str | None
+    open_reason: str | None
+    open_invalidation: float | None
+    pulse: PulseMetrics
+
+    def to_dict(self) -> dict:
+        return {
+            "action": self.action,
+            "daily_direction": self.daily_direction,
+            "raw_signal": (
+                {
+                    "side": "LONG" if self.raw_signal.position == Position.LONG else "SHORT",
+                    "reason": self.raw_signal.reason,
+                    "invalidation": self.raw_signal.invalidation,
+                }
+                if self.raw_signal
+                else None
+            ),
+            "filter_note": self.filter_note,
+            "exit_note": self.exit_note,
+            "open_quantity": str(self.open_quantity) if self.open_quantity is not None else None,
+            "open_side": self.open_side,
+            "open_reason": self.open_reason,
+            "open_invalidation": self.open_invalidation,
+            "pulse": self.pulse.to_dict(),
+        }
+
+
+def compute_pulse_metrics(candles_1m: list[dict]) -> PulseMetrics:
+    max_body = 0.0
+    max_range = 0.0
+    pulse_count = 0
+    for bar in candles_1m:
+        o = float(bar["open"])
+        if o <= 0:
+            continue
+        body = abs(float(bar["close"]) - o) / o
+        rng = (float(bar["high"]) - float(bar["low"])) / o
+        if body > max_body:
+            max_body = body
+        if rng > max_range:
+            max_range = rng
+        if body >= PULSE_THRESHOLD:
+            pulse_count += 1
+    return PulseMetrics(
+        bar_count=len(candles_1m),
+        max_body_pct=max_body * 100.0,
+        max_range_pct=max_range * 100.0,
+        pulse_count=pulse_count,
+        has_pulse=max_body >= PULSE_THRESHOLD,
+    )
+
+
+def map_quantity(raw_qty: float) -> Decimal:
+    return NORMAL_QUANTITY if raw_qty > 0.5 else LIGHT_QUANTITY
+
+
+def evaluate_hour(
+    candles_1h: tuple[Candle, ...],
+    candles_1m_signal_hour: list[dict],
+    active_position: ActivePosition | None,
+) -> StrategyDecision:
+    """对刚收盘的最后一根 1h K 线做完整信号与出场评估。"""
+    if len(candles_1h) < 40:
+        raise ValueError(f"1h K 线数量不足（当前 {len(candles_1h)} 根，至少需要 40 根）。")
+
+    pulse = compute_pulse_metrics(candles_1m_signal_hour)
+    index = len(candles_1h) - 1
+    window = replay_window(candles_1h, index)
+    daily = completed_daily_window(candles_1h, index)
+    daily_dir = describe_price_action(daily).direction if daily else None
+    daily_label = daily_dir.value if daily_dir else None
+
+    raw_signal = find_entry(window, daily_dir)
+    filtered_signal: Setup | None = None
+    filter_note = "无小时级入场形态"
+
+    if raw_signal is not None:
+        required_pulse = ALLOWED_COMBINATIONS.get(raw_signal.reason)
+        if required_pulse is None:
+            filter_note = f"形态「{raw_signal.reason}」不在实盘白名单内，已过滤"
+        elif pulse.has_pulse != required_pulse:
+            need_text = "需要有 1m 脉冲 (≥0.5%)" if required_pulse else "需要无 1m 脉冲 (<0.5%)"
+            actual_text = f"实际最大实体 {pulse.max_body_pct:.2f}%"
+            filter_note = f"形态「{raw_signal.reason}」未通过 1m 质检（{need_text}，{actual_text}），已过滤"
+        else:
+            mapped_qty = map_quantity(raw_signal.quantity)
+            filtered_signal = replace(raw_signal, quantity=float(mapped_qty))
+            pulse_desc = f"有脉冲 {pulse.max_body_pct:.2f}%" if pulse.has_pulse else f"无脉冲 {pulse.max_body_pct:.2f}%"
+            filter_note = f"通过质检：形态「{raw_signal.reason}」+ {pulse_desc} → 计划仓位 {mapped_qty} ETH"
+
+    if active_position is not None:
+        holding = active_position.to_holding()
+        # 出场检查中的「下跌后强反弹」沿用原始小时级反弹判定，与回测完全一致
+        exit_note = exit_reason(holding, window, raw_signal)
+        if exit_note is None:
+            return StrategyDecision(
+                action="HOLD_POSITION",
+                daily_direction=daily_label,
+                raw_signal=raw_signal,
+                filtered_signal=filtered_signal,
+                filter_note=filter_note,
+                exit_note=None,
+                open_quantity=None,
+                open_side=None,
+                open_reason=None,
+                open_invalidation=None,
+                pulse=pulse,
+            )
+
+        # 检查是否同时触发合规反向信号 -> 反手一律降为轻仓 0.1 ETH
+        if filtered_signal is not None:
+            sig_side = "LONG" if filtered_signal.position == Position.LONG else "SHORT"
+            if sig_side != active_position.side:
+                rev_action = "REVERSE_LONG" if sig_side == "LONG" else "REVERSE_SHORT"
+                return StrategyDecision(
+                    action=rev_action,
+                    daily_direction=daily_label,
+                    raw_signal=raw_signal,
+                    filtered_signal=replace(filtered_signal, quantity=float(LIGHT_QUANTITY)),
+                    filter_note=f"{filter_note}（反手降为轻仓 {LIGHT_QUANTITY} ETH）",
+                    exit_note=exit_note,
+                    open_quantity=LIGHT_QUANTITY,
+                    open_side=sig_side,
+                    open_reason=filtered_signal.reason,
+                    open_invalidation=filtered_signal.invalidation,
+                    pulse=pulse,
+                )
+
+        return StrategyDecision(
+            action="CLOSE",
+            daily_direction=daily_label,
+            raw_signal=raw_signal,
+            filtered_signal=filtered_signal,
+            filter_note=filter_note,
+            exit_note=exit_note,
+            open_quantity=None,
+            open_side=None,
+            open_reason=None,
+            open_invalidation=None,
+            pulse=pulse,
+        )
+
+    # 当前空仓
+    if filtered_signal is not None:
+        sig_side = "LONG" if filtered_signal.position == Position.LONG else "SHORT"
+        qty = map_quantity(raw_signal.quantity) if raw_signal else LIGHT_QUANTITY
+        return StrategyDecision(
+            action="OPEN_LONG" if sig_side == "LONG" else "OPEN_SHORT",
+            daily_direction=daily_label,
+            raw_signal=raw_signal,
+            filtered_signal=filtered_signal,
+            filter_note=filter_note,
+            exit_note=None,
+            open_quantity=qty,
+            open_side=sig_side,
+            open_reason=filtered_signal.reason,
+            open_invalidation=filtered_signal.invalidation,
+            pulse=pulse,
+        )
+
+    return StrategyDecision(
+        action="HOLD_FLAT",
+        daily_direction=daily_label,
+        raw_signal=raw_signal,
+        filtered_signal=None,
+        filter_note=filter_note,
+        exit_note=None,
+        open_quantity=None,
+        open_side=None,
+        open_reason=None,
+        open_invalidation=None,
+        pulse=pulse,
+    )
