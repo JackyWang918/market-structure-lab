@@ -67,8 +67,20 @@ def notify_trade_event(
         oo = execution["opened_order"]
         inv = decision_dict.get("open_invalidation")
         inv_str = f"{inv:.2f}" if inv is not None else "—"
+        stop_info = execution.get("disaster_stop_order") or {}
+        stop_str = ""
+        if stop_info.get("stop_price") is not None:
+            pct = stop_info.get("stop_pct")
+            pct_label = f" (-{pct * 100:.1f}%)" if pct else ""
+            stop_str = f"｜灾难止损 {stop_info['stop_price']:.2f}{pct_label}"
+        tp_info = execution.get("partial_tp_order") or {}
+        tp_str = ""
+        if tp_info.get("tp_price") is not None:
+            tp_pct = tp_info.get("tp_pct")
+            tp_pct_label = f" (+{tp_pct * 100:.1f}%)" if tp_pct else ""
+            tp_str = f"｜限价平半 {tp_info.get('quantity', '')} ETH @ {tp_info['tp_price']:.2f}{tp_pct_label}"
         lines.append(
-            f"开仓：{oo['side']} {oo['quantity']} ETH @ {oo['price']:.2f}｜失效位 {inv_str}｜形态：{oo['reason']}"
+            f"开仓：{oo['side']} {oo['quantity']} ETH @ {oo['price']:.2f}｜失效位 {inv_str}{stop_str}{tp_str}｜形态：{oo['reason']}"
         )
 
     book_line = format_order_book_line(order_book)

@@ -137,3 +137,298 @@ def test_order_book_parse_and_storage(tmp_path):
     assert rows[0]["best_bid"] == 2000.0
 
 
+def test_disaster_stop_price_and_dry_run_trigger(tmp_path):
+    from eth_pulse_live.config import DISASTER_STOP_PCT
+    from eth_pulse_live.engine import _check_dry_run_disaster_stop
+    from eth_pulse_live.storage import list_recent_orders
+    from eth_pulse_live.strategy import compute_disaster_stop_price
+
+    assert DISASTER_STOP_PCT == 0.03
+    assert compute_disaster_stop_price("LONG", 2000.0, 0.03) == 1940.0
+    assert compute_disaster_stop_price("SHORT", 2000.0, 0.03) == 2060.0
+    assert compute_disaster_stop_price("LONG", 2000.0, None) is None
+
+    db = tmp_path / "dstop.sqlite3"
+    cutoff = datetime(2026, 12, 17, 3, 0, tzinfo=UTC)
+    pos = ActivePosition(
+        side="SHORT",
+        quantity=Decimal("0.3"),
+        entry_price=2000.0,
+        opened_at=datetime(2026, 12, 17, 2, 0, tzinfo=UTC),
+        reason="横盘收破下沿",
+        invalidation=2020.0,
+        entry_fee=0.3,
+        disaster_stop_price=2060.0,
+    )
+    save_active_position("DRY_RUN", pos, db)
+
+    # 1m bar breaches 2060.0 -> should trigger disaster stop
+    bars = [
+        {"open": 2010.0, "high": 2030.0, "low": 2005.0, "close": 2025.0},
+        {"open": 2025.0, "high": 2065.0, "low": 2020.0, "close": 2050.0},
+    ]
+    after, order_rec = _check_dry_run_disaster_stop(pos, bars, cutoff, db_path=db)
+    assert after is None
+    assert order_rec is not None
+    assert order_rec["price"] == 2060.0
+    assert order_rec["reason"] == "盘中灾难硬止损触发"
+    assert load_active_position("DRY_RUN", db) is None
+    assert len(list_recent_orders(path=db)) == 1
+
+
+def test_live_disaster_stop_place_cancel_and_reconcile(tmp_path):
+    from eth_pulse_live.config import RuntimeConfig
+    from eth_pulse_live.engine import _execute_decision, _reconcile_live_position
+    from eth_pulse_live.storage import list_recent_orders
+    from eth_pulse_live.strategy import PulseMetrics, StrategyDecision
+
+    class FakeClient:
+        def __init__(self):
+            self.placed_stops = []
+            self.placed_tps = []
+            self.canceled = []
+            self.positions = []
+            self.queried_orders = {}
+
+        def ensure_account_settings(self, symbol):
+            return {"margin_type": "CROSSED", "leverage": 10, "hedge_mode": False}
+
+        def place_market_order(self, **kwargs):
+            return {
+                "order_id": "1001",
+                "client_order_id": kwargs["client_order_id"],
+                "status": "FILLED",
+                "executed_quantity": float(kwargs["quantity"]),
+                "average_price": 2000.0,
+            }
+
+        def place_disaster_stop_order(self, **kwargs):
+            oid = str(2002 + len(self.placed_stops))
+            self.placed_stops.append({**kwargs, "order_id": oid})
+            return {
+                "order_id": oid,
+                "client_order_id": kwargs["client_order_id"],
+                "status": "NEW",
+                "stop_price": kwargs["stop_price"],
+            }
+
+        def place_partial_tp_limit_order(self, **kwargs):
+            oid = str(3003 + len(self.placed_tps))
+            self.placed_tps.append({**kwargs, "order_id": oid})
+            return {
+                "order_id": oid,
+                "client_order_id": kwargs["client_order_id"],
+                "status": "NEW",
+                "tp_price": kwargs["tp_price"],
+                "quantity": str(kwargs["quantity"]),
+            }
+
+        def cancel_order(self, **kwargs):
+            self.canceled.append(kwargs)
+            return True
+
+        def read_positions(self, symbol):
+            return self.positions
+
+        def query_order(self, **kwargs):
+            return self.queried_orders.get(str(kwargs.get("order_id")))
+
+    db = tmp_path / "live_dstop.sqlite3"
+    cfg = RuntimeConfig(mode="LIVE", disaster_stop_pct=0.03, partial_tp_pct=0.02)
+    client = FakeClient()
+    pulse = PulseMetrics(60, 0.7, 1.0, 1, True)
+    cutoff = datetime(2026, 12, 17, 4, 0, tzinfo=UTC)
+
+    open_dec = StrategyDecision(
+        action="OPEN_SHORT",
+        daily_direction="整体向下",
+        raw_signal=None,
+        filtered_signal=None,
+        filter_note="ok",
+        exit_note=None,
+        open_quantity=Decimal("0.3"),
+        open_side="SHORT",
+        open_reason="横盘收破下沿",
+        open_invalidation=2020.0,
+        pulse=pulse,
+    )
+    pos, exec_open = _execute_decision(cfg, client, cutoff, 2000.0, None, open_dec, db_path=db)
+    assert pos is not None
+    assert pos.disaster_stop_price == 2060.0
+    assert pos.disaster_stop_order_id == "2002"
+    assert pos.partial_tp_price == 1960.0
+    assert pos.partial_tp_quantity == Decimal("0.15")
+    assert pos.partial_tp_order_id == "3003"
+    assert len(client.placed_stops) == 1
+    assert len(client.placed_tps) == 1
+    assert exec_open["disaster_stop_order"]["stop_price"] == 2060.0
+    assert exec_open["partial_tp_order"]["tp_price"] == 1960.0
+
+    # Normal hourly close cancels BOTH disaster stop and partial TP order
+    close_dec = StrategyDecision(
+        action="CLOSE",
+        daily_direction="整体向下",
+        raw_signal=None,
+        filtered_signal=None,
+        filter_note="",
+        exit_note="收盘越过入场失效位",
+        open_quantity=None,
+        open_side=None,
+        open_reason=None,
+        open_invalidation=None,
+        pulse=pulse,
+    )
+    pos_after, _ = _execute_decision(cfg, client, cutoff + timedelta(hours=1), 2025.0, pos, close_dec, db_path=db)
+    assert pos_after is None
+    assert client.canceled == [
+        {"order_id": "2002", "symbol": "ETHUSDT"},
+        {"order_id": "3003", "symbol": "ETHUSDT"},
+    ]
+
+    # Reconcile when exchange filled the partial TP (0.3 -> 0.15): moves remaining 0.15 stop to breakeven (2000.0)
+    save_active_position("LIVE", pos, db)
+    client.positions = [{"symbol": "ETHUSDT", "side": "SHORT", "quantity": "0.15", "entry_price": 2000.0}]
+    client.queried_orders["3003"] = {
+        "orderId": "3003",
+        "clientOrderId": "ep-2026121704-tp",
+        "status": "FILLED",
+        "avgPrice": "1960.00",
+        "executedQty": "0.15",
+    }
+    moved = _reconcile_live_position(client, pos, cutoff + timedelta(hours=1), db_path=db, cfg=cfg)
+    assert moved is not None
+    assert moved.quantity == Decimal("0.15")
+    assert moved.partial_tp_filled is True
+    assert moved.breakeven_armed is True
+    assert moved.disaster_stop_price == 2000.0
+    assert moved.disaster_stop_order_id == "2003"
+    assert client.placed_stops[-1]["stop_price"] == 2000.0
+    assert client.placed_stops[-1]["quantity"] == Decimal("0.15")
+
+    # Reconcile when exchange subsequently filled the breakeven stop
+    client.positions = []
+    client.queried_orders["2003"] = {
+        "orderId": "2003",
+        "clientOrderId": "ep-2026121705-be",
+        "status": "FILLED",
+        "avgPrice": "2000.00",
+        "executedQty": "0.15",
+    }
+    reconciled = _reconcile_live_position(client, moved, cutoff + timedelta(hours=2), db_path=db, cfg=cfg)
+    assert reconciled is None
+    orders = list_recent_orders(path=db)
+    assert orders[0]["reason"] == "余半保本止损触发"
+    assert orders[1]["reason"] == "浮盈限价平半止盈"
+
+    # Light position (0.1 ETH) should NOT place a partial TP order
+    light_dec = StrategyDecision(
+        action="OPEN_LONG",
+        daily_direction="整体向下",
+        raw_signal=None,
+        filtered_signal=None,
+        filter_note="ok",
+        exit_note=None,
+        open_quantity=Decimal("0.1"),
+        open_side="LONG",
+        open_reason="急跌后急反抽",
+        open_invalidation=1950.0,
+        pulse=pulse,
+    )
+    tp_count_before = len(client.placed_tps)
+    light_pos, light_exec = _execute_decision(cfg, client, cutoff + timedelta(hours=3), 2000.0, None, light_dec, db_path=db)
+    assert light_pos is not None
+    assert light_pos.partial_tp_price is None
+    assert light_pos.partial_tp_order_id is None
+    assert light_exec["partial_tp_order"] is None
+    assert len(client.placed_tps) == tp_count_before
+
+
+def test_option5_helpers_and_dry_run_partial_tp_breakeven(tmp_path):
+    from eth_pulse_live.engine import _check_dry_run_disaster_stop
+    from eth_pulse_live.storage import list_recent_orders
+    from eth_pulse_live.strategy import compute_partial_tp_price, compute_partial_tp_quantity
+
+    assert compute_partial_tp_price("SHORT", 2000.0, 0.02) == 1960.0
+    assert compute_partial_tp_price("LONG", 2000.0, 0.02) == 2040.0
+    assert compute_partial_tp_quantity(Decimal("0.3")) == Decimal("0.15")
+    assert compute_partial_tp_quantity(Decimal("0.1")) is None
+
+    db = tmp_path / "opt5_dry.sqlite3"
+    pos = ActivePosition(
+        side="SHORT",
+        quantity=Decimal("0.3"),
+        entry_price=2000.0,
+        opened_at=datetime(2026, 12, 17, 2, 0, tzinfo=UTC),
+        reason="横盘收破下沿",
+        invalidation=2020.0,
+        entry_fee=0.3,
+        disaster_stop_price=2060.0,
+        partial_tp_price=1960.0,
+        partial_tp_quantity=Decimal("0.15"),
+    )
+    save_active_position("DRY_RUN", pos, db)
+
+    # Hour 1: price drops to 1955 -> fills 0.15 partial TP @ 1960, arms breakeven @ 2000 at hour close
+    bars_h1 = [{"open": 1980.0, "high": 1985.0, "low": 1955.0, "close": 1970.0}]
+    after_h1, stop_ord = _check_dry_run_disaster_stop(pos, bars_h1, datetime(2026, 12, 17, 3, 0, tzinfo=UTC), db_path=db)
+    assert stop_ord is None
+    assert after_h1 is not None
+    assert after_h1.quantity == Decimal("0.15")
+    assert after_h1.partial_tp_filled is True
+    assert after_h1.breakeven_armed is True
+    assert after_h1.disaster_stop_price == 2000.0
+
+    # Hour 2: price bounces back to 2005 -> triggers breakeven stop @ 2000 for remaining 0.15 ETH
+    bars_h2 = [{"open": 1985.0, "high": 2005.0, "low": 1980.0, "close": 2002.0}]
+    after_h2, be_ord = _check_dry_run_disaster_stop(after_h1, bars_h2, datetime(2026, 12, 17, 4, 0, tzinfo=UTC), db_path=db)
+    assert after_h2 is None
+    assert be_ord is not None
+    assert be_ord["price"] == 2000.0
+    assert be_ord["reason"] == "余半保本止损触发"
+    orders = list_recent_orders(path=db)
+    assert len(orders) == 2
+    assert orders[0]["reason"] == "余半保本止损触发"
+    assert orders[1]["reason"] == "浮盈限价平半止盈"
+
+
+def test_collect_hourly_news_keeps_items_seen_after_cutoff(monkeypatch):
+    from eth_pulse_live import news_feed
+    from eth_pulse_live.config import RuntimeConfig
+    from zec_replay.news import BINANCE_SQUARE, FED, NewsItem, NewsSnapshot
+
+    # Simulate evaluating a closed hour 12 seconds after the top of the hour:
+    # item.seen is captured during prefetch_news (after cutoff_utc).
+    now = datetime.now(UTC)
+    cutoff = now - timedelta(seconds=12)
+    published = cutoff - timedelta(minutes=20)
+    item = NewsItem(
+        source=BINANCE_SQUARE,
+        title="Ethereum mainnet upgrade scheduled",
+        url="https://www.binance.com/en/square/post/123456",
+        published=published,
+        seen=now,
+        category="ETH 直接事件",
+        summary="ETH upgrade details.",
+    )
+
+    def fake_prefetch(_news_cfg, snap_cutoff):
+        assert snap_cutoff == cutoff
+        return NewsSnapshot(
+            cutoff=snap_cutoff,
+            items=(item,),
+            sources={BINANCE_SQUARE: "已取得", FED: "已取得"},
+            scheduled_fomc=False,
+        )
+
+    monkeypatch.setattr(news_feed, "prefetch_news", fake_prefetch)
+    cfg = RuntimeConfig(news_enabled=True, news_ai_summary=False)
+    result = news_feed.collect_hourly_news(cfg, cutoff)
+
+    assert result["enabled"] is True
+    assert result["error"] is None
+    assert len(result["items"]) == 1
+    assert result["items"][0]["title"] == "Ethereum mainnet upgrade scheduled"
+
+
+
+

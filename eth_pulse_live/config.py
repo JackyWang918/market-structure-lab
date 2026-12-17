@@ -30,13 +30,20 @@ LEVERAGE = 10
 NORMAL_QUANTITY = Decimal("0.3")
 LIGHT_QUANTITY = Decimal("0.1")
 TAKER_FEE_RATE = 0.0005
+MAKER_FEE_RATE = 0.0002
 
 # 1m 脉冲过滤阈值（信号当小时最大 |close - open| / open >= 0.5%）
 PULSE_THRESHOLD = 0.005
 MIN_1M_BARS_PER_HOUR = 55
 
-# 灾难硬止损（暂不启用；日后可设为例如 0.05 表示 5% 兜底 STOP_MARKET）
-DISASTER_STOP_PCT: float | None = None
+# 灾难硬止损（默认 3% 盘中兜底 STOP_MARKET，按标记价格触发；设 0 可关闭）
+DISASTER_STOP_PCT: float | None = 0.03
+
+# 方案 5 稳健均衡版：仅对普通仓（>=0.25 ETH，即 0.3 ETH）在 +2.0% 挂限价平半（0.15 ETH），
+# 整点对账检测到成交后，将剩余半仓的止损自动移至入场价（保本）；设 0 可关闭。
+PARTIAL_TP_PCT: float | None = 0.02
+PARTIAL_TP_FRACTION: float = 0.5
+PARTIAL_TP_MIN_QUANTITY: Decimal = Decimal("0.25")
 
 # 调度与行情拉取参数
 CLOSE_DELAY = timedelta(seconds=12)
@@ -56,6 +63,7 @@ class RuntimeConfig:
     news_ai_summary: bool = True
     binance_square_proxy: str = ""
     disaster_stop_pct: float | None = DISASTER_STOP_PCT
+    partial_tp_pct: float | None = PARTIAL_TP_PCT
 
     @property
     def is_live(self) -> bool:
@@ -87,6 +95,15 @@ def load_config(mode_override: str | None = None, env_path: Path = ENV_PATH) -> 
         except ValueError:
             disaster_stop = DISASTER_STOP_PCT
 
+    tp_raw = get("ETH_PULSE_PARTIAL_TP_PCT", "")
+    partial_tp = PARTIAL_TP_PCT
+    if tp_raw:
+        try:
+            val = float(tp_raw)
+            partial_tp = val if val > 0 else None
+        except ValueError:
+            partial_tp = PARTIAL_TP_PCT
+
     return RuntimeConfig(
         mode=mode,
         binance_api_key=get("BINANCE_API_KEY"),
@@ -96,4 +113,5 @@ def load_config(mode_override: str | None = None, env_path: Path = ENV_PATH) -> 
         news_ai_summary=news_ai_raw not in {"0", "false", "no"},
         binance_square_proxy=get("BINANCE_SQUARE_NEWS_PROXY"),
         disaster_stop_pct=disaster_stop,
+        partial_tp_pct=partial_tp,
     )

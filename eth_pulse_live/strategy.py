@@ -48,6 +48,13 @@ class ActivePosition:
     reason: str
     invalidation: float
     entry_fee: float = 0.0
+    disaster_stop_price: float | None = None
+    disaster_stop_order_id: str | None = None
+    partial_tp_price: float | None = None
+    partial_tp_order_id: str | None = None
+    partial_tp_quantity: Decimal | None = None
+    partial_tp_filled: bool = False
+    breakeven_armed: bool = False
 
     def to_holding(self) -> Holding:
         pos = Position.LONG if self.side == "LONG" else Position.SHORT
@@ -63,12 +70,24 @@ class ActivePosition:
             "reason": self.reason,
             "invalidation": self.invalidation,
             "entry_fee": self.entry_fee,
+            "disaster_stop_price": self.disaster_stop_price,
+            "disaster_stop_order_id": self.disaster_stop_order_id,
+            "partial_tp_price": self.partial_tp_price,
+            "partial_tp_order_id": self.partial_tp_order_id,
+            "partial_tp_quantity": str(self.partial_tp_quantity) if self.partial_tp_quantity is not None else None,
+            "partial_tp_filled": self.partial_tp_filled,
+            "breakeven_armed": self.breakeven_armed,
         }
 
     @classmethod
     def from_dict(cls, raw: dict | None) -> ActivePosition | None:
         if not raw:
             return None
+        stop_px = raw.get("disaster_stop_price")
+        stop_oid = raw.get("disaster_stop_order_id")
+        tp_px = raw.get("partial_tp_price")
+        tp_oid = raw.get("partial_tp_order_id")
+        tp_qty = raw.get("partial_tp_quantity")
         return cls(
             side=str(raw["side"]),
             quantity=Decimal(str(raw["quantity"])),
@@ -77,7 +96,46 @@ class ActivePosition:
             reason=str(raw["reason"]),
             invalidation=float(raw["invalidation"]),
             entry_fee=float(raw.get("entry_fee", 0.0)),
+            disaster_stop_price=float(stop_px) if stop_px is not None else None,
+            disaster_stop_order_id=str(stop_oid) if stop_oid is not None else None,
+            partial_tp_price=float(tp_px) if tp_px is not None else None,
+            partial_tp_order_id=str(tp_oid) if tp_oid is not None else None,
+            partial_tp_quantity=Decimal(str(tp_qty)) if tp_qty is not None else None,
+            partial_tp_filled=bool(raw.get("partial_tp_filled", False)),
+            breakeven_armed=bool(raw.get("breakeven_armed", False)),
         )
+
+
+def compute_disaster_stop_price(side: str, entry_price: float, stop_pct: float | None) -> float | None:
+    """按入场价与灾难止损比例计算盘中兜底止损价（ETHUSDT 最小跳动 0.01）。"""
+    if stop_pct is None or stop_pct <= 0 or entry_price <= 0:
+        return None
+    if side == "LONG":
+        return round(entry_price * (1.0 - stop_pct), 2)
+    return round(entry_price * (1.0 + stop_pct), 2)
+
+
+def compute_partial_tp_price(side: str, entry_price: float, tp_pct: float | None) -> float | None:
+    """按入场价与分批止盈比例计算限价止盈价（ETHUSDT 最小跳动 0.01）。"""
+    if tp_pct is None or tp_pct <= 0 or entry_price <= 0:
+        return None
+    if side == "LONG":
+        return round(entry_price * (1.0 + tp_pct), 2)
+    return round(entry_price * (1.0 - tp_pct), 2)
+
+
+def compute_partial_tp_quantity(
+    quantity: Decimal,
+    fraction: float = 0.5,
+    min_quantity: Decimal = Decimal("0.25"),
+) -> Decimal | None:
+    """仅对不小于 min_quantity 的普通仓（如 0.3 ETH）计算分批止盈数量（步长 0.001 ETH）。"""
+    if quantity < min_quantity or fraction <= 0 or fraction >= 1:
+        return None
+    tp_qty = (quantity * Decimal(str(fraction))).quantize(Decimal("0.001"))
+    if tp_qty <= 0 or tp_qty >= quantity:
+        return None
+    return tp_qty.normalize()
 
 
 @dataclass(frozen=True)

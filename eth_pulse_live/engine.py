@@ -16,7 +16,10 @@ from .config import (
     DISPLAY_ZONE,
     LOCK_PATH,
     LOOKBACK_1H_BARS,
+    MAKER_FEE_RATE,
     MIN_1M_BARS_PER_HOUR,
+    PARTIAL_TP_FRACTION,
+    PARTIAL_TP_MIN_QUANTITY,
     RuntimeConfig,
     SYMBOL,
     TAKER_FEE_RATE,
@@ -29,7 +32,7 @@ from .exchange import (
     read_server_time,
 )
 from .news_feed import collect_hourly_news
-from .notify import notify_error, notify_trade_event
+from .notify import notify_error, notify_trade_event, send_wecom_safe
 from .order_book import fetch_order_book_snapshot
 from .storage import (
     get_dry_cash,
@@ -45,7 +48,14 @@ from .storage import (
     set_dry_cash,
     set_state,
 )
-from .strategy import ActivePosition, StrategyDecision, evaluate_hour
+from .strategy import (
+    ActivePosition,
+    StrategyDecision,
+    compute_disaster_stop_price,
+    compute_partial_tp_price,
+    compute_partial_tp_quantity,
+    evaluate_hour,
+)
 from .ws_feed import fetch_one_ws_depth20, start_ws_feed_thread
 
 LOGGER = logging.getLogger(__name__)
@@ -63,13 +73,59 @@ def _reconcile_live_position(
     client: BinanceFuturesClient,
     stored: ActivePosition | None,
     cutoff_utc: datetime,
+    db_path: Path = DB_PATH,
+    cfg: RuntimeConfig | None = None,
 ) -> ActivePosition | None:
-    """LIVE 模式下启动/评估前以交易所真实持仓为准对账。"""
+    """LIVE 模式下启动/评估前以交易所真实持仓为准对账（含盘中灾难止损与限价平半成交同步）。"""
     live_positions = client.read_positions(SYMBOL)
     if not live_positions:
         if stored is not None:
+            if stored.disaster_stop_order_id:
+                try:
+                    stop_order = client.query_order(order_id=stored.disaster_stop_order_id, symbol=SYMBOL)
+                    if stop_order and stop_order.get("status") == "FILLED":
+                        fill_px = float(stop_order.get("avgPrice") or stored.disaster_stop_price or stored.entry_price)
+                        exec_qty = Decimal(str(stop_order.get("executedQty") or stored.quantity))
+                        fee = fill_px * float(exec_qty) * TAKER_FEE_RATE
+                        direction = 1 if stored.side == "LONG" else -1
+                        realized = direction * (fill_px - stored.entry_price) * float(exec_qty) - stored.entry_fee - fee
+                        stop_reason = "余半保本止损触发" if stored.breakeven_armed else "盘中灾难硬止损触发"
+                        record_order(
+                            {
+                                "cutoff_utc": cutoff_utc.isoformat(),
+                                "mode": "LIVE",
+                                "client_order_id": stop_order.get("clientOrderId") or f"stop-{stored.disaster_stop_order_id}",
+                                "exchange_order_id": str(stop_order.get("orderId") or stored.disaster_stop_order_id),
+                                "action": f"平{'多' if stored.side == 'LONG' else '空'}",
+                                "side": "SELL" if stored.side == "LONG" else "BUY",
+                                "quantity": str(exec_qty),
+                                "price": fill_px,
+                                "fee": fee,
+                                "realized_pnl": realized,
+                                "reason": stop_reason,
+                                "status": "FILLED",
+                            },
+                            db_path,
+                        )
+                        LOGGER.warning(
+                            "检测到%s已成交：%s %s ETH @ %.2f（净盈亏 %+.2f USDT）。",
+                            stop_reason,
+                            stored.side,
+                            exec_qty,
+                            fill_px,
+                            realized,
+                        )
+                    else:
+                        client.cancel_order(order_id=stored.disaster_stop_order_id, symbol=SYMBOL)
+                except ExchangeApiError as exc:
+                    LOGGER.warning("对账查询/撤销止损单失败（忽略）: %s", exc)
+            if stored.partial_tp_order_id and not stored.partial_tp_filled:
+                try:
+                    client.cancel_order(order_id=stored.partial_tp_order_id, symbol=SYMBOL)
+                except ExchangeApiError as exc:
+                    LOGGER.warning("对账撤销残留限价止盈单失败（忽略）: %s", exc)
             LOGGER.warning("交易所当前已无 %s 持仓，清除本地残留持仓记录。", SYMBOL)
-            save_active_position("LIVE", None)
+            save_active_position("LIVE", None, db_path)
         return None
     if len(live_positions) > 1:
         raise ExchangeApiError("检测到多空双向持仓，当前策略仅支持单向持仓，暂停执行。")
@@ -79,6 +135,108 @@ def _reconcile_live_position(
     entry_px = float(pos["entry_price"])
     if stored is not None and stored.side == side and stored.quantity == qty:
         return stored
+
+    # 检测方案 5：盘中限价平半止盈单是否已成交（持仓数量缩小）-> 记账并将余半止损移至保本
+    if (
+        stored is not None
+        and stored.side == side
+        and stored.partial_tp_order_id
+        and not stored.partial_tp_filled
+        and qty < stored.quantity
+    ):
+        try:
+            tp_order = client.query_order(order_id=stored.partial_tp_order_id, symbol=SYMBOL)
+        except ExchangeApiError as exc:
+            LOGGER.warning("查询分批限价止盈单 %s 失败: %s", stored.partial_tp_order_id, exc)
+            tp_order = None
+
+        if tp_order and tp_order.get("status") == "FILLED":
+            tp_qty = Decimal(str(tp_order.get("executedQty") or (stored.quantity - qty)))
+            tp_fill_px = float(tp_order.get("avgPrice") or stored.partial_tp_price or entry_px)
+            tp_fee = tp_fill_px * float(tp_qty) * MAKER_FEE_RATE
+            ratio_closed = min(1.0, float(tp_qty) / float(stored.quantity)) if stored.quantity > 0 else 0.5
+            closed_entry_fee = stored.entry_fee * ratio_closed
+            rem_entry_fee = max(0.0, stored.entry_fee - closed_entry_fee)
+            direction = 1 if stored.side == "LONG" else -1
+            tp_realized = direction * (tp_fill_px - stored.entry_price) * float(tp_qty) - closed_entry_fee - tp_fee
+            record_order(
+                {
+                    "cutoff_utc": cutoff_utc.isoformat(),
+                    "mode": "LIVE",
+                    "client_order_id": tp_order.get("clientOrderId") or f"tp-{stored.partial_tp_order_id}",
+                    "exchange_order_id": str(tp_order.get("orderId") or stored.partial_tp_order_id),
+                    "action": f"平{'多' if stored.side == 'LONG' else '空'}(半仓)",
+                    "side": "SELL" if stored.side == "LONG" else "BUY",
+                    "quantity": str(tp_qty),
+                    "price": tp_fill_px,
+                    "fee": tp_fee,
+                    "realized_pnl": tp_realized,
+                    "reason": "浮盈限价平半止盈",
+                    "status": "FILLED",
+                },
+                db_path,
+            )
+
+            # 撤销旧的 -3% 止损单，为剩余半仓挂入场价保本止损单
+            if stored.disaster_stop_order_id:
+                try:
+                    client.cancel_order(order_id=stored.disaster_stop_order_id, symbol=SYMBOL)
+                except ExchangeApiError as exc:
+                    LOGGER.warning("移保本前撤销旧灾难止损单失败: %s", exc)
+
+            be_px = round(stored.entry_price, 2)
+            new_stop_oid: str | None = None
+            be_armed = False
+            try:
+                be_resp = client.place_disaster_stop_order(
+                    position_side=stored.side,
+                    quantity=qty,
+                    stop_price=be_px,
+                    client_order_id=_client_order_id(cutoff_utc, "be"),
+                    symbol=SYMBOL,
+                )
+                new_stop_oid = be_resp.get("order_id")
+                be_armed = True
+            except ExchangeApiError as exc:
+                LOGGER.error("剩余半仓挂保本止损 (%.2f) 失败（请人工核对）: %s", be_px, exc)
+                if cfg is not None:
+                    notify_error(cfg, cutoff_utc, f"限价平半已成交，但余半 ({qty} ETH) 挂保本止损 {be_px:.2f} 失败：{exc}")
+
+            updated = ActivePosition(
+                side=side,
+                quantity=qty,
+                entry_price=stored.entry_price,
+                opened_at=stored.opened_at,
+                reason=stored.reason,
+                invalidation=stored.invalidation,
+                entry_fee=rem_entry_fee,
+                disaster_stop_price=be_px if be_armed else None,
+                disaster_stop_order_id=new_stop_oid,
+                partial_tp_price=stored.partial_tp_price,
+                partial_tp_order_id=None,
+                partial_tp_quantity=tp_qty,
+                partial_tp_filled=True,
+                breakeven_armed=be_armed,
+            )
+            save_active_position("LIVE", updated, db_path)
+            LOGGER.info(
+                "方案 5 限价平半已成交：%s %s ETH @ %.2f（净盈亏 %+.2f U），余半 %s ETH 止损已移至保本 %.2f。",
+                side,
+                tp_qty,
+                tp_fill_px,
+                tp_realized,
+                qty,
+                be_px,
+            )
+            if cfg is not None:
+                send_wecom_safe(
+                    cfg,
+                    f"[实盘 LIVE] {SYMBOL} 方案5分批止盈已成交\n"
+                    f"平半：{tp_qty} ETH @ {tp_fill_px:.2f}｜净盈亏 {tp_realized:+.2f} USDT\n"
+                    f"剩余仓位：{qty} ETH｜止损已移至保本价 {be_px:.2f}",
+                )
+            return updated
+
     # 如果交易所已有外部/手动开仓或数量变动，保留同步记录（失效位暂用开仓价兜底提示人工关注）
     LOGGER.warning("检测到交易所持仓与本地记录不一致，已按交易所同步：%s %s ETH @ %.2f", side, qty, entry_px)
     synced = ActivePosition(
@@ -89,9 +247,141 @@ def _reconcile_live_position(
         reason=stored.reason if (stored and stored.side == side) else "交易所同步持仓",
         invalidation=stored.invalidation if (stored and stored.side == side) else entry_px,
         entry_fee=stored.entry_fee if (stored and stored.side == side) else 0.0,
+        disaster_stop_price=stored.disaster_stop_price if (stored and stored.side == side) else None,
+        disaster_stop_order_id=stored.disaster_stop_order_id if (stored and stored.side == side) else None,
+        partial_tp_price=stored.partial_tp_price if (stored and stored.side == side) else None,
+        partial_tp_order_id=stored.partial_tp_order_id if (stored and stored.side == side) else None,
+        partial_tp_quantity=stored.partial_tp_quantity if (stored and stored.side == side) else None,
+        partial_tp_filled=stored.partial_tp_filled if (stored and stored.side == side) else False,
+        breakeven_armed=stored.breakeven_armed if (stored and stored.side == side) else False,
     )
-    save_active_position("LIVE", synced)
+    save_active_position("LIVE", synced, db_path)
     return synced
+
+
+def _check_dry_run_disaster_stop(
+    active: ActivePosition | None,
+    candles_1m: list[dict],
+    cutoff_utc: datetime,
+    db_path: Path = DB_PATH,
+) -> tuple[ActivePosition | None, dict | None]:
+    """DRY_RUN 模式下按该小时 1m K 线核验盘中灾难/保本止损及方案 5 限价平半（整点移保本）。"""
+    if active is None:
+        return None, None
+    side = 1 if active.side == "LONG" else -1
+    cur = active
+
+    for bar in candles_1m:
+        o = float(bar["open"])
+        fav = float(bar["high"]) if side == 1 else float(bar["low"])
+        adv = float(bar["low"]) if side == 1 else float(bar["high"])
+
+        # 1. 盘中止损检查（-3% 灾难止损 或 上一整点已激活的保本止损）
+        if cur.disaster_stop_price is not None and side * (adv - cur.disaster_stop_price) <= 0:
+            triggered_px = o if side * (o - cur.disaster_stop_price) < 0 else cur.disaster_stop_price
+            exec_qty = cur.quantity
+            fee = triggered_px * float(exec_qty) * TAKER_FEE_RATE
+            gross = side * (triggered_px - cur.entry_price) * float(exec_qty)
+            realized = gross - cur.entry_fee - fee
+            set_dry_cash(get_dry_cash(db_path) + gross - fee, db_path)
+            stop_reason = "余半保本止损触发" if cur.breakeven_armed else "盘中灾难硬止损触发"
+            order_rec = {
+                "cutoff_utc": cutoff_utc.isoformat(),
+                "mode": "DRY_RUN",
+                "client_order_id": _client_order_id(cutoff_utc, "dstop"),
+                "exchange_order_id": "SIM_STOP",
+                "action": f"平{'多' if cur.side == 'LONG' else '空'}",
+                "side": "SELL" if cur.side == "LONG" else "BUY",
+                "quantity": str(exec_qty),
+                "price": triggered_px,
+                "fee": fee,
+                "realized_pnl": realized,
+                "reason": stop_reason,
+                "status": "SIMULATED",
+            }
+            record_order(order_rec, db_path)
+            save_active_position("DRY_RUN", None, db_path)
+            LOGGER.warning(
+                "[DRY_RUN] 盘中触发%s：%s %s ETH @ %.2f（净盈亏 %+.2f USDT）。",
+                stop_reason,
+                cur.side,
+                exec_qty,
+                triggered_px,
+                realized,
+            )
+            return None, order_rec
+
+        # 2. 方案 5：盘中限价平半检查
+        if (
+            not cur.partial_tp_filled
+            and cur.partial_tp_price is not None
+            and cur.partial_tp_quantity is not None
+            and side * (fav - cur.partial_tp_price) >= 0
+        ):
+            tp_px = o if side * (o - cur.partial_tp_price) > 0 else cur.partial_tp_price
+            tp_qty = cur.partial_tp_quantity
+            rem_qty = (cur.quantity - tp_qty).normalize()
+            tp_fee = tp_px * float(tp_qty) * MAKER_FEE_RATE
+            gross_part = side * (tp_px - cur.entry_price) * float(tp_qty)
+            ratio_closed = float(tp_qty) / float(cur.quantity)
+            closed_entry_fee = cur.entry_fee * ratio_closed
+            rem_entry_fee = max(0.0, cur.entry_fee - closed_entry_fee)
+            tp_realized = gross_part - closed_entry_fee - tp_fee
+            set_dry_cash(get_dry_cash(db_path) + gross_part - tp_fee, db_path)
+            record_order(
+                {
+                    "cutoff_utc": cutoff_utc.isoformat(),
+                    "mode": "DRY_RUN",
+                    "client_order_id": _client_order_id(cutoff_utc, "tp"),
+                    "exchange_order_id": "SIM_TP",
+                    "action": f"平{'多' if cur.side == 'LONG' else '空'}(半仓)",
+                    "side": "SELL" if cur.side == "LONG" else "BUY",
+                    "quantity": str(tp_qty),
+                    "price": tp_px,
+                    "fee": tp_fee,
+                    "realized_pnl": tp_realized,
+                    "reason": "浮盈限价平半止盈",
+                    "status": "SIMULATED",
+                },
+                db_path,
+            )
+            cur = ActivePosition(
+                side=cur.side,
+                quantity=rem_qty,
+                entry_price=cur.entry_price,
+                opened_at=cur.opened_at,
+                reason=cur.reason,
+                invalidation=cur.invalidation,
+                entry_fee=rem_entry_fee,
+                disaster_stop_price=cur.disaster_stop_price,
+                disaster_stop_order_id=cur.disaster_stop_order_id,
+                partial_tp_price=cur.partial_tp_price,
+                partial_tp_order_id=None,
+                partial_tp_quantity=tp_qty,
+                partial_tp_filled=True,
+                breakeven_armed=cur.breakeven_armed,
+            )
+
+    # 整点收盘后，若本小时内触发了平半，则将剩余半仓的止损移至入场价（保本）
+    if cur.partial_tp_filled and not cur.breakeven_armed:
+        cur = ActivePosition(
+            side=cur.side,
+            quantity=cur.quantity,
+            entry_price=cur.entry_price,
+            opened_at=cur.opened_at,
+            reason=cur.reason,
+            invalidation=cur.invalidation,
+            entry_fee=cur.entry_fee,
+            disaster_stop_price=round(cur.entry_price, 2),
+            disaster_stop_order_id=cur.disaster_stop_order_id,
+            partial_tp_price=cur.partial_tp_price,
+            partial_tp_order_id=None,
+            partial_tp_quantity=cur.partial_tp_quantity,
+            partial_tp_filled=True,
+            breakeven_armed=True,
+        )
+        save_active_position("DRY_RUN", cur, db_path)
+    return cur, None
 
 
 def _execute_decision(
@@ -104,7 +394,13 @@ def _execute_decision(
     db_path: Path = DB_PATH,
 ) -> tuple[ActivePosition | None, dict]:
     mode = cfg.mode
-    execution: dict = {"mode": mode, "closed_order": None, "opened_order": None}
+    execution: dict = {
+        "mode": mode,
+        "closed_order": None,
+        "opened_order": None,
+        "disaster_stop_order": None,
+        "partial_tp_order": None,
+    }
     current_pos = active_before
 
     if decision.action in ("HOLD_FLAT", "HOLD_POSITION"):
@@ -167,6 +463,18 @@ def _execute_decision(
             }
         record_order(order_rec, db_path)
         execution["closed_order"] = order_rec
+        if cfg.is_live and current_pos.disaster_stop_order_id:
+            assert client is not None
+            try:
+                client.cancel_order(order_id=current_pos.disaster_stop_order_id, symbol=SYMBOL)
+            except ExchangeApiError as exc:
+                LOGGER.warning("平仓后撤销旧止损单 %s 失败（请人工核对）: %s", current_pos.disaster_stop_order_id, exc)
+        if cfg.is_live and current_pos.partial_tp_order_id and not current_pos.partial_tp_filled:
+            assert client is not None
+            try:
+                client.cancel_order(order_id=current_pos.partial_tp_order_id, symbol=SYMBOL)
+            except ExchangeApiError as exc:
+                LOGGER.warning("平仓后撤销旧限价止盈单 %s 失败（请人工核对）: %s", current_pos.partial_tp_order_id, exc)
         current_pos = None
         save_active_position(mode, None, db_path)
 
@@ -228,6 +536,83 @@ def _execute_decision(
 
         record_order(order_rec, db_path)
         execution["opened_order"] = order_rec
+
+        stop_px = compute_disaster_stop_price(decision.open_side, fill_px, cfg.disaster_stop_pct)
+        stop_oid: str | None = None
+        if stop_px is not None:
+            stop_cid = _client_order_id(cutoff_utc, "stop")
+            if cfg.is_live:
+                assert client is not None
+                try:
+                    stop_resp = client.place_disaster_stop_order(
+                        position_side=decision.open_side,
+                        quantity=exec_qty,
+                        stop_price=stop_px,
+                        client_order_id=stop_cid,
+                        symbol=SYMBOL,
+                    )
+                    stop_oid = stop_resp.get("order_id")
+                    execution["disaster_stop_order"] = {
+                        **stop_resp,
+                        "stop_pct": cfg.disaster_stop_pct,
+                    }
+                except ExchangeApiError as exc:
+                    LOGGER.error("挂盘中灾难硬止损单失败（开仓已成交，请手动挂止损 %.2f）: %s", stop_px, exc)
+                    notify_error(cfg, cutoff_utc, f"开仓已成交，但挂盘中灾难硬止损 ({stop_px:.2f}) 失败：{exc}")
+                    execution["disaster_stop_order"] = {
+                        "status": "FAILED",
+                        "stop_price": stop_px,
+                        "stop_pct": cfg.disaster_stop_pct,
+                        "error": str(exc),
+                    }
+            else:
+                execution["disaster_stop_order"] = {
+                    "status": "SIMULATED",
+                    "stop_price": stop_px,
+                    "stop_pct": cfg.disaster_stop_pct,
+                    "client_order_id": stop_cid,
+                }
+
+        # 方案 5 稳健均衡版：仅对普通仓 (>= 0.25 ETH，即 0.3 ETH) 挂 +2.0% 限价平半单
+        tp_px = compute_partial_tp_price(decision.open_side, fill_px, cfg.partial_tp_pct)
+        tp_qty = compute_partial_tp_quantity(exec_qty, PARTIAL_TP_FRACTION, PARTIAL_TP_MIN_QUANTITY)
+        tp_oid: str | None = None
+        if tp_px is not None and tp_qty is not None:
+            tp_cid = _client_order_id(cutoff_utc, "tp")
+            if cfg.is_live:
+                assert client is not None
+                try:
+                    tp_resp = client.place_partial_tp_limit_order(
+                        position_side=decision.open_side,
+                        quantity=tp_qty,
+                        tp_price=tp_px,
+                        client_order_id=tp_cid,
+                        symbol=SYMBOL,
+                    )
+                    tp_oid = tp_resp.get("order_id")
+                    execution["partial_tp_order"] = {
+                        **tp_resp,
+                        "tp_pct": cfg.partial_tp_pct,
+                    }
+                except ExchangeApiError as exc:
+                    LOGGER.error("挂限价平半止盈单失败（开仓已成交，目标价 %.2f）: %s", tp_px, exc)
+                    notify_error(cfg, cutoff_utc, f"开仓已成交，但挂限价平半止盈 ({tp_qty} ETH @ {tp_px:.2f}) 失败：{exc}")
+                    execution["partial_tp_order"] = {
+                        "status": "FAILED",
+                        "tp_price": tp_px,
+                        "quantity": str(tp_qty),
+                        "tp_pct": cfg.partial_tp_pct,
+                        "error": str(exc),
+                    }
+            else:
+                execution["partial_tp_order"] = {
+                    "status": "SIMULATED",
+                    "tp_price": tp_px,
+                    "quantity": str(tp_qty),
+                    "tp_pct": cfg.partial_tp_pct,
+                    "client_order_id": tp_cid,
+                }
+
         current_pos = ActivePosition(
             side=decision.open_side,
             quantity=exec_qty,
@@ -236,6 +621,13 @@ def _execute_decision(
             reason=decision.open_reason,
             invalidation=decision.open_invalidation,
             entry_fee=fee,
+            disaster_stop_price=stop_px,
+            disaster_stop_order_id=stop_oid,
+            partial_tp_price=tp_px if tp_qty is not None else None,
+            partial_tp_order_id=tp_oid,
+            partial_tp_quantity=tp_qty,
+            partial_tp_filled=False,
+            breakeven_armed=False,
         )
         save_active_position(mode, current_pos, db_path)
 
@@ -280,9 +672,14 @@ def run_once(
             )
 
         active_before = load_active_position(cfg.mode, db_path)
+        dry_stop_order: dict | None = None
         if cfg.is_live:
             assert client is not None
-            active_before = _reconcile_live_position(client, active_before, cutoff)
+            active_before = _reconcile_live_position(client, active_before, cutoff, db_path=db_path, cfg=cfg)
+        else:
+            active_before, dry_stop_order = _check_dry_run_disaster_stop(
+                active_before, candles_1m, cutoff, db_path=db_path
+            )
 
         decision = evaluate_hour(candles_1h, candles_1m, active_before)
         news = collect_hourly_news(cfg, cutoff)
@@ -307,6 +704,8 @@ def run_once(
         active_after, execution = _execute_decision(
             cfg, client, cutoff, close_price, active_before, decision, db_path=db_path
         )
+        if dry_stop_order is not None and execution.get("closed_order") is None:
+            execution["closed_order"] = dry_stop_order
 
         record = {
             "cutoff_utc": cutoff.isoformat(),

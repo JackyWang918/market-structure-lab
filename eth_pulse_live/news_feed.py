@@ -27,8 +27,11 @@ def collect_hourly_news(cfg: RuntimeConfig, cutoff_utc: datetime) -> dict:
     proxy = cfg.binance_square_proxy or getproxies().get("https", "")
     news_cfg = NewsConfig(enabled=True, binance_square_proxy=proxy)
     try:
-        snapshot = prefetch_news(news_cfg, cutoff_utc.astimezone(UTC))
-        ctx = news_context(snapshot, cutoff_utc.astimezone(UTC))
+        cutoff = cutoff_utc.astimezone(UTC)
+        snapshot = prefetch_news(news_cfg, cutoff)
+        # 整点收盘后才抓取新闻，条目的 seen 为抓取当下时间；若直接传 cutoff 会导致 item.seen <= frozen 恒为 False
+        frozen = max(cutoff, datetime.now(UTC))
+        ctx = news_context(snapshot, frozen)
     except Exception as exc:  # noqa: BLE001
         return {
             "enabled": True,

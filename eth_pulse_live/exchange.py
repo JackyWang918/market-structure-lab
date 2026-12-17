@@ -277,3 +277,126 @@ class BinanceFuturesClient:
             "executed_quantity": float(resp.get("executedQty") or 0),
             "average_price": float(resp.get("avgPrice") or 0),
         }
+
+    def place_disaster_stop_order(
+        self,
+        *,
+        position_side: str,      # "LONG" | "SHORT"
+        quantity: Decimal,
+        stop_price: float,
+        client_order_id: str,
+        symbol: str = SYMBOL,
+    ) -> dict:
+        """挂盘中灾难硬止损单（STOP_MARKET，按标记价格 MARK_PRICE 触发）。"""
+        hedge = self.read_hedge_mode()
+        close_side = "SELL" if position_side == "LONG" else "BUY"
+        params = {
+            "symbol": symbol,
+            "side": close_side,
+            "type": "STOP_MARKET",
+            "stopPrice": f"{stop_price:.2f}",
+            "quantity": f"{quantity.normalize():f}",
+            "positionSide": position_side if hedge else "BOTH",
+            "workingType": "MARK_PRICE",
+            "priceProtect": "TRUE",
+            "newClientOrderId": client_order_id,
+        }
+        if not hedge:
+            params["reduceOnly"] = "true"
+        try:
+            resp = self._signed("/fapi/v1/order", method="POST", **params)
+        except ExchangeApiError:
+            try:
+                resp = self._signed("/fapi/v1/order", symbol=symbol, origClientOrderId=client_order_id)
+            except ExchangeApiError:
+                raise
+        return {
+            "order_id": str(resp.get("orderId")) if resp.get("orderId") is not None else None,
+            "client_order_id": resp.get("clientOrderId"),
+            "status": resp.get("status"),
+            "stop_price": float(resp.get("stopPrice") or stop_price),
+        }
+
+    def place_partial_tp_limit_order(
+        self,
+        *,
+        position_side: str,      # "LONG" | "SHORT"
+        quantity: Decimal,
+        tp_price: float,
+        client_order_id: str,
+        symbol: str = SYMBOL,
+    ) -> dict:
+        """挂分批限价止盈单（LIMIT GTC，单向持仓附带 reduceOnly=true）。"""
+        hedge = self.read_hedge_mode()
+        close_side = "SELL" if position_side == "LONG" else "BUY"
+        params = {
+            "symbol": symbol,
+            "side": close_side,
+            "type": "LIMIT",
+            "timeInForce": "GTC",
+            "price": f"{tp_price:.2f}",
+            "quantity": f"{quantity.normalize():f}",
+            "positionSide": position_side if hedge else "BOTH",
+            "newClientOrderId": client_order_id,
+        }
+        if not hedge:
+            params["reduceOnly"] = "true"
+        try:
+            resp = self._signed("/fapi/v1/order", method="POST", **params)
+        except ExchangeApiError:
+            try:
+                resp = self._signed("/fapi/v1/order", symbol=symbol, origClientOrderId=client_order_id)
+            except ExchangeApiError:
+                raise
+        return {
+            "order_id": str(resp.get("orderId")) if resp.get("orderId") is not None else None,
+            "client_order_id": resp.get("clientOrderId"),
+            "status": resp.get("status"),
+            "tp_price": float(resp.get("price") or tp_price),
+            "quantity": str(quantity.normalize()),
+        }
+
+    def cancel_order(
+        self,
+        *,
+        order_id: str | int | None = None,
+        client_order_id: str | None = None,
+        symbol: str = SYMBOL,
+    ) -> bool:
+        """撤销挂单；若委托已成交或已撤销（-2011）则静默返回 False。"""
+        params: dict = {"symbol": symbol}
+        if order_id is not None:
+            params["orderId"] = str(order_id)
+        elif client_order_id is not None:
+            params["origClientOrderId"] = client_order_id
+        else:
+            return False
+        try:
+            self._signed("/fapi/v1/order", method="DELETE", **params)
+            return True
+        except ExchangeApiError as exc:
+            if exc.code == -2011:
+                return False
+            raise
+
+    def query_order(
+        self,
+        *,
+        order_id: str | int | None = None,
+        client_order_id: str | None = None,
+        symbol: str = SYMBOL,
+    ) -> dict | None:
+        params: dict = {"symbol": symbol}
+        if order_id is not None:
+            params["orderId"] = str(order_id)
+        elif client_order_id is not None:
+            params["origClientOrderId"] = client_order_id
+        else:
+            return None
+        try:
+            resp = self._signed("/fapi/v1/order", method="GET", **params)
+            return resp if isinstance(resp, dict) else None
+        except ExchangeApiError as exc:
+            if exc.code == -2013:
+                return None
+            raise
