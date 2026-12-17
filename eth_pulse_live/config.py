@@ -39,9 +39,9 @@ MIN_1M_BARS_PER_HOUR = 55
 # 灾难硬止损（默认 3% 盘中兜底 STOP_MARKET，按标记价格触发；设 0 可关闭）
 DISASTER_STOP_PCT: float | None = 0.03
 
-# 方案 5 稳健均衡版：仅对普通仓（>=0.25 ETH，即 0.3 ETH）在 +2.0% 挂限价平半（0.15 ETH），
-# 整点对账检测到成交后，将剩余半仓的止损自动移至入场价（保本）；设 0 可关闭。
-PARTIAL_TP_PCT: float | None = 0.02
+# 分批止盈 + 余半保本（两年样本外验证 2% 平半会伤急跌熊市胖尾，默认关闭；
+# 如需启用可在 .env 设 ETH_PULSE_PARTIAL_TP_PCT=0.03，仅对 >=0.25 ETH 普通仓生效）
+PARTIAL_TP_PCT: float | None = None
 PARTIAL_TP_FRACTION: float = 0.5
 PARTIAL_TP_MIN_QUANTITY: Decimal = Decimal("0.25")
 
