@@ -45,8 +45,8 @@ def test_whitelist_and_quantity_mapping():
         "横盘收破下沿": True,
         "两根强反弹": True,
     }
-    assert map_quantity(1.0) == NORMAL_QUANTITY == Decimal("0.3")
-    assert map_quantity(1.0 / 3.0) == LIGHT_QUANTITY == Decimal("0.1")
+    assert map_quantity(1.0) == NORMAL_QUANTITY == Decimal("0.6")
+    assert map_quantity(1.0 / 3.0) == LIGHT_QUANTITY == Decimal("0.2")
 
 
 def test_storage_roundtrip(tmp_path):
@@ -97,7 +97,7 @@ def test_end_to_end_dry_run_signal_and_execution(tmp_path):
     assert decision.pulse.has_pulse is True
     assert decision.action == "OPEN_SHORT"
     assert decision.open_reason == "横盘收破下沿"
-    assert decision.open_quantity == Decimal("0.3")
+    assert decision.open_quantity == Decimal("0.6")
 
     db = tmp_path / "e2e.sqlite3"
     cfg = RuntimeConfig(mode="DRY_RUN")
@@ -106,7 +106,7 @@ def test_end_to_end_dry_run_signal_and_execution(tmp_path):
     )
     assert pos_after is not None
     assert pos_after.side == "SHORT"
-    assert pos_after.quantity == Decimal("0.3")
+    assert pos_after.quantity == Decimal("0.6")
     assert exec_res["opened_order"]["status"] == "SIMULATED"
     assert len(list_recent_orders(path=db)) == 1
 
@@ -245,7 +245,7 @@ def test_live_disaster_stop_place_cancel_and_reconcile(tmp_path):
         filtered_signal=None,
         filter_note="ok",
         exit_note=None,
-        open_quantity=Decimal("0.3"),
+        open_quantity=Decimal("0.6"),
         open_side="SHORT",
         open_reason="横盘收破下沿",
         open_invalidation=2020.0,
@@ -256,7 +256,7 @@ def test_live_disaster_stop_place_cancel_and_reconcile(tmp_path):
     assert pos.disaster_stop_price == 2060.0
     assert pos.disaster_stop_order_id == "2002"
     assert pos.partial_tp_price == 1960.0
-    assert pos.partial_tp_quantity == Decimal("0.15")
+    assert pos.partial_tp_quantity == Decimal("0.3")
     assert pos.partial_tp_order_id == "3003"
     assert len(client.placed_stops) == 1
     assert len(client.placed_tps) == 1
@@ -284,25 +284,25 @@ def test_live_disaster_stop_place_cancel_and_reconcile(tmp_path):
         {"order_id": "3003", "symbol": "ETHUSDT"},
     ]
 
-    # Reconcile when exchange filled the partial TP (0.3 -> 0.15): moves remaining 0.15 stop to breakeven (2000.0)
+    # Reconcile when exchange filled the partial TP (0.6 -> 0.3): moves remaining 0.3 stop to breakeven (2000.0)
     save_active_position("LIVE", pos, db)
-    client.positions = [{"symbol": "ETHUSDT", "side": "SHORT", "quantity": "0.15", "entry_price": 2000.0}]
+    client.positions = [{"symbol": "ETHUSDT", "side": "SHORT", "quantity": "0.3", "entry_price": 2000.0}]
     client.queried_orders["3003"] = {
         "orderId": "3003",
         "clientOrderId": "ep-2026121704-tp",
         "status": "FILLED",
         "avgPrice": "1960.00",
-        "executedQty": "0.15",
+        "executedQty": "0.3",
     }
     moved = _reconcile_live_position(client, pos, cutoff + timedelta(hours=1), db_path=db, cfg=cfg)
     assert moved is not None
-    assert moved.quantity == Decimal("0.15")
+    assert moved.quantity == Decimal("0.3")
     assert moved.partial_tp_filled is True
     assert moved.breakeven_armed is True
     assert moved.disaster_stop_price == 2000.0
     assert moved.disaster_stop_order_id == "2003"
     assert client.placed_stops[-1]["stop_price"] == 2000.0
-    assert client.placed_stops[-1]["quantity"] == Decimal("0.15")
+    assert client.placed_stops[-1]["quantity"] == Decimal("0.3")
 
     # Reconcile when exchange subsequently filled the breakeven stop
     client.positions = []
@@ -311,7 +311,7 @@ def test_live_disaster_stop_place_cancel_and_reconcile(tmp_path):
         "clientOrderId": "ep-2026121705-be",
         "status": "FILLED",
         "avgPrice": "2000.00",
-        "executedQty": "0.15",
+        "executedQty": "0.3",
     }
     reconciled = _reconcile_live_position(client, moved, cutoff + timedelta(hours=2), db_path=db, cfg=cfg)
     assert reconciled is None
@@ -319,7 +319,7 @@ def test_live_disaster_stop_place_cancel_and_reconcile(tmp_path):
     assert orders[0]["reason"] == "余半保本止损触发"
     assert orders[1]["reason"] == "浮盈限价平半止盈"
 
-    # Light position (0.1 ETH) should NOT place a partial TP order
+    # Light position (0.2 ETH) should NOT place a partial TP order
     light_dec = StrategyDecision(
         action="OPEN_LONG",
         daily_direction="整体向下",
@@ -327,7 +327,7 @@ def test_live_disaster_stop_place_cancel_and_reconcile(tmp_path):
         filtered_signal=None,
         filter_note="ok",
         exit_note=None,
-        open_quantity=Decimal("0.1"),
+        open_quantity=Decimal("0.2"),
         open_side="LONG",
         open_reason="两根强反弹",
         open_invalidation=1950.0,
@@ -349,30 +349,30 @@ def test_option5_helpers_and_dry_run_partial_tp_breakeven(tmp_path):
 
     assert compute_partial_tp_price("SHORT", 2000.0, 0.02) == 1960.0
     assert compute_partial_tp_price("LONG", 2000.0, 0.02) == 2040.0
-    assert compute_partial_tp_quantity(Decimal("0.3")) == Decimal("0.15")
-    assert compute_partial_tp_quantity(Decimal("0.1")) is None
+    assert compute_partial_tp_quantity(Decimal("0.6")) == Decimal("0.3")
+    assert compute_partial_tp_quantity(Decimal("0.2")) is None
 
     db = tmp_path / "opt5_dry.sqlite3"
     pos = ActivePosition(
         side="SHORT",
-        quantity=Decimal("0.3"),
+        quantity=Decimal("0.6"),
         entry_price=2000.0,
         opened_at=datetime(2026, 12, 17, 2, 0, tzinfo=UTC),
         reason="横盘收破下沿",
         invalidation=2020.0,
-        entry_fee=0.3,
+        entry_fee=0.6,
         disaster_stop_price=2060.0,
         partial_tp_price=1960.0,
-        partial_tp_quantity=Decimal("0.15"),
+        partial_tp_quantity=Decimal("0.3"),
     )
     save_active_position("DRY_RUN", pos, db)
 
-    # Hour 1: price drops to 1955 -> fills 0.15 partial TP @ 1960, arms breakeven @ 2000 at hour close
+    # Hour 1: price drops to 1955 -> fills 0.3 partial TP @ 1960, arms breakeven @ 2000 at hour close
     bars_h1 = [{"open": 1980.0, "high": 1985.0, "low": 1955.0, "close": 1970.0}]
     after_h1, stop_ord = _check_dry_run_disaster_stop(pos, bars_h1, datetime(2026, 12, 17, 3, 0, tzinfo=UTC), db_path=db)
     assert stop_ord is None
     assert after_h1 is not None
-    assert after_h1.quantity == Decimal("0.15")
+    assert after_h1.quantity == Decimal("0.3")
     assert after_h1.partial_tp_filled is True
     assert after_h1.breakeven_armed is True
     assert after_h1.disaster_stop_price == 2000.0
@@ -478,11 +478,11 @@ def test_combo_b2_pulse_pullback_entry_and_daily_filter():
     assert sig_bear is None
     assert note_bear and "日线整体向下已过滤" in note_bear
 
-    # 3. 日线向上/震荡 -> 触发 0.3 ETH 多单，失效位 = min(2042, 2060) = 2042
+    # 3. 日线向上/震荡 -> 触发 0.6 ETH 多单，失效位 = min(2042, 2060) = 2042
     dec = evaluate_hour(tup, cur_1m_flat, active_position=None, candles_1m_prev_hour=prev_1m_up)
     assert dec.action == "OPEN_LONG"
     assert dec.open_reason == PULSE_PULLBACK_REASON
-    assert dec.open_quantity == NORMAL_QUANTITY == Decimal("0.3")
+    assert dec.open_quantity == NORMAL_QUANTITY == Decimal("0.6")
     assert dec.open_invalidation == 2042.0
 
     # 4. 确认小时跌破中位 (2055 < 2058) -> 不触发

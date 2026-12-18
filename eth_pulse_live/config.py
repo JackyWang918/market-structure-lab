@@ -24,11 +24,11 @@ SYMBOL = "ETHUSDT"
 BINANCE_URL = "https://fapi.binance.com"
 DISPLAY_ZONE = ZoneInfo("Asia/Shanghai")
 
-# 交易参数（全仓、10倍杠杆、自动适配单向/双向持仓、轻仓 0.1 / 普通仓 0.3）
+# 交易参数（全仓、10倍杠杆、自动适配单向/双向持仓、轻仓 0.2 / 普通仓 0.6）
 MARGIN_TYPE = "CROSSED"
 LEVERAGE = 10
-NORMAL_QUANTITY = Decimal("0.3")
-LIGHT_QUANTITY = Decimal("0.1")
+NORMAL_QUANTITY = Decimal("0.6")
+LIGHT_QUANTITY = Decimal("0.2")
 TAKER_FEE_RATE = 0.0005
 MAKER_FEE_RATE = 0.0002
 
@@ -40,10 +40,10 @@ MIN_1M_BARS_PER_HOUR = 55
 DISASTER_STOP_PCT: float | None = 0.03
 
 # 分批止盈 + 余半保本（两年样本外验证 2% 平半会伤急跌熊市胖尾，默认关闭；
-# 如需启用可在 .env 设 ETH_PULSE_PARTIAL_TP_PCT=0.03，仅对 >=0.25 ETH 普通仓生效）
+# 如需启用可在 .env 设 ETH_PULSE_PARTIAL_TP_PCT=0.03，仅对 >=0.5 ETH 普通仓生效）
 PARTIAL_TP_PCT: float | None = None
 PARTIAL_TP_FRACTION: float = 0.5
-PARTIAL_TP_MIN_QUANTITY: Decimal = Decimal("0.25")
+PARTIAL_TP_MIN_QUANTITY: Decimal = Decimal("0.5")
 
 # 调度与行情拉取参数
 CLOSE_DELAY = timedelta(seconds=12)
