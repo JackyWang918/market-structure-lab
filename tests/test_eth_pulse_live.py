@@ -493,6 +493,36 @@ def test_combo_b2_pulse_pullback_entry_and_daily_filter():
     assert dec_broken.action == "HOLD_FLAT"
 
 
+def test_lightweight_mode_config_flags(tmp_path, monkeypatch):
+    from eth_pulse_live.config import load_config
+
+    for k in (
+        "ETH_PULSE_MODE",
+        "ETH_PULSE_NEWS_ENABLED",
+        "ETH_PULSE_NEWS_AI",
+        "ETH_PULSE_WS_ENABLED",
+        "ETH_PULSE_ORDERBOOK_ENABLED",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "ETH_PULSE_MODE=LIVE\n"
+        "ETH_PULSE_NEWS_ENABLED=0\n"
+        "ETH_PULSE_NEWS_AI=0\n"
+        "ETH_PULSE_WS_ENABLED=0\n"
+        "ETH_PULSE_ORDERBOOK_ENABLED=0\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(env_path=env_file)
+    assert cfg.is_live is True
+    assert cfg.news_enabled is False
+    assert cfg.news_ai_summary is False
+    assert cfg.ws_enabled is False
+    assert cfg.orderbook_enabled is False
+
+
+
 
 
 

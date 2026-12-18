@@ -61,6 +61,8 @@ class RuntimeConfig:
     wecom_webhook_url: str = ""
     news_enabled: bool = True
     news_ai_summary: bool = True
+    ws_enabled: bool = True
+    orderbook_enabled: bool = True
     binance_square_proxy: str = ""
     disaster_stop_pct: float | None = DISASTER_STOP_PCT
     partial_tp_pct: float | None = PARTIAL_TP_PCT
@@ -86,6 +88,8 @@ def load_config(mode_override: str | None = None, env_path: Path = ENV_PATH) -> 
 
     news_enabled_raw = get("ETH_PULSE_NEWS_ENABLED", "1").lower()
     news_ai_raw = get("ETH_PULSE_NEWS_AI", "1").lower()
+    ws_enabled_raw = get("ETH_PULSE_WS_ENABLED", "1").lower()
+    orderbook_enabled_raw = get("ETH_PULSE_ORDERBOOK_ENABLED", "1").lower()
     stop_raw = get("ETH_PULSE_DISASTER_STOP_PCT", "")
     disaster_stop = DISASTER_STOP_PCT
     if stop_raw:
@@ -111,6 +115,8 @@ def load_config(mode_override: str | None = None, env_path: Path = ENV_PATH) -> 
         wecom_webhook_url=get("WECOM_WEBHOOK_URL"),
         news_enabled=news_enabled_raw not in {"0", "false", "no"},
         news_ai_summary=news_ai_raw not in {"0", "false", "no"},
+        ws_enabled=ws_enabled_raw not in {"0", "false", "no"},
+        orderbook_enabled=orderbook_enabled_raw not in {"0", "false", "no"},
         binance_square_proxy=get("BINANCE_SQUARE_NEWS_PROXY"),
         disaster_stop_pct=disaster_stop,
         partial_tp_pct=partial_tp,

@@ -660,12 +660,15 @@ def run_once(
     try:
         candles_1h = fetch_closed_1h_candles(cutoff, bars=LOOKBACK_1H_BARS, symbol=SYMBOL)
 
-        # 1m K 线优先读本地 WebSocket 已收齐数据，不足时再降级走 REST
+        # 1m K 线：若启用 WS 优先读本地已收齐数据，不足或关闭 WS 时直接走 REST（不落库 1m）
         sig_start_ms = int(signal_hour_start.timestamp() * 1000)
         sig_end_ms = int(cutoff.timestamp() * 1000)
-        candles_1m = query_ws_klines_1m(sig_start_ms, sig_end_ms, closed_only=True, path=db_path)
-        if len(candles_1m) < MIN_1M_BARS_PER_HOUR:
-            LOGGER.info("本地 WS 1m K 线不足（%d 根），降级使用 REST 补齐该小时 1m 数据。", len(candles_1m))
+        if cfg.ws_enabled:
+            candles_1m = query_ws_klines_1m(sig_start_ms, sig_end_ms, closed_only=True, path=db_path)
+            if len(candles_1m) < MIN_1M_BARS_PER_HOUR:
+                LOGGER.info("本地 WS 1m K 线不足（%d 根），降级使用 REST 补齐该小时 1m 数据。", len(candles_1m))
+                candles_1m = fetch_hour_1m_candles(signal_hour_start, symbol=SYMBOL)
+        else:
             candles_1m = fetch_hour_1m_candles(signal_hour_start, symbol=SYMBOL)
         if len(candles_1m) < MIN_1M_BARS_PER_HOUR:
             raise ExchangeApiError(
@@ -675,9 +678,13 @@ def run_once(
         # 为 COMBO_B2「脉冲回踩确认」按需获取上一小时 (cutoff - 2h ~ cutoff - 1h) 的 1m K 线
         prev_hour_start = signal_hour_start - timedelta(hours=1)
         prev_start_ms = int(prev_hour_start.timestamp() * 1000)
-        candles_1m_prev = query_ws_klines_1m(prev_start_ms, sig_start_ms, closed_only=True, path=db_path)
+        candles_1m_prev = (
+            query_ws_klines_1m(prev_start_ms, sig_start_ms, closed_only=True, path=db_path)
+            if cfg.ws_enabled
+            else []
+        )
         if len(candles_1m_prev) < MIN_1M_BARS_PER_HOUR and needs_prev_hour_1m_check(candles_1h):
-            LOGGER.info("满足脉冲回踩几何条件且本地上小时 1m 不足（%d 根），走 REST 补齐上小时 1m。", len(candles_1m_prev))
+            LOGGER.info("满足脉冲回踩几何条件，走 REST 获取上小时 1m 数据。")
             candles_1m_prev = fetch_hour_1m_candles(prev_hour_start, symbol=SYMBOL)
 
         active_before = load_active_position(cfg.mode, db_path)
@@ -693,21 +700,22 @@ def run_once(
         decision = evaluate_hour(candles_1h, candles_1m, active_before, candles_1m_prev_hour=candles_1m_prev)
         news = collect_hourly_news(cfg, cutoff)
         order_book = None
-        try:
-            ws_book = load_ws_latest_book(db_path)
-            if ws_book and ws_book.get("timestamp_utc"):
-                age = (datetime.now(UTC) - datetime.fromisoformat(ws_book["timestamp_utc"])).total_seconds()
-                if age <= 30:
-                    order_book = ws_book
-            if order_book is None:
-                import asyncio
-                try:
-                    order_book = asyncio.run(fetch_one_ws_depth20(symbol=SYMBOL, timeout=6.0))
-                except Exception:  # noqa: BLE001
-                    order_book = fetch_order_book_snapshot(SYMBOL)
-            save_order_book_snapshot(order_book, cutoff_utc=cutoff.isoformat(), path=db_path)
-        except Exception as ob_exc:  # noqa: BLE001
-            LOGGER.warning("盘口快照抓取跳过（不阻塞交易）: %s", ob_exc)
+        if cfg.orderbook_enabled:
+            try:
+                ws_book = load_ws_latest_book(db_path) if cfg.ws_enabled else None
+                if ws_book and ws_book.get("timestamp_utc"):
+                    age = (datetime.now(UTC) - datetime.fromisoformat(ws_book["timestamp_utc"])).total_seconds()
+                    if age <= 30:
+                        order_book = ws_book
+                if order_book is None:
+                    import asyncio
+                    try:
+                        order_book = asyncio.run(fetch_one_ws_depth20(symbol=SYMBOL, timeout=6.0))
+                    except Exception:  # noqa: BLE001
+                        order_book = fetch_order_book_snapshot(SYMBOL)
+                save_order_book_snapshot(order_book, cutoff_utc=cutoff.isoformat(), path=db_path)
+            except Exception as ob_exc:  # noqa: BLE001
+                LOGGER.warning("盘口快照抓取跳过（不阻塞交易）: %s", ob_exc)
         close_price = candles_1h[-1].close
 
         active_after, execution = _execute_decision(
@@ -809,8 +817,11 @@ def run_loop(cfg: RuntimeConfig, stop_event: Event | None = None) -> None:
         {"mode": cfg.mode, "pid": os.getpid(), "started_at": datetime.now(UTC).isoformat()},
     )
 
-    # 先启动后台 WebSocket 采集线程（实时接收 1m K 线 + 20 档盘口，0 REST 权重，不受 REST 418 影响）
-    start_ws_feed_thread(stop, symbol=SYMBOL)
+    if cfg.ws_enabled:
+        # 启动后台 WebSocket 采集线程（实时接收 1m K 线 + 20 档盘口，0 REST 权重，不受 REST 418 影响）
+        start_ws_feed_thread(stop, symbol=SYMBOL)
+    else:
+        LOGGER.info("精简模式：已关闭后台 WebSocket 1m/盘口采集（整点按需走 REST 拉取 1m 脉冲）。")
 
     if cfg.is_live:
         try:
