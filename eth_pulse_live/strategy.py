@@ -1,4 +1,4 @@
-"""纯规则策略引擎：1h 结构信号 + 1m 脉冲质检（3 个正期望组合）+ 小时收盘出场逻辑。"""
+"""纯规则策略引擎：1h 结构信号 + 1m 脉冲质检（COMBO_B2：3 个高动能正期望组合）+ 小时收盘出场逻辑。"""
 
 from __future__ import annotations
 
@@ -9,16 +9,19 @@ from decimal import Decimal
 from zec_replay.backtest import Holding, Setup, exit_reason, find_entry
 from zec_replay.data import Candle, completed_daily_window, replay_window
 from zec_replay.deepseek import Position
-from zec_replay.price_action import describe_price_action
+from zec_replay.price_action import Direction, describe_price_action
 
 from .config import LIGHT_QUANTITY, NORMAL_QUANTITY, PULSE_THRESHOLD
 
-# 允许入场的 3 个正期望组合：reason -> 是否要求信号当小时有 1m 脉冲
+# 允许入场的 1h 原生形态白名单：reason -> 是否要求信号当小时有 1m 脉冲
+# 两年全周期（2024-12 ~ 2026-12）样本外验证：移除几乎打平且占坑的「急跌后急反抽」，
+# 并配合多头趋势腿「脉冲回踩确认」（上一小时向上 1m 脉冲 + 当前小时回踩守中位 + 日线非跌）构成 COMBO_B2。
 ALLOWED_COMBINATIONS: dict[str, bool] = {
     "横盘收破下沿": True,   # 空：必须有 1m 脉冲 (>= 0.5%)
     "两根强反弹": True,     # 多：必须有 1m 脉冲 (>= 0.5%)
-    "急跌后急反抽": False,  # 多：必须无 1m 脉冲 (< 0.5%)
 }
+PULSE_PULLBACK_REASON = "脉冲回踩确认"
+PULSE_PULLBACK_CLOSE_TOLERANCE = 0.998
 
 
 @dataclass(frozen=True)
@@ -204,10 +207,58 @@ def map_quantity(raw_qty: float) -> Decimal:
     return NORMAL_QUANTITY if raw_qty > 0.5 else LIGHT_QUANTITY
 
 
+def needs_prev_hour_1m_check(candles_1h: tuple[Candle, ...]) -> bool:
+    """快速判断最近两根 1h K 线是否满足「脉冲回踩确认」的价格几何条件（用于决定是否补拉上小时 1m）。"""
+    if len(candles_1h) < 2:
+        return False
+    sig_bar, conf_bar = candles_1h[-2], candles_1h[-1]
+    if sig_bar.close <= sig_bar.open:
+        return False
+    mid_px = (sig_bar.open + sig_bar.close) / 2.0
+    return conf_bar.low >= mid_px and conf_bar.close >= sig_bar.close * PULSE_PULLBACK_CLOSE_TOLERANCE
+
+
+def find_pulse_pullback_entry(
+    candles_1h: tuple[Candle, ...],
+    candles_1m_prev_hour: list[dict] | None,
+    daily_dir: Direction | None,
+) -> tuple[Setup | None, str | None]:
+    """COMBO_B2 多头趋势腿：上一根 1h 收阳且含向上 1m 脉冲(≥0.5%) + 本根 1h 回踩守中位 + 日线非跌 -> 0.3 ETH。"""
+    if not candles_1m_prev_hour or not needs_prev_hour_1m_check(candles_1h):
+        return None, None
+
+    max_up_body = 0.0
+    for bar in candles_1m_prev_hour:
+        o = float(bar["open"])
+        if o <= 0:
+            continue
+        up_body = (float(bar["close"]) - o) / o
+        if up_body > max_up_body:
+            max_up_body = up_body
+    if max_up_body < PULSE_THRESHOLD:
+        return None, None
+
+    if daily_dir == Direction.DOWN:
+        return (
+            None,
+            f"形态「{PULSE_PULLBACK_REASON}」因日线整体向下已过滤（上小时向上脉冲 {max_up_body * 100:.2f}%）",
+        )
+
+    sig_bar, conf_bar = candles_1h[-2], candles_1h[-1]
+    invalidation = min(sig_bar.low, conf_bar.low)
+    setup = Setup(Position.LONG, float(NORMAL_QUANTITY), PULSE_PULLBACK_REASON, invalidation)
+    note = (
+        f"通过质检：形态「{PULSE_PULLBACK_REASON}」+ 上小时向上脉冲 {max_up_body * 100:.2f}% "
+        f"→ 计划仓位 {NORMAL_QUANTITY} ETH"
+    )
+    return setup, note
+
+
 def evaluate_hour(
     candles_1h: tuple[Candle, ...],
     candles_1m_signal_hour: list[dict],
     active_position: ActivePosition | None,
+    candles_1m_prev_hour: list[dict] | None = None,
 ) -> StrategyDecision:
     """对刚收盘的最后一根 1h K 线做完整信号与出场评估。"""
     if len(candles_1h) < 40:
@@ -237,6 +288,15 @@ def evaluate_hour(
             filtered_signal = replace(raw_signal, quantity=float(mapped_qty))
             pulse_desc = f"有脉冲 {pulse.max_body_pct:.2f}%" if pulse.has_pulse else f"无脉冲 {pulse.max_body_pct:.2f}%"
             filter_note = f"通过质检：形态「{raw_signal.reason}」+ {pulse_desc} → 计划仓位 {mapped_qty} ETH"
+
+    # 若原生 1h 白名单未触发，再检查 COMBO_B2 多头趋势腿「脉冲回踩确认」
+    if filtered_signal is None:
+        pb_signal, pb_note = find_pulse_pullback_entry(candles_1h, candles_1m_prev_hour, daily_dir)
+        if pb_signal is not None:
+            filtered_signal = pb_signal
+            filter_note = pb_note or filter_note
+        elif pb_note is not None and raw_signal is None:
+            filter_note = pb_note
 
     if active_position is not None:
         holding = active_position.to_holding()
@@ -293,7 +353,7 @@ def evaluate_hour(
     # 当前空仓
     if filtered_signal is not None:
         sig_side = "LONG" if filtered_signal.position == Position.LONG else "SHORT"
-        qty = map_quantity(raw_signal.quantity) if raw_signal else LIGHT_QUANTITY
+        qty = NORMAL_QUANTITY if filtered_signal.quantity >= float(NORMAL_QUANTITY) - 1e-9 else LIGHT_QUANTITY
         return StrategyDecision(
             action="OPEN_LONG" if sig_side == "LONG" else "OPEN_SHORT",
             daily_direction=daily_label,

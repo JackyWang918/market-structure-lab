@@ -44,7 +44,6 @@ def test_whitelist_and_quantity_mapping():
     assert ALLOWED_COMBINATIONS == {
         "横盘收破下沿": True,
         "两根强反弹": True,
-        "急跌后急反抽": False,
     }
     assert map_quantity(1.0) == NORMAL_QUANTITY == Decimal("0.3")
     assert map_quantity(1.0 / 3.0) == LIGHT_QUANTITY == Decimal("0.1")
@@ -330,7 +329,7 @@ def test_live_disaster_stop_place_cancel_and_reconcile(tmp_path):
         exit_note=None,
         open_quantity=Decimal("0.1"),
         open_side="LONG",
-        open_reason="急跌后急反抽",
+        open_reason="两根强反弹",
         open_invalidation=1950.0,
         pulse=pulse,
     )
@@ -428,6 +427,71 @@ def test_collect_hourly_news_keeps_items_seen_after_cutoff(monkeypatch):
     assert result["error"] is None
     assert len(result["items"]) == 1
     assert result["items"][0]["title"] == "Ethereum mainnet upgrade scheduled"
+
+
+def test_combo_b2_pulse_pullback_entry_and_daily_filter():
+    from zec_replay.data import Candle
+    from zec_replay.price_action import Direction
+    from eth_pulse_live.strategy import (
+        PULSE_PULLBACK_REASON,
+        evaluate_hour,
+        find_pulse_pullback_entry,
+        needs_prev_hour_1m_check,
+    )
+
+    # 构造 48 根 1h K 线（整体平缓上行，保证日线方向不为整体向下）
+    base_time = datetime(2026, 5, 1, 0, 0, tzinfo=UTC)
+    candles: list[Candle] = []
+    px = 2000.0
+    for i in range(46):
+        ot = base_time + timedelta(hours=i)
+        o = px
+        c = px + 1.0
+        candles.append(Candle(ot, ot + timedelta(hours=1), o, c + 2.0, o - 2.0, c, 100.0))
+        px = c
+    # 信号小时（index -2）：收阳 2046 -> 2070（中位 2058），低点 2042
+    sig_t = base_time + timedelta(hours=46)
+    candles.append(Candle(sig_t, sig_t + timedelta(hours=1), 2046.0, 2074.0, 2042.0, 2070.0, 500.0))
+    # 确认小时（index -1）：回踩低点 2060 >= 中位 2058，收盘 2068 >= 2070 * 0.998 (2065.86)
+    conf_t = base_time + timedelta(hours=47)
+    candles.append(Candle(conf_t, conf_t + timedelta(hours=1), 2070.0, 2076.0, 2060.0, 2068.0, 300.0))
+    tup = tuple(candles)
+
+    assert needs_prev_hour_1m_check(tup) is True
+
+    # 上小时含向上 1m 脉冲 (+0.7%)
+    prev_1m_up = [
+        {"open": 2050.0, "high": 2066.0, "low": 2049.0, "close": 2064.5},  # +0.71%
+    ]
+    # 上小时只有向下 1m 脉冲 (-0.7%) -> 不应触发
+    prev_1m_dn = [
+        {"open": 2065.0, "high": 2066.0, "low": 2049.0, "close": 2050.0},  # -0.73%
+    ]
+    cur_1m_flat = [{"open": 2068.0, "high": 2070.0, "low": 2066.0, "close": 2068.0}]
+
+    # 1. 仅向下脉冲 -> 不触发
+    sig_dn, _ = find_pulse_pullback_entry(tup, prev_1m_dn, Direction.UP)
+    assert sig_dn is None
+
+    # 2. 日线整体向下 -> 被过滤，且返回过滤说明
+    sig_bear, note_bear = find_pulse_pullback_entry(tup, prev_1m_up, Direction.DOWN)
+    assert sig_bear is None
+    assert note_bear and "日线整体向下已过滤" in note_bear
+
+    # 3. 日线向上/震荡 -> 触发 0.3 ETH 多单，失效位 = min(2042, 2060) = 2042
+    dec = evaluate_hour(tup, cur_1m_flat, active_position=None, candles_1m_prev_hour=prev_1m_up)
+    assert dec.action == "OPEN_LONG"
+    assert dec.open_reason == PULSE_PULLBACK_REASON
+    assert dec.open_quantity == NORMAL_QUANTITY == Decimal("0.3")
+    assert dec.open_invalidation == 2042.0
+
+    # 4. 确认小时跌破中位 (2055 < 2058) -> 不触发
+    broken_conf = Candle(conf_t, conf_t + timedelta(hours=1), 2070.0, 2072.0, 2055.0, 2068.0, 300.0)
+    tup_broken = tup[:-1] + (broken_conf,)
+    assert needs_prev_hour_1m_check(tup_broken) is False
+    dec_broken = evaluate_hour(tup_broken, cur_1m_flat, active_position=None, candles_1m_prev_hour=prev_1m_up)
+    assert dec_broken.action == "HOLD_FLAT"
+
 
 
 

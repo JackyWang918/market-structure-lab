@@ -55,6 +55,7 @@ from .strategy import (
     compute_partial_tp_price,
     compute_partial_tp_quantity,
     evaluate_hour,
+    needs_prev_hour_1m_check,
 )
 from .ws_feed import fetch_one_ws_depth20, start_ws_feed_thread
 
@@ -671,6 +672,14 @@ def run_once(
                 f"信号小时 1m K 线不完整（仅 {len(candles_1m)} 根，至少需要 {MIN_1M_BARS_PER_HOUR} 根）。"
             )
 
+        # 为 COMBO_B2「脉冲回踩确认」按需获取上一小时 (cutoff - 2h ~ cutoff - 1h) 的 1m K 线
+        prev_hour_start = signal_hour_start - timedelta(hours=1)
+        prev_start_ms = int(prev_hour_start.timestamp() * 1000)
+        candles_1m_prev = query_ws_klines_1m(prev_start_ms, sig_start_ms, closed_only=True, path=db_path)
+        if len(candles_1m_prev) < MIN_1M_BARS_PER_HOUR and needs_prev_hour_1m_check(candles_1h):
+            LOGGER.info("满足脉冲回踩几何条件且本地上小时 1m 不足（%d 根），走 REST 补齐上小时 1m。", len(candles_1m_prev))
+            candles_1m_prev = fetch_hour_1m_candles(prev_hour_start, symbol=SYMBOL)
+
         active_before = load_active_position(cfg.mode, db_path)
         dry_stop_order: dict | None = None
         if cfg.is_live:
@@ -681,7 +690,7 @@ def run_once(
                 active_before, candles_1m, cutoff, db_path=db_path
             )
 
-        decision = evaluate_hour(candles_1h, candles_1m, active_before)
+        decision = evaluate_hour(candles_1h, candles_1m, active_before, candles_1m_prev_hour=candles_1m_prev)
         news = collect_hourly_news(cfg, cutoff)
         order_book = None
         try:
