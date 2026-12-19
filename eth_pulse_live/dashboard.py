@@ -422,7 +422,7 @@ def main() -> None:
     st.caption(
         f"标的：`{SYMBOL}` ｜ 模式：`{'全仓 CROSSED' if MARGIN_TYPE == 'CROSSED' else MARGIN_TYPE}` · `{LEVERAGE}x` · 自动适配单向/双向持仓 "
         f"｜ 仓位：轻仓 `{LIGHT_QUANTITY} ETH` / 普通仓 `{NORMAL_QUANTITY} ETH` "
-        f"｜ 白名单：横盘破位(有脉冲)、两根强反弹(有脉冲)、急跌急反抽(无脉冲)"
+        f"｜ 白名单：横盘破位(有脉冲·日线非升)、两根强反弹(有脉冲·F2动态仓)、脉冲回踩确认(上小时阳脉冲·日线非跌)"
     )
 
     page = st.radio(

@@ -16,12 +16,15 @@ from .config import LIGHT_QUANTITY, NORMAL_QUANTITY, PULSE_THRESHOLD
 # 允许入场的 1h 原生形态白名单：reason -> 是否要求信号当小时有 1m 脉冲
 # 两年全周期（2024-12 ~ 2026-12）样本外验证：移除几乎打平且占坑的「急跌后急反抽」，
 # 并配合多头趋势腿「脉冲回踩确认」（上一小时向上 1m 脉冲 + 当前小时回踩守中位 + 日线非跌）构成 COMBO_B2。
+BREAKDOWN_SHORT_REASON = "横盘收破下沿"
+REBOUND_LONG_REASON = "两根强反弹"
 ALLOWED_COMBINATIONS: dict[str, bool] = {
-    "横盘收破下沿": True,   # 空：必须有 1m 脉冲 (>= 0.5%)
-    "两根强反弹": True,     # 多：必须有 1m 脉冲 (>= 0.5%)
+    BREAKDOWN_SHORT_REASON: True,   # 空：必须有 1m 脉冲 (>= 0.5%)，且屏蔽日线整体向上时的逆势空
+    REBOUND_LONG_REASON: True,      # 多：必须有 1m 脉冲 (>= 0.5%)，失效位距离 <= 2.5% 开普通仓，否则轻仓
 }
 PULSE_PULLBACK_REASON = "脉冲回踩确认"
 PULSE_PULLBACK_CLOSE_TOLERANCE = 0.998
+REBOUND_NORMAL_MAX_INVALIDATION_DIST = 0.025
 
 
 @dataclass(frozen=True)
@@ -207,6 +210,31 @@ def map_quantity(raw_qty: float) -> Decimal:
     return NORMAL_QUANTITY if raw_qty > 0.5 else LIGHT_QUANTITY
 
 
+def rebound_invalidation_distance(close_price: float, invalidation: float) -> float | None:
+    """计算「两根强反弹」当前收盘价距入场失效位的相对回撤空间（比例，如 0.025 表示 2.5%）。"""
+    if close_price <= 0:
+        return None
+    return (close_price - invalidation) / close_price
+
+
+def resolve_entry_quantity(signal: Setup, close_price: float) -> tuple[Decimal, str | None]:
+    """根据形态规则解析计划仓位（F2：两根强反弹失效位距离 <= 2.5% 给普通仓，否则轻仓）。"""
+    if signal.reason == REBOUND_LONG_REASON:
+        dist = rebound_invalidation_distance(close_price, signal.invalidation)
+        if dist is not None and 0.0 <= dist <= REBOUND_NORMAL_MAX_INVALIDATION_DIST:
+            return (
+                NORMAL_QUANTITY,
+                f"失效位距离 {dist * 100:.2f}% ≤ {REBOUND_NORMAL_MAX_INVALIDATION_DIST * 100:.1f}%",
+            )
+        dist_desc = (
+            f"失效位距离 {dist * 100:.2f}% > {REBOUND_NORMAL_MAX_INVALIDATION_DIST * 100:.1f}%"
+            if dist is not None
+            else "失效位距离无效"
+        )
+        return LIGHT_QUANTITY, dist_desc
+    return map_quantity(signal.quantity), None
+
+
 def needs_prev_hour_1m_check(candles_1h: tuple[Candle, ...]) -> bool:
     """快速判断最近两根 1h K 线是否满足「脉冲回踩确认」的价格几何条件（用于决定是否补拉上小时 1m）。"""
     if len(candles_1h) < 2:
@@ -283,11 +311,17 @@ def evaluate_hour(
             need_text = "需要有 1m 脉冲 (≥0.5%)" if required_pulse else "需要无 1m 脉冲 (<0.5%)"
             actual_text = f"实际最大实体 {pulse.max_body_pct:.2f}%"
             filter_note = f"形态「{raw_signal.reason}」未通过 1m 质检（{need_text}，{actual_text}），已过滤"
+        elif raw_signal.reason == BREAKDOWN_SHORT_REASON and daily_dir == Direction.UP:
+            filter_note = (
+                f"形态「{raw_signal.reason}」因日线整体向上逆势做空已过滤"
+                f"（实际最大实体 {pulse.max_body_pct:.2f}%）"
+            )
         else:
-            mapped_qty = map_quantity(raw_signal.quantity)
+            mapped_qty, sizing_note = resolve_entry_quantity(raw_signal, candles_1h[-1].close)
             filtered_signal = replace(raw_signal, quantity=float(mapped_qty))
             pulse_desc = f"有脉冲 {pulse.max_body_pct:.2f}%" if pulse.has_pulse else f"无脉冲 {pulse.max_body_pct:.2f}%"
-            filter_note = f"通过质检：形态「{raw_signal.reason}」+ {pulse_desc} → 计划仓位 {mapped_qty} ETH"
+            extra = f" · {sizing_note}" if sizing_note else ""
+            filter_note = f"通过质检：形态「{raw_signal.reason}」+ {pulse_desc}{extra} → 计划仓位 {mapped_qty} ETH"
 
     # 若原生 1h 白名单未触发，再检查 COMBO_B2 多头趋势腿「脉冲回踩确认」
     if filtered_signal is None:

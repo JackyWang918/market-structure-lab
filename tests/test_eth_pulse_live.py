@@ -596,6 +596,132 @@ def test_disaster_stop_uses_algo_order_api_and_preserves_post_error(monkeypatch)
         assert exc.code == -4000
 
 
+def test_f2_rebound_dynamic_sizing_and_reverse_downgrade(monkeypatch):
+    from zec_replay.data import Candle
+    from zec_replay.price_action import Direction
+    from eth_pulse_live import strategy as strat
+
+    base_time = datetime(2026, 5, 1, 0, 0, tzinfo=UTC)
+    candles = tuple(
+        Candle(
+            base_time + timedelta(hours=i),
+            base_time + timedelta(hours=i + 1),
+            2000.0,
+            2005.0,
+            1995.0,
+            2000.0,
+            100.0,
+        )
+        for i in range(48)
+    )
+    pulse_bars = [{"open": 2000.0, "high": 2015.0, "low": 1999.0, "close": 2012.0}]  # 0.6% pulse
+
+    # 1. Helper boundary check: 2.5% -> NORMAL (0.6), 2.55% -> LIGHT (0.2)
+    qty_exact, note_exact = strat.resolve_entry_quantity(
+        Setup(Position.LONG, 1.0 / 3.0, "两根强反弹", 1950.0), 2000.0
+    )
+    assert qty_exact == NORMAL_QUANTITY == Decimal("0.6")
+    assert note_exact and "2.50%" in note_exact
+
+    qty_wide, note_wide = strat.resolve_entry_quantity(
+        Setup(Position.LONG, 1.0 / 3.0, "两根强反弹", 1949.0), 2000.0
+    )
+    assert qty_wide == LIGHT_QUANTITY == Decimal("0.2")
+    assert note_wide and "2.55%" in note_wide
+
+    # 2. evaluate_hour: tight invalidation (2.0%) -> OPEN_LONG 0.6 ETH
+    monkeypatch.setattr(
+        strat, "find_entry", lambda _w, _d: Setup(Position.LONG, 1.0 / 3.0, "两根强反弹", 1960.0)
+    )
+    dec_tight = strat.evaluate_hour(candles, pulse_bars, active_position=None)
+    assert dec_tight.action == "OPEN_LONG"
+    assert dec_tight.open_reason == "两根强反弹"
+    assert dec_tight.open_quantity == NORMAL_QUANTITY == Decimal("0.6")
+    assert "失效位距离 2.00%" in dec_tight.filter_note
+
+    # 3. evaluate_hour: wide invalidation (3.0%) -> OPEN_LONG 0.2 ETH
+    monkeypatch.setattr(
+        strat, "find_entry", lambda _w, _d: Setup(Position.LONG, 1.0 / 3.0, "两根强反弹", 1940.0)
+    )
+    dec_wide = strat.evaluate_hour(candles, pulse_bars, active_position=None)
+    assert dec_wide.action == "OPEN_LONG"
+    assert dec_wide.open_quantity == LIGHT_QUANTITY == Decimal("0.2")
+    assert "失效位距离 3.00%" in dec_wide.filter_note
+
+    # 4. evaluate_hour: tight rebound reversing an active SHORT still downgrades to LIGHT (0.2 ETH)
+    monkeypatch.setattr(
+        strat, "find_entry", lambda _w, _d: Setup(Position.LONG, 1.0 / 3.0, "两根强反弹", 1960.0)
+    )
+    short_pos = ActivePosition(
+        side="SHORT",
+        quantity=NORMAL_QUANTITY,
+        entry_price=2020.0,
+        opened_at=base_time + timedelta(hours=40),
+        reason="横盘收破下沿",
+        invalidation=2030.0,
+    )
+    dec_rev = strat.evaluate_hour(candles, pulse_bars, active_position=short_pos)
+    assert dec_rev.action == "REVERSE_LONG"
+    assert dec_rev.open_quantity == LIGHT_QUANTITY == Decimal("0.2")
+    assert "反手降为轻仓" in dec_rev.filter_note
+
+
+def test_filter_counter_trend_breakdown_short_when_daily_up(monkeypatch):
+    from types import SimpleNamespace
+    from zec_replay.data import Candle
+    from zec_replay.price_action import Direction
+    from eth_pulse_live import strategy as strat
+
+    base_time = datetime(2026, 5, 1, 0, 0, tzinfo=UTC)
+    candles = tuple(
+        Candle(
+            base_time + timedelta(hours=i),
+            base_time + timedelta(hours=i + 1),
+            2000.0,
+            2005.0,
+            1995.0,
+            2000.0,
+            100.0,
+        )
+        for i in range(48)
+    )
+    pulse_bars = [{"open": 2000.0, "high": 2001.0, "low": 1985.0, "close": 1988.0}]  # 0.6% pulse
+
+    monkeypatch.setattr(
+        strat, "find_entry", lambda _w, _d: Setup(Position.SHORT, 1.0 / 3.0, "横盘收破下沿", 2010.0)
+    )
+    monkeypatch.setattr(strat, "describe_price_action", lambda _d: SimpleNamespace(direction=Direction.UP))
+
+    # 1. Flat + daily UP -> filtered out
+    dec_flat = strat.evaluate_hour(candles, pulse_bars, active_position=None)
+    assert dec_flat.action == "HOLD_FLAT"
+    assert dec_flat.filtered_signal is None
+    assert "日线整体向上逆势做空已过滤" in dec_flat.filter_note
+
+    # 2. Holding LONG that breaches invalidation + daily UP -> CLOSE only (no REVERSE_SHORT)
+    long_pos = ActivePosition(
+        side="LONG",
+        quantity=NORMAL_QUANTITY,
+        entry_price=2020.0,
+        opened_at=base_time + timedelta(hours=40),
+        reason="脉冲回踩确认",
+        invalidation=2005.0,  # current close 2000 < 2005 -> exits
+    )
+    dec_exit = strat.evaluate_hour(candles, pulse_bars, active_position=long_pos)
+    assert dec_exit.action == "CLOSE"
+    assert dec_exit.open_side is None
+
+    # 3. Daily DOWN -> still opens 0.6 ETH short normally
+    monkeypatch.setattr(
+        strat, "find_entry", lambda _w, _d: Setup(Position.SHORT, 1.0, "横盘收破下沿", 2010.0)
+    )
+    monkeypatch.setattr(strat, "describe_price_action", lambda _d: SimpleNamespace(direction=Direction.DOWN))
+    dec_down = strat.evaluate_hour(candles, pulse_bars, active_position=None)
+    assert dec_down.action == "OPEN_SHORT"
+    assert dec_down.open_quantity == NORMAL_QUANTITY == Decimal("0.6")
+
+
+
 
 
 
