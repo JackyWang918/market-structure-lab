@@ -264,12 +264,12 @@ class BinanceFuturesClient:
             params["reduceOnly"] = "true"
         try:
             resp = self._signed("/fapi/v1/order", method="POST", **params)
-        except ExchangeApiError:
-            # 超时或未知错误时按幂等单号反查
+        except ExchangeApiError as post_exc:
+            # 超时或未知错误时按幂等单号反查；反查不到时保留原始下单报错，避免被 -2013 掩盖
             try:
                 resp = self._signed("/fapi/v1/order", symbol=symbol, origClientOrderId=client_order_id)
             except ExchangeApiError:
-                raise
+                raise post_exc from None
         return {
             "order_id": resp.get("orderId"),
             "client_order_id": resp.get("clientOrderId"),
@@ -287,34 +287,36 @@ class BinanceFuturesClient:
         client_order_id: str,
         symbol: str = SYMBOL,
     ) -> dict:
-        """挂盘中灾难硬止损单（STOP_MARKET，按标记价格 MARK_PRICE 触发）。"""
+        """挂盘中灾难硬止损单（币安条件单 Algo Order API: STOP_MARKET，按标记价格 MARK_PRICE 触发）。"""
         hedge = self.read_hedge_mode()
         close_side = "SELL" if position_side == "LONG" else "BUY"
         params = {
             "symbol": symbol,
             "side": close_side,
+            "algoType": "CONDITIONAL",
             "type": "STOP_MARKET",
-            "stopPrice": f"{stop_price:.2f}",
+            "triggerPrice": f"{stop_price:.2f}",
             "quantity": f"{quantity.normalize():f}",
             "positionSide": position_side if hedge else "BOTH",
             "workingType": "MARK_PRICE",
             "priceProtect": "TRUE",
-            "newClientOrderId": client_order_id,
+            "clientAlgoId": client_order_id,
         }
         if not hedge:
             params["reduceOnly"] = "true"
         try:
-            resp = self._signed("/fapi/v1/order", method="POST", **params)
-        except ExchangeApiError:
+            resp = self._signed("/fapi/v1/algoOrder", method="POST", **params)
+        except ExchangeApiError as post_exc:
             try:
-                resp = self._signed("/fapi/v1/order", symbol=symbol, origClientOrderId=client_order_id)
+                resp = self._signed("/fapi/v1/algoOrder", method="GET", clientAlgoId=client_order_id)
             except ExchangeApiError:
-                raise
+                raise post_exc from None
+        algo_id = resp.get("algoId")
         return {
-            "order_id": str(resp.get("orderId")) if resp.get("orderId") is not None else None,
-            "client_order_id": resp.get("clientOrderId"),
-            "status": resp.get("status"),
-            "stop_price": float(resp.get("stopPrice") or stop_price),
+            "order_id": str(algo_id) if algo_id is not None else None,
+            "client_order_id": resp.get("clientAlgoId") or client_order_id,
+            "status": resp.get("algoStatus") or resp.get("status"),
+            "stop_price": float(resp.get("triggerPrice") or stop_price),
         }
 
     def place_partial_tp_limit_order(
@@ -343,11 +345,11 @@ class BinanceFuturesClient:
             params["reduceOnly"] = "true"
         try:
             resp = self._signed("/fapi/v1/order", method="POST", **params)
-        except ExchangeApiError:
+        except ExchangeApiError as post_exc:
             try:
                 resp = self._signed("/fapi/v1/order", symbol=symbol, origClientOrderId=client_order_id)
             except ExchangeApiError:
-                raise
+                raise post_exc from None
         return {
             "order_id": str(resp.get("orderId")) if resp.get("orderId") is not None else None,
             "client_order_id": resp.get("clientOrderId"),
@@ -362,9 +364,26 @@ class BinanceFuturesClient:
         order_id: str | int | None = None,
         client_order_id: str | None = None,
         symbol: str = SYMBOL,
+        algo: bool = False,
     ) -> bool:
-        """撤销挂单；若委托已成交或已撤销（-2011）则静默返回 False。"""
-        params: dict = {"symbol": symbol}
+        """撤销挂单（支持普通委托与条件单 Algo Order）；若已成交或已撤销则静默返回 False。"""
+        if algo:
+            params: dict = {}
+            if order_id is not None:
+                params["algoId"] = str(order_id)
+            elif client_order_id is not None:
+                params["clientAlgoId"] = client_order_id
+            else:
+                return False
+            try:
+                self._signed("/fapi/v1/algoOrder", method="DELETE", **params)
+                return True
+            except ExchangeApiError as exc:
+                if exc.code in (-2011, -2013):
+                    return False
+                raise
+
+        params = {"symbol": symbol}
         if order_id is not None:
             params["orderId"] = str(order_id)
         elif client_order_id is not None:
@@ -385,8 +404,41 @@ class BinanceFuturesClient:
         order_id: str | int | None = None,
         client_order_id: str | None = None,
         symbol: str = SYMBOL,
+        algo: bool = False,
     ) -> dict | None:
-        params: dict = {"symbol": symbol}
+        if algo:
+            params: dict = {}
+            if order_id is not None:
+                params["algoId"] = str(order_id)
+            elif client_order_id is not None:
+                params["clientAlgoId"] = client_order_id
+            else:
+                return None
+            try:
+                resp = self._signed("/fapi/v1/algoOrder", method="GET", **params)
+            except ExchangeApiError as exc:
+                if exc.code == -2013:
+                    return None
+                raise
+            if not isinstance(resp, dict):
+                return None
+            algo_status = str(resp.get("algoStatus") or "")
+            is_filled = algo_status in ("TRIGGERED", "FINISHED")
+            actual_px = resp.get("actualPrice")
+            try:
+                avg_px = float(actual_px) if actual_px and float(actual_px) > 0 else float(resp.get("triggerPrice") or 0)
+            except (TypeError, ValueError):
+                avg_px = 0.0
+            return {
+                **resp,
+                "orderId": resp.get("actualOrderId") or resp.get("algoId"),
+                "clientOrderId": resp.get("clientAlgoId"),
+                "status": "FILLED" if is_filled else algo_status,
+                "avgPrice": str(avg_px) if avg_px > 0 else "0",
+                "executedQty": str(resp.get("quantity") or "0") if is_filled else "0",
+            }
+
+        params = {"symbol": symbol}
         if order_id is not None:
             params["orderId"] = str(order_id)
         elif client_order_id is not None:

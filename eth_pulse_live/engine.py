@@ -83,7 +83,7 @@ def _reconcile_live_position(
         if stored is not None:
             if stored.disaster_stop_order_id:
                 try:
-                    stop_order = client.query_order(order_id=stored.disaster_stop_order_id, symbol=SYMBOL)
+                    stop_order = client.query_order(order_id=stored.disaster_stop_order_id, symbol=SYMBOL, algo=True)
                     if stop_order and stop_order.get("status") == "FILLED":
                         fill_px = float(stop_order.get("avgPrice") or stored.disaster_stop_price or stored.entry_price)
                         exec_qty = Decimal(str(stop_order.get("executedQty") or stored.quantity))
@@ -117,7 +117,7 @@ def _reconcile_live_position(
                             realized,
                         )
                     else:
-                        client.cancel_order(order_id=stored.disaster_stop_order_id, symbol=SYMBOL)
+                        client.cancel_order(order_id=stored.disaster_stop_order_id, symbol=SYMBOL, algo=True)
                 except ExchangeApiError as exc:
                     LOGGER.warning("对账查询/撤销止损单失败（忽略）: %s", exc)
             if stored.partial_tp_order_id and not stored.partial_tp_filled:
@@ -181,7 +181,7 @@ def _reconcile_live_position(
             # 撤销旧的 -3% 止损单，为剩余半仓挂入场价保本止损单
             if stored.disaster_stop_order_id:
                 try:
-                    client.cancel_order(order_id=stored.disaster_stop_order_id, symbol=SYMBOL)
+                    client.cancel_order(order_id=stored.disaster_stop_order_id, symbol=SYMBOL, algo=True)
                 except ExchangeApiError as exc:
                     LOGGER.warning("移保本前撤销旧灾难止损单失败: %s", exc)
 
@@ -467,7 +467,7 @@ def _execute_decision(
         if cfg.is_live and current_pos.disaster_stop_order_id:
             assert client is not None
             try:
-                client.cancel_order(order_id=current_pos.disaster_stop_order_id, symbol=SYMBOL)
+                client.cancel_order(order_id=current_pos.disaster_stop_order_id, symbol=SYMBOL, algo=True)
             except ExchangeApiError as exc:
                 LOGGER.warning("平仓后撤销旧止损单 %s 失败（请人工核对）: %s", current_pos.disaster_stop_order_id, exc)
         if cfg.is_live and current_pos.partial_tp_order_id and not current_pos.partial_tp_filled:

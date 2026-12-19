@@ -280,7 +280,7 @@ def test_live_disaster_stop_place_cancel_and_reconcile(tmp_path):
     pos_after, _ = _execute_decision(cfg, client, cutoff + timedelta(hours=1), 2025.0, pos, close_dec, db_path=db)
     assert pos_after is None
     assert client.canceled == [
-        {"order_id": "2002", "symbol": "ETHUSDT"},
+        {"order_id": "2002", "symbol": "ETHUSDT", "algo": True},
         {"order_id": "3003", "symbol": "ETHUSDT"},
     ]
 
@@ -520,6 +520,81 @@ def test_lightweight_mode_config_flags(tmp_path, monkeypatch):
     assert cfg.news_ai_summary is False
     assert cfg.ws_enabled is False
     assert cfg.orderbook_enabled is False
+
+
+def test_disaster_stop_uses_algo_order_api_and_preserves_post_error(monkeypatch):
+    from eth_pulse_live.exchange import BinanceFuturesClient, ExchangeApiError
+
+    calls: list[tuple[str, str, dict]] = []
+    client = BinanceFuturesClient("k", "s")
+    monkeypatch.setattr(client, "read_hedge_mode", lambda: True)
+
+    def fake_signed(path, *, method="GET", **params):
+        calls.append((method, path, dict(params)))
+        if method == "POST" and path == "/fapi/v1/algoOrder":
+            return {
+                "algoId": 998877,
+                "clientAlgoId": params["clientAlgoId"],
+                "algoStatus": "NEW",
+                "triggerPrice": params["triggerPrice"],
+            }
+        if method == "GET" and path == "/fapi/v1/algoOrder":
+            return {
+                "algoId": 998877,
+                "clientAlgoId": "ep-test-stop",
+                "algoStatus": "TRIGGERED",
+                "actualOrderId": "555111",
+                "actualPrice": "1451.20",
+                "triggerPrice": "1451.54",
+                "quantity": "0.2",
+            }
+        if method == "DELETE" and path == "/fapi/v1/algoOrder":
+            return {"algoId": 998877, "code": "200"}
+        raise AssertionError(f"Unexpected call: {method} {path} {params}")
+
+    monkeypatch.setattr(client, "_signed", fake_signed)
+
+    placed = client.place_disaster_stop_order(
+        position_side="LONG",
+        quantity=Decimal("0.2"),
+        stop_price=1451.54,
+        client_order_id="ep-test-stop",
+    )
+    assert placed["order_id"] == "998877"
+    assert placed["status"] == "NEW"
+    assert placed["stop_price"] == 1451.54
+    assert calls[0][0] == "POST" and calls[0][1] == "/fapi/v1/algoOrder"
+    assert calls[0][2]["algoType"] == "CONDITIONAL"
+    assert calls[0][2]["type"] == "STOP_MARKET"
+    assert calls[0][2]["triggerPrice"] == "1451.54"
+    assert calls[0][2]["positionSide"] == "LONG"
+
+    queried = client.query_order(order_id="998877", algo=True)
+    assert queried is not None
+    assert queried["status"] == "FILLED"
+    assert queried["avgPrice"] == "1451.2"
+    assert queried["executedQty"] == "0.2"
+
+    assert client.cancel_order(order_id="998877", algo=True) is True
+
+    # Verify original POST error is NOT masked by -2013 from fallback GET
+    def failing_signed(path, *, method="GET", **params):
+        if method == "POST":
+            raise ExchangeApiError("POST failed (-4000)", code=-4000)
+        raise ExchangeApiError("Order does not exist", code=-2013)
+
+    monkeypatch.setattr(client, "_signed", failing_signed)
+    try:
+        client.place_disaster_stop_order(
+            position_side="LONG",
+            quantity=Decimal("0.2"),
+            stop_price=1451.54,
+            client_order_id="ep-fail-stop",
+        )
+        raise AssertionError("Expected ExchangeApiError")
+    except ExchangeApiError as exc:
+        assert exc.code == -4000
+
 
 
 
