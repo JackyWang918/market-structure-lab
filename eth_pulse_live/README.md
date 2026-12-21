@@ -1,4 +1,6 @@
-# eth_pulse_live — ETH 1m 脉冲质检实盘/模拟系统
+# eth_pulse_live — 「脉冲主线」ETH 1m 脉冲质检实盘/模拟系统
+
+> **策略简称**：**脉冲主线**（新加坡服务器实盘运行的 `COMBO_B2` 主策略）。
 
 独立运行于 `market-structure-lab/eth_pulse_live/`，与旧 `zec_replay` 数据与进程完全隔离。
 
