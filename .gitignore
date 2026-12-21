@@ -11,3 +11,4 @@ __pycache__/
 .env.*
 !.env.example
 /eth_pulse_live/data/
+/gold_etf_monitor/data/
