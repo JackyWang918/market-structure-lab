@@ -1,0 +1,16 @@
+[Unit]
+Description=H3b 4h Trend-Aligned Mean Reversion Live Worker (BTC/SOL/ZEC)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/srv/market-structure-lab
+ExecStart=/srv/market-structure-lab/.venv/bin/python -X utf8 -m h3b_mr_live run --live
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
