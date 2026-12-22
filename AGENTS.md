@@ -9,6 +9,11 @@
 - **严禁绕过 Git 同步代码**：禁止使用 `scp`、`rsync`、`sftp`、SSH 直接改写或覆盖源码文件等任何非 Git 方式向服务器同步或热修代码，以防止本地、GitHub 与生产服务器三端代码不一致。
 - **冲突处理原则**：如果远端服务器执行 `git pull` 时因本地脏改动或未跟踪文件失败，必须先排查差异并向用户说明，严禁绕开 Git 强行传文件覆盖。
 
+- **Git 推送网络受阻处理**：在本地执行 `git push`（或 `git pull` / `git fetch`）直连 GitHub 超时或连接重置时，先读取本机系统代理配置（Windows 注册表 `HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings` 中的 `ProxyServer`，当前常用 `127.0.0.1:7897`），并通过临时参数走本地代理执行，例如：
+  ```powershell
+  git -c http.proxy=http://127.0.0.1:7897 -c https.proxy=http://127.0.0.1:7897 push origin main
+  ```
+
 ## 2. 非代码文件的边界（不入 Git）
 
 - 以下运行期/敏感文件**不得提交到 Git**，也不得在代码同步时被覆盖或误删：
