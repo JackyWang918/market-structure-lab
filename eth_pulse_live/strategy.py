@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal
+from typing import TYPE_CHECKING
 
 from zec_replay.backtest import Holding, Setup, exit_reason, find_entry
 from zec_replay.data import Candle, completed_daily_window, replay_window
@@ -12,6 +13,9 @@ from zec_replay.deepseek import Position
 from zec_replay.price_action import Direction, describe_price_action
 
 from .config import LIGHT_QUANTITY, NORMAL_QUANTITY, PULSE_THRESHOLD
+
+if TYPE_CHECKING:
+    from .dvol_gate import VolatilityGateSnapshot
 
 # 允许入场的 1h 原生形态白名单：reason -> 是否要求信号当小时有 1m 脉冲
 # 两年全周期（2024-12 ~ 2026-12）样本外验证：移除几乎打平且占坑的「急跌后急反抽」，
@@ -157,6 +161,7 @@ class StrategyDecision:
     open_reason: str | None
     open_invalidation: float | None
     pulse: PulseMetrics
+    vol_gate: VolatilityGateSnapshot | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -178,6 +183,7 @@ class StrategyDecision:
             "open_reason": self.open_reason,
             "open_invalidation": self.open_invalidation,
             "pulse": self.pulse.to_dict(),
+            "vol_gate": self.vol_gate.to_dict() if self.vol_gate is not None else None,
         }
 
 
@@ -287,6 +293,7 @@ def evaluate_hour(
     candles_1m_signal_hour: list[dict],
     active_position: ActivePosition | None,
     candles_1m_prev_hour: list[dict] | None = None,
+    vol_gate: VolatilityGateSnapshot | None = None,
 ) -> StrategyDecision:
     """对刚收盘的最后一根 1h K 线做完整信号与出场评估。"""
     if len(candles_1h) < 40:
@@ -332,6 +339,11 @@ def evaluate_hour(
         elif pb_note is not None and raw_signal is None:
             filter_note = pb_note
 
+    # 波动率排雷门控：仅拦截新开仓与反手开仓，绝不影响已有持仓的正常出场
+    if filtered_signal is not None and vol_gate is not None and vol_gate.enabled and not vol_gate.allow_entry:
+        filtered_signal = None
+        filter_note = f"{filter_note} → {vol_gate.reason}"
+
     if active_position is not None:
         holding = active_position.to_holding()
         # 出场检查中的「下跌后强反弹」沿用原始小时级反弹判定，与回测完全一致
@@ -349,6 +361,7 @@ def evaluate_hour(
                 open_reason=None,
                 open_invalidation=None,
                 pulse=pulse,
+                vol_gate=vol_gate,
             )
 
         # 检查是否同时触发合规反向信号 -> 反手一律降为轻仓 0.2 ETH
@@ -368,6 +381,7 @@ def evaluate_hour(
                     open_reason=filtered_signal.reason,
                     open_invalidation=filtered_signal.invalidation,
                     pulse=pulse,
+                    vol_gate=vol_gate,
                 )
 
         return StrategyDecision(
@@ -382,6 +396,7 @@ def evaluate_hour(
             open_reason=None,
             open_invalidation=None,
             pulse=pulse,
+            vol_gate=vol_gate,
         )
 
     # 当前空仓
@@ -400,6 +415,7 @@ def evaluate_hour(
             open_reason=filtered_signal.reason,
             open_invalidation=filtered_signal.invalidation,
             pulse=pulse,
+            vol_gate=vol_gate,
         )
 
     return StrategyDecision(
@@ -414,4 +430,5 @@ def evaluate_hour(
         open_reason=None,
         open_invalidation=None,
         pulse=pulse,
+        vol_gate=vol_gate,
     )

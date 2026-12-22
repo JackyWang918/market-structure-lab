@@ -24,6 +24,7 @@ from .config import (
     SYMBOL,
     TAKER_FEE_RATE,
 )
+from .dvol_gate import collect_volatility_gate
 from .exchange import (
     BinanceFuturesClient,
     ExchangeApiError,
@@ -697,7 +698,21 @@ def run_once(
                 active_before, candles_1m, cutoff, db_path=db_path
             )
 
-        decision = evaluate_hour(candles_1h, candles_1m, active_before, candles_1m_prev_hour=candles_1m_prev)
+        vol_gate = collect_volatility_gate(
+            cutoff,
+            candles_1h,
+            enabled=cfg.dvol_gate_enabled,
+            currency="ETH",
+            symbol=SYMBOL,
+            proxy=cfg.dvol_proxy,
+        )
+        decision = evaluate_hour(
+            candles_1h,
+            candles_1m,
+            active_before,
+            candles_1m_prev_hour=candles_1m_prev,
+            vol_gate=vol_gate,
+        )
         news = collect_hourly_news(cfg, cutoff)
         order_book = None
         if cfg.orderbook_enabled:
@@ -758,12 +773,26 @@ def run_once(
                 order_book=order_book,
             )
 
+        vol_tag = ""
+        if vol_gate.enabled:
+            if vol_gate.dvol is not None and vol_gate.rv7 is not None and vol_gate.dvol_pct_60d is not None:
+                vol_tag = (
+                    f" | DVOL={vol_gate.dvol:.1f}(P{vol_gate.dvol_pct_60d * 100:.0f}) "
+                    f"RV7={vol_gate.rv7:.1f} {'PASS' if vol_gate.allow_entry else 'BLOCK'}"
+                )
+            elif vol_gate.rv7 is not None and vol_gate.rv7_pct_60d is not None:
+                vol_tag = (
+                    f" | RV7降级={vol_gate.rv7:.1f}(P{vol_gate.rv7_pct_60d * 100:.0f}) "
+                    f"{'PASS' if vol_gate.allow_entry else 'BLOCK'}"
+                )
+
         LOGGER.info(
-            "[%s] %s | 收盘 %.2f | 1m最大实体 %.2f%% | 动作=%s | %s",
+            "[%s] %s | 收盘 %.2f | 1m最大实体 %.2f%%%s | 动作=%s | %s",
             cfg.mode,
             cutoff.astimezone(DISPLAY_ZONE).strftime("%Y-%m-%d %H:%M"),
             close_price,
             decision.pulse.max_body_pct,
+            vol_tag,
             decision.action,
             decision.filter_note,
         )

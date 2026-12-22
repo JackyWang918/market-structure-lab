@@ -45,6 +45,13 @@ PARTIAL_TP_PCT: float | None = None
 PARTIAL_TP_FRACTION: float = 0.5
 PARTIAL_TP_MIN_QUANTITY: Decimal = Decimal("0.5")
 
+# 波动率排雷门控（DVOL < 60d P75 且 DVOL >= RV7；Deribit 不可达自动降级纯本地 RV7 < 60d P70）
+DVOL_GATE_ENABLED: bool = True
+DVOL_LOOKBACK_DAYS: int = 60
+DVOL_MAX_PCT: float = 0.75
+DVOL_MIN_SPREAD_RV7: float = 0.0
+RV7_FALLBACK_MAX_PCT: float = 0.70
+
 # 调度与行情拉取参数
 CLOSE_DELAY = timedelta(seconds=12)
 LOOKBACK_1H_BARS = 600  # 25 天 1h K 线，满足 20 日线 + 72h 结构窗口
@@ -66,6 +73,8 @@ class RuntimeConfig:
     binance_square_proxy: str = ""
     disaster_stop_pct: float | None = DISASTER_STOP_PCT
     partial_tp_pct: float | None = PARTIAL_TP_PCT
+    dvol_gate_enabled: bool = DVOL_GATE_ENABLED
+    dvol_proxy: str = ""
 
     @property
     def is_live(self) -> bool:
@@ -90,6 +99,7 @@ def load_config(mode_override: str | None = None, env_path: Path = ENV_PATH) -> 
     news_ai_raw = get("ETH_PULSE_NEWS_AI", "1").lower()
     ws_enabled_raw = get("ETH_PULSE_WS_ENABLED", "1").lower()
     orderbook_enabled_raw = get("ETH_PULSE_ORDERBOOK_ENABLED", "1").lower()
+    dvol_gate_raw = get("ETH_PULSE_DVOL_GATE_ENABLED", "1" if DVOL_GATE_ENABLED else "0").lower()
     stop_raw = get("ETH_PULSE_DISASTER_STOP_PCT", "")
     disaster_stop = DISASTER_STOP_PCT
     if stop_raw:
@@ -120,4 +130,6 @@ def load_config(mode_override: str | None = None, env_path: Path = ENV_PATH) -> 
         binance_square_proxy=get("BINANCE_SQUARE_NEWS_PROXY"),
         disaster_stop_pct=disaster_stop,
         partial_tp_pct=partial_tp,
+        dvol_gate_enabled=dvol_gate_raw not in {"0", "false", "no"},
+        dvol_proxy=get("ETH_PULSE_DVOL_PROXY"),
     )

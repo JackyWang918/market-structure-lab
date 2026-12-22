@@ -813,6 +813,104 @@ def test_place_market_order_skips_requery_when_fill_present(monkeypatch):
     assert res["executed_quantity"] == 0.6
 
 
+def test_dvol_gate_rules_and_rv7_fallback():
+    import math
+    from eth_pulse_live.dvol_gate import (
+        compute_rv7_from_closes,
+        evaluate_dvol_gate,
+        evaluate_rv7_fallback_gate,
+    )
+
+    # 1440 hourly points linearly from 40 to 80
+    hist = [(i * 3_600_000, 40.0 + (40.0 * i / 1439.0)) for i in range(1440)]
+    # Case 1: latest DVOL = 55 (~P38 < P75) and DVOL >= RV7 (50) -> PASS
+    hist_pass = hist[:-1] + [(hist[-1][0], 55.0)]
+    snap_pass = evaluate_dvol_gate(hist_pass, rv7=50.0)
+    assert snap_pass.allow_entry is True
+    assert snap_pass.source == "deribit_dvol"
+    assert "通过" in snap_pass.reason
+
+    # Case 2: latest DVOL = 75 (~P88 >= P75) -> BLOCK (high vol)
+    hist_high = hist[:-1] + [(hist[-1][0], 75.0)]
+    snap_high = evaluate_dvol_gate(hist_high, rv7=50.0)
+    assert snap_high.allow_entry is False
+    assert "高波区" in snap_high.reason
+
+    # Case 3: latest DVOL = 55 (< P75) but RV7 = 62 -> BLOCK (IV inversion)
+    snap_inv = evaluate_dvol_gate(hist_pass, rv7=62.0)
+    assert snap_inv.allow_entry is False
+    assert "倒挂" in snap_inv.reason
+
+    # Case 4: local RV7 fallback (quiet -> spike at end -> high percentile -> BLOCK)
+    closes_quiet = [2000.0 * math.exp(0.002 * ((i % 2) * 2 - 1)) for i in range(1650)]
+    rv7_q = compute_rv7_from_closes(closes_quiet)
+    assert rv7_q is not None and rv7_q > 0
+
+    closes_spike = list(closes_quiet)
+    for i in range(1500, 1650):
+        closes_spike[i] = 2000.0 * math.exp(0.02 * ((i % 2) * 2 - 1))
+    fb_block = evaluate_rv7_fallback_gate(closes_spike)
+    assert fb_block.source == "local_rv7_fallback"
+    assert fb_block.allow_entry is False
+
+    # Reverse: high vol earlier, quiet at the end -> low percentile -> PASS
+    closes_calm = [2000.0 * math.exp(0.02 * ((i % 2) * 2 - 1)) for i in range(1450)] + [
+        2000.0 * math.exp(0.001 * ((i % 2) * 2 - 1)) for i in range(200)
+    ]
+    fb_pass = evaluate_rv7_fallback_gate(closes_calm)
+    assert fb_pass.source == "local_rv7_fallback"
+    assert fb_pass.allow_entry is True
+
+
+def test_evaluate_hour_dvol_gate_blocks_open_but_keeps_exit():
+    from zec_replay.klines_2026 import KLINES_DB_PATH, query_klines
+    from research.verify_eth_1m_report import load_dataset
+    from eth_pulse_live.dvol_gate import VolatilityGateSnapshot
+    from eth_pulse_live.strategy import evaluate_hour
+
+    if not KLINES_DB_PATH.is_file():
+        return
+
+    candles, _, _, _ = load_dataset()
+    target_cutoff = datetime(2026, 1, 31, 9, 0, tzinfo=UTC)
+    idx = next(i for i, c in enumerate(candles) if c.close_time == target_cutoff)
+    window_1h = candles[: idx + 1]
+    sig_start_ms = int((target_cutoff - timedelta(hours=1)).timestamp() * 1000)
+    sig_end_ms = int(target_cutoff.timestamp() * 1000)
+    rows_1m = query_klines("1m", sig_start_ms, sig_end_ms, KLINES_DB_PATH)
+
+    block_gate = VolatilityGateSnapshot(
+        enabled=True,
+        allow_entry=False,
+        source="deribit_dvol",
+        dvol=78.0,
+        dvol_pct_60d=0.88,
+        rv7=85.0,
+        rv7_pct_60d=None,
+        reason="波动率排雷拦截：DVOL 78.0 处于高波区",
+    )
+
+    # 1) Flat -> OPEN_SHORT should be blocked to HOLD_FLAT
+    dec_flat = evaluate_hour(window_1h, rows_1m, active_position=None, vol_gate=block_gate)
+    assert dec_flat.action == "HOLD_FLAT"
+    assert "波动率排雷拦截" in dec_flat.filter_note
+    assert dec_flat.to_dict()["vol_gate"]["allow_entry"] is False
+
+    # 2) Holding LONG with invalidation above current close -> must CLOSE (NOT blocked, and NOT REVERSE_SHORT)
+    pos_long = ActivePosition(
+        side="LONG",
+        quantity=Decimal("0.6"),
+        entry_price=window_1h[-1].close + 100.0,
+        opened_at=target_cutoff - timedelta(hours=4),
+        reason="两根强反弹",
+        invalidation=window_1h[-1].close + 50.0,
+    )
+    dec_exit = evaluate_hour(window_1h, rows_1m, active_position=pos_long, vol_gate=block_gate)
+    assert dec_exit.action == "CLOSE"
+    assert dec_exit.exit_note is not None
+
+
+
 
 
 
