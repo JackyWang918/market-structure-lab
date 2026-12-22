@@ -721,6 +721,99 @@ def test_filter_counter_trend_breakdown_short_when_daily_up(monkeypatch):
     assert dec_down.open_quantity == NORMAL_QUANTITY == Decimal("0.6")
 
 
+def test_place_market_order_requeries_when_avg_price_zero(monkeypatch):
+    from eth_pulse_live import exchange as ex
+
+    client = ex.BinanceFuturesClient("k", "s")
+    monkeypatch.setattr(client, "read_hedge_mode", lambda: True)
+    monkeypatch.setattr(ex.time, "sleep", lambda _sec: None)
+
+    calls = []
+
+    def fake_signed(path, *, method="GET", **params):
+        calls.append((method, path, params))
+        if method == "POST" and path == "/fapi/v1/order":
+            return {
+                "orderId": 8389766347452574406,
+                "clientOrderId": params["newClientOrderId"],
+                "status": "NEW",
+                "executedQty": "0.000",
+                "avgPrice": "0.00",
+            }
+        raise AssertionError(f"Unexpected _signed call: {method} {path} {params}")
+
+    query_responses = iter([
+        {
+            "orderId": 8389766347452574406,
+            "clientOrderId": "ep-2026122109-open",
+            "status": "NEW",
+            "executedQty": "0.000",
+            "avgPrice": "0.00",
+        },
+        {
+            "orderId": 8389766347452574406,
+            "clientOrderId": "ep-2026122109-open",
+            "status": "FILLED",
+            "executedQty": "0.600",
+            "avgPrice": "1493.26000",
+        },
+    ])
+    query_calls = []
+
+    def fake_query_order(**kwargs):
+        query_calls.append(kwargs)
+        return next(query_responses)
+
+    monkeypatch.setattr(client, "_signed", fake_signed)
+    monkeypatch.setattr(client, "query_order", fake_query_order)
+
+    res = client.place_market_order(
+        side="SELL",
+        position_side="SHORT",
+        quantity=Decimal("0.6"),
+        client_order_id="ep-2026122109-open",
+    )
+    assert res["order_id"] == 8389766347452574406
+    assert res["status"] == "FILLED"
+    assert res["executed_quantity"] == 0.6
+    assert res["average_price"] == 1493.26
+    assert len(query_calls) == 2
+    assert query_calls[0]["order_id"] == 8389766347452574406
+
+
+def test_place_market_order_skips_requery_when_fill_present(monkeypatch):
+    from eth_pulse_live import exchange as ex
+
+    client = ex.BinanceFuturesClient("k", "s")
+    monkeypatch.setattr(client, "read_hedge_mode", lambda: False)
+    monkeypatch.setattr(
+        client,
+        "_signed",
+        lambda path, *, method="GET", **params: {
+            "orderId": 12345,
+            "clientOrderId": params["newClientOrderId"],
+            "status": "FILLED",
+            "executedQty": "0.600",
+            "avgPrice": "1500.50",
+        },
+    )
+
+    def fail_if_called(**_kwargs):
+        raise AssertionError("query_order should not be called when avgPrice > 0")
+
+    monkeypatch.setattr(client, "query_order", fail_if_called)
+
+    res = client.place_market_order(
+        side="SELL",
+        position_side="SHORT",
+        quantity=Decimal("0.6"),
+        client_order_id="ep-test-open",
+    )
+    assert res["average_price"] == 1500.5
+    assert res["executed_quantity"] == 0.6
+
+
+
 
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import time
 from datetime import UTC, datetime
 from decimal import Decimal
 from urllib.parse import urlencode
@@ -270,12 +271,42 @@ class BinanceFuturesClient:
                 resp = self._signed("/fapi/v1/order", symbol=symbol, origClientOrderId=client_order_id)
             except ExchangeApiError:
                 raise post_exc from None
+
+        def _extract_fill(payload: dict) -> tuple[float, float]:
+            qty = float(payload.get("executedQty") or 0)
+            px = float(payload.get("avgPrice") or 0)
+            if px <= 0 and qty > 0:
+                cum_quote = float(payload.get("cumQuote") or 0)
+                if cum_quote > 0:
+                    px = cum_quote / qty
+            return qty, px
+
+        exec_qty, avg_px = _extract_fill(resp)
+        # 币安市价单 POST 即便传了 newOrderRespType=RESULT，撮合回报偶发仍返回 avgPrice=0；主动反查订单拿真实成交均价
+        if avg_px <= 0 or exec_qty <= 0:
+            order_id = resp.get("orderId")
+            for attempt in range(3):
+                if attempt > 0:
+                    time.sleep(0.3)
+                try:
+                    queried = self.query_order(
+                        order_id=order_id,
+                        client_order_id=None if order_id is not None else client_order_id,
+                        symbol=symbol,
+                    )
+                except ExchangeApiError:
+                    break
+                if queried:
+                    resp = queried
+                    exec_qty, avg_px = _extract_fill(resp)
+                    if avg_px > 0 and exec_qty > 0:
+                        break
         return {
             "order_id": resp.get("orderId"),
             "client_order_id": resp.get("clientOrderId"),
             "status": resp.get("status"),
-            "executed_quantity": float(resp.get("executedQty") or 0),
-            "average_price": float(resp.get("avgPrice") or 0),
+            "executed_quantity": exec_qty,
+            "average_price": avg_px,
         }
 
     def place_disaster_stop_order(
