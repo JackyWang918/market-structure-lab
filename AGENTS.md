@@ -14,6 +14,13 @@
   git -c http.proxy=http://127.0.0.1:7897 -c https.proxy=http://127.0.0.1:7897 push origin main
   ```
 
+- **新加坡服务器连接配置**：服务器（`/srv/market-structure-lab`）的 SSH 连接参数保存在本地根目录 `.env` 中，对应键名为：
+  - `VULYR_IP`（主机地址）
+  - `VULYR_P`（SSH 端口，默认 `22`）
+  - `VULYR_UN`（用户名）
+  - `VULYR_PW`（密码）
+  - 读取时严禁在日志、终端输出或提交内容中打印任何密钥/密码/IP 明文。
+
 ## 2. 非代码文件的边界（不入 Git）
 
 - 以下运行期/敏感文件**不得提交到 Git**，也不得在代码同步时被覆盖或误删：
