@@ -5,10 +5,11 @@ __pycache__/
 /data/deepseek_reviews/
 /data/*simulation.sqlite3*
 /data/*klines.sqlite3*
-/data/live_monitor.sqlite3*
+/data/*.sqlite3*
 /data/live_runtime/
 .env
 .env.*
 !.env.example
 /eth_pulse_live/data/
 /gold_etf_monitor/data/
+/funding_snipe_monitor/data/
