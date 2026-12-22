@@ -106,3 +106,120 @@ def test_stop_loss_before_settlement_pays_zero_funding(tmp_path: Path) -> None:
     assert tr["exit_reason"] == "STOP_LOSS_5%"
     assert tr["funding_pnl_usdt"] == 0.0
     assert abs(tr["price_pnl_usdt"] - (-30.0)) < 1e-6
+
+
+class FakeLiveExchange:
+    def __init__(self, wallet: float = 400.0, available: float = 300.0) -> None:
+        self.wallet = wallet
+        self.available = available
+        self.opened: list[dict] = []
+        self.closed: list[dict] = []
+        self.already_closed_by_sl = False
+
+    def read_usdt_balance(self) -> dict[str, float]:
+        return {"wallet": self.wallet, "available": self.available}
+
+    def open_short_with_stop(
+        self,
+        *,
+        symbol: str,
+        notional_usdt: float,
+        ref_price: float,
+        stop_loss_pct: float,
+        client_tag: str,
+    ) -> dict:
+        fill_px = ref_price * 0.999  # 模拟 10bps 滑点
+        fill_qty = notional_usdt / fill_px
+        self.opened.append({"symbol": symbol, "notional": notional_usdt, "fill_px": fill_px})
+        return {
+            "order_id": "ord_123",
+            "fill_price": fill_px,
+            "fill_qty": fill_qty,
+            "notional_usdt": notional_usdt,
+            "sl_price": fill_px * (1.0 + stop_loss_pct),
+            "sl_algo_id": "algo_456",
+            "sl_error": "",
+        }
+
+    def close_short_market(
+        self,
+        *,
+        symbol: str,
+        qty: float,
+        sl_algo_id: str | None,
+        client_tag: str,
+        fallback_price: float,
+    ) -> dict:
+        self.closed.append({"symbol": symbol, "sl_algo_id": sl_algo_id})
+        if self.already_closed_by_sl:
+            return {"already_closed_by_sl": True, "fill_price": fallback_price, "fill_qty": qty, "order_id": ""}
+        return {"already_closed_by_sl": False, "fill_price": fallback_price, "fill_qty": qty, "order_id": "ord_999"}
+
+
+def test_live_mode_guards_and_execution(tmp_path: Path) -> None:
+    db_path = tmp_path / "test_live.sqlite3"
+    cfg = MonitorConfig(
+        mode="LIVE",
+        live_notional_usdt=100.0,
+        live_leverage=5,
+        live_min_avail_usdt=120.0,
+        max_concurrent_positions=5,
+        wecom_webhook_url="",
+    )
+    client = FakeClient()
+    exch = FakeLiveExchange(wallet=400.0, available=280.0)
+    worker = FundingMonitorWorker(cfg=cfg, client=client, db_path=db_path, live_exchange=exch)
+
+    settle_ms = 1_800_000_000_000
+    t_open = settle_ms - 50_000
+    client.tickers = [
+        # ETHUSDT 在黑名单，绝不可开仓
+        PremiumTicker("ETHUSDT", 2000.0, 2020.0, -0.0200, settle_ms, t_open),
+        PremiumTicker("ALTUSDT", 1.00, 1.02, -0.0180, settle_ms, t_open),
+    ]
+    client.books = {
+        "ETHUSDT": BookTop("ETHUSDT", 2000.0, 100, 2000.1, 100),
+        "ALTUSDT": BookTop("ALTUSDT", 1.00, 5000, 1.001, 5000),
+    }
+    client.vols = {"ETHUSDT": 99_000_000.0, "ALTUSDT": 12_000_000.0}
+
+    res = worker.run_once(now_ms=t_open)
+    assert res["open_count"] == 1
+    assert len(exch.opened) == 1
+    assert exch.opened[0]["symbol"] == "ALTUSDT"
+    assert exch.opened[0]["notional"] == 100.0
+
+    # 结后 5 分钟平仓，自动撤 algo_456 止损单
+    t_close = settle_ms + 300_000
+    client.books["ALTUSDT"] = BookTop("ALTUSDT", 0.949, 5000, 0.950, 5000)
+    client.settled_fr["ALTUSDT"] = -0.0180
+    exch.wallet = 403.0
+    worker.run_once(now_ms=t_close)
+
+    assert len(exch.closed) == 1
+    assert exch.closed[0]["sl_algo_id"] == "algo_456"
+    tr = list_all_trades(db_path)[0]
+    assert tr["mode"] == "LIVE"
+    assert tr["open_order_id"] == "ord_123"
+    assert tr["close_order_id"] == "ord_999"
+    assert tr["sl_algo_id"] == "algo_456"
+    assert abs(tr["entry_slippage_bps"] - 10.0) < 0.1
+    assert tr["status"] == "CLOSED"
+
+
+def test_live_mode_respects_min_available_balance(tmp_path: Path) -> None:
+    db_path = tmp_path / "test_live_bal.sqlite3"
+    cfg = MonitorConfig(mode="LIVE", live_notional_usdt=100.0, live_min_avail_usdt=120.0)
+    client = FakeClient()
+    exch = FakeLiveExchange(wallet=400.0, available=95.0)  # 低于 120U 留底线
+    worker = FundingMonitorWorker(cfg=cfg, client=client, db_path=db_path, live_exchange=exch)
+
+    settle_ms = 1_800_000_000_000
+    t_open = settle_ms - 50_000
+    client.tickers = [PremiumTicker("ALT2USDT", 1.00, 1.02, -0.0190, settle_ms, t_open)]
+    client.books = {"ALT2USDT": BookTop("ALT2USDT", 1.00, 5000, 1.001, 5000)}
+    client.vols = {"ALT2USDT": 15_000_000.0}
+
+    res = worker.run_once(now_ms=t_open)
+    assert res["open_count"] == 0
+    assert len(exch.opened) == 0

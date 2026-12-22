@@ -49,7 +49,7 @@ class BookTop:
 
 
 class BinancePublicClient:
-    def __init__(self, timeout: int = 12, retries: int = 5) -> None:
+    def __init__(self, timeout: tuple[float, float] = (4.0, 6.0), retries: int = 3) -> None:
         self._timeout = timeout
         self._retries = retries
         self._session = self._new_session()
@@ -57,14 +57,15 @@ class BinancePublicClient:
     @staticmethod
     def _new_session() -> requests.Session:
         sess = requests.Session()
-        # 避免跨 15s 空闲周期复用被本地代理/远端静默关闭的半开 TLS 连接
+        # 避免跨空闲周期复用被本地代理/远端静默关闭的半开 TLS 连接
         sess.headers.update({"Connection": "close"})
         return sess
 
-    def _get(self, path: str, params: dict | None = None):
+    def _get(self, path: str, params: dict | None = None, *, retries: int | None = None):
         url = f"{FAPI_BASE}{path}"
+        attempts = retries if retries is not None else self._retries
         last_exc: Exception | None = None
-        for attempt in range(self._retries):
+        for attempt in range(attempts):
             try:
                 resp = self._session.get(url, params=params, timeout=self._timeout)
                 resp.raise_for_status()
@@ -76,8 +77,8 @@ class BinancePublicClient:
                 except Exception:
                     pass
                 self._session = self._new_session()
-                if attempt + 1 < self._retries:
-                    sleep(0.6 * (attempt + 1))
+                if attempt + 1 < attempts:
+                    sleep(0.4 * (attempt + 1))
         raise MarketApiError(f"GET {path} 失败: {last_exc}") from last_exc
 
     def fetch_all_premium_index(self) -> list[PremiumTicker]:
@@ -134,8 +135,8 @@ class BinancePublicClient:
         )
 
     def fetch_vol_30m_usdt(self, symbol: str) -> float:
-        """获取最近 30 根 1m K 线成交额（USDT），用于流动性过滤。"""
-        data = self._get("/fapi/v1/klines", {"symbol": symbol, "interval": "1m", "limit": 30})
+        """获取最近 30 根 1m K 线成交额（USDT），快速失败避免阻塞主心跳。"""
+        data = self._get("/fapi/v1/klines", {"symbol": symbol, "interval": "1m", "limit": 30}, retries=2)
         return sum(float(k[7]) for k in data)
 
     def fetch_settled_funding_rate(self, symbol: str, settlement_time_ms: int) -> float | None:

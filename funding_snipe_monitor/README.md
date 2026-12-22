@@ -35,6 +35,6 @@ uv run python -m funding_snipe_monitor dashboard --port 8520
 | `FS_MIN_VOL_30M` | `5000000` | 结前 30m 成交额门槛（`500 万 U`） |
 | `FS_HOLD_SEC` | `300` | 结算后持仓时长（`5 分钟`） |
 | `FS_STOP_LOSS_PCT` | `0.05` | 盘中硬止损（`+5%`） |
-| `FS_INITIAL_EQUITY` | `1000` | 模拟盘初始本金（`1000 U`） |
-| `FS_NOTIONAL_RATIO` | `0.50` | 单笔名义仓位倍数（`0.5x` 净值） |
+| `FS_INITIAL_EQUITY` | `400` | 模拟盘初始本金（`400 U`） |
+| `FS_NOTIONAL_RATIO` | `2.50` | 单笔名义仓位倍数（`2.5x` 净值，起始 `1000 U`） |
 | `FS_DASHBOARD_PORT` | `8520` | 本地面板端口 |

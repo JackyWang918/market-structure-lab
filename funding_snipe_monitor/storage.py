@@ -83,6 +83,18 @@ def open_db(path: Path = DB_PATH) -> sqlite3.Connection:
         );
         """
     )
+    # 兼容老库平滑迁移实盘字段
+    existing_cols = {str(r["name"]) for r in db.execute("PRAGMA table_info(paper_trades)").fetchall()}
+    migrations = [
+        ("mode", "TEXT NOT NULL DEFAULT 'DRY_RUN'"),
+        ("open_order_id", "TEXT"),
+        ("sl_algo_id", "TEXT"),
+        ("close_order_id", "TEXT"),
+        ("entry_slippage_bps", "REAL"),
+    ]
+    for col, col_def in migrations:
+        if col not in existing_cols:
+            db.execute(f"ALTER TABLE paper_trades ADD COLUMN {col} {col_def}")
     return db
 
 

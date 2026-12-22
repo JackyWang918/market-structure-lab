@@ -17,15 +17,22 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="极端资金费率监听与模拟成交监控系统")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("run", help="持续运行后台全市场监听与模拟成交守护进程")
-    sub.add_parser("once", help="执行单次全市场扫描并打印结果")
-    sub.add_parser("status", help="查看当前守护状态与模拟净值")
+    run_p = sub.add_parser("run", help="持续运行后台全市场监听与模拟/实盘守护进程")
+    mode_grp = run_p.add_mutually_exclusive_group()
+    mode_grp.add_argument("--dry-run", action="store_true", help="模拟盘模式（默认）")
+    mode_grp.add_argument("--live", action="store_true", help="实盘模式（逐仓5x固定小额）")
+
+    once_p = sub.add_parser("once", help="执行单次全市场扫描并打印结果")
+    once_p.add_argument("--live", action="store_true", help="使用实盘配置")
+
+    sub.add_parser("status", help="查看当前守护状态与净值")
 
     dash = sub.add_parser("dashboard", help="启动本地 Streamlit 监控面板")
     dash.add_argument("--port", type=int, default=None, help="监听端口（默认 8520）")
 
     args = parser.parse_args()
-    cfg = load_config()
+    mode_override = "LIVE" if getattr(args, "live", False) else ("DRY_RUN" if getattr(args, "dry_run", False) else None)
+    cfg = load_config(mode_override=mode_override)
 
     if args.cmd == "run":
         FundingMonitorWorker(cfg=cfg).run_forever()
