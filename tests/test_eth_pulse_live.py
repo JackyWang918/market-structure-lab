@@ -910,6 +910,58 @@ def test_evaluate_hour_dvol_gate_blocks_open_but_keeps_exit():
     assert dec_exit.exit_note is not None
 
 
+def test_signed_get_retries_on_timeout_and_post_does_not(monkeypatch):
+    import pytest
+    import requests
+    import eth_pulse_live.exchange as ex_mod
+
+    client = ex_mod.BinanceFuturesClient("k", "s")
+    time_calls = {"n": 0}
+
+    def fake_server_time():
+        time_calls["n"] += 1
+        return 1_700_000_000_000 + time_calls["n"] * 1000, datetime.now(UTC)
+
+    monkeypatch.setattr(ex_mod, "read_server_time", fake_server_time)
+    monkeypatch.setattr(ex_mod.time, "sleep", lambda _s: None)
+
+    class _FakeResp:
+        def __init__(self, status_code=200, payload=None):
+            self.status_code = status_code
+            self._payload = payload if payload is not None else []
+            self.text = str(self._payload)
+
+        def json(self):
+            return self._payload
+
+    # 1) GET: first call times out, second succeeds -> should retry & refresh timestamp
+    get_calls = {"n": 0}
+
+    def fake_get(url, headers=None, timeout=None):
+        get_calls["n"] += 1
+        if get_calls["n"] == 1:
+            raise requests.ReadTimeout("read timeout=12")
+        return _FakeResp(200, [{"symbol": "ETHUSDT", "positionAmt": "0"}])
+
+    monkeypatch.setattr(ex_mod._SESSION, "get", fake_get)
+    rows = client._signed("/fapi/v3/positionRisk", symbol="ETHUSDT")
+    assert get_calls["n"] == 2
+    assert time_calls["n"] == 2
+    assert isinstance(rows, list) and len(rows) == 1
+
+    # 2) POST: must NOT retry on timeout (prevent duplicate orders)
+    post_calls = {"n": 0}
+
+    def fake_post(url, data=None, headers=None, timeout=None):
+        post_calls["n"] += 1
+        raise requests.ReadTimeout("read timeout=12")
+
+    monkeypatch.setattr(ex_mod._SESSION, "post", fake_post)
+    with pytest.raises(ex_mod.ExchangeApiError, match="币安签名请求连接失败"):
+        client._signed("/fapi/v1/order", method="POST", symbol="ETHUSDT")
+    assert post_calls["n"] == 1
+
+
 
 
 

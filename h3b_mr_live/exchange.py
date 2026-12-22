@@ -54,21 +54,36 @@ class BinanceFuturesClient:
     def _signed(self, path: str, method: str = "GET", **params: str | int) -> dict | list:
         if not self.api_key or not self.api_secret:
             raise ExchangeApiError("未配置 BINANCE_API_KEY / BINANCE_API_SECRET")
-        payload = {k: str(v) for k, v in params.items() if v is not None}
-        payload["timestamp"] = str(int(time.time() * 1000))
-        payload["recvWindow"] = "5000"
-        qs = urlencode(payload)
-        sig = hmac.new(self.api_secret.encode("utf-8"), qs.encode("utf-8"), hashlib.sha256).hexdigest()
-        url = f"{self.base_url}{path}?{qs}&signature={sig}"
-        try:
-            resp = self.session.request(method, url, timeout=REQUEST_TIMEOUT)
-            data = resp.json()
-        except requests.RequestException as exc:
-            raise ExchangeApiError(f"{method} {path} 网络异常: {exc}") from exc
-        if resp.status_code >= 400 or (isinstance(data, dict) and data.get("code", 0) < 0):
-            code = data.get("code") if isinstance(data, dict) else resp.status_code
-            raise ExchangeApiError(f"{method} {path} 错误({code}): {data}", code=code)
-        return data
+        method_upper = method.upper()
+        # 仅对幂等只读 GET 请求启用超时/瞬时 5xx 重试；POST/DELETE 下单撤单不盲目重试
+        attempts = 3 if method_upper == "GET" else 1
+        last_exc: Exception | None = None
+
+        for attempt in range(attempts):
+            payload = {k: str(v) for k, v in params.items() if v is not None}
+            payload["timestamp"] = str(int(time.time() * 1000))
+            payload["recvWindow"] = "5000"
+            qs = urlencode(payload)
+            sig = hmac.new(self.api_secret.encode("utf-8"), qs.encode("utf-8"), hashlib.sha256).hexdigest()
+            url = f"{self.base_url}{path}?{qs}&signature={sig}"
+            try:
+                resp = self.session.request(method_upper, url, timeout=REQUEST_TIMEOUT)
+                if resp.status_code >= 500 and method_upper == "GET" and attempt < attempts - 1:
+                    time.sleep(1.0 * (attempt + 1))
+                    continue
+                data = resp.json()
+            except (requests.RequestException, ValueError) as exc:
+                last_exc = exc
+                if attempt < attempts - 1:
+                    self.session.close()
+                    time.sleep(1.0 * (attempt + 1))
+                    continue
+                raise ExchangeApiError(f"{method_upper} {path} 网络异常: {exc}") from exc
+            if resp.status_code >= 400 or (isinstance(data, dict) and data.get("code", 0) < 0):
+                code = data.get("code") if isinstance(data, dict) else resp.status_code
+                raise ExchangeApiError(f"{method_upper} {path} 错误({code}): {data}", code=code)
+            return data
+        raise ExchangeApiError(f"{method_upper} {path} 网络异常: {last_exc}")
 
     # --- 公开行情 ---
 

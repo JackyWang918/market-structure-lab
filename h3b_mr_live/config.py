@@ -43,7 +43,7 @@ DEFAULT_MAX_NOTIONAL_USD = 400.0
 DEFAULT_MAX_SLOTS = 2           # 最多同时持有 2 个币种
 
 # 调度与网络参数
-CLOSE_DELAY = timedelta(seconds=15)   # 4h 收盘后延迟 15s 确保 K 线落定
+CLOSE_DELAY = timedelta(seconds=25)   # 4h 收盘后延迟 25s（与 eth_pulse_live 的 +12s 错峰并避开整点瞬时拥堵）
 POLL_INTERVAL_SECONDS = 60            # 每 60s 轻量对账（查止盈/止损成交与 72h 超时）
 LOOKBACK_4H_BARS = 180                # 30 天 4h K 线，确保 EMA60 充分收敛
 REQUEST_TIMEOUT = 12

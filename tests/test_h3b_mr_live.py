@@ -129,3 +129,43 @@ def test_engine_max_slots_priority_and_dry_run_lifecycle(tmp_path: Path) -> None
     stats = storage.summary_stats()
     assert stats["closed_count"] == 2
     assert stats["win_rate"] == 0.5
+
+
+def test_h3b_signed_get_retries_and_close_delay_staggered(monkeypatch) -> None:
+    from datetime import timedelta
+    import pytest
+    import requests
+    from h3b_mr_live.config import CLOSE_DELAY
+    import h3b_mr_live.exchange as h3b_ex
+
+    assert CLOSE_DELAY == timedelta(seconds=25)
+
+    client = h3b_ex.BinanceFuturesClient("k", "s")
+    monkeypatch.setattr(h3b_ex.time, "sleep", lambda _s: None)
+
+    class _FakeResp:
+        def __init__(self, status_code: int = 200, payload=None) -> None:
+            self.status_code = status_code
+            self._payload = payload if payload is not None else []
+
+        def json(self):
+            return self._payload
+
+    calls = {"GET": 0, "POST": 0}
+
+    def fake_request(method, url, timeout=None):
+        calls[method] += 1
+        if method == "GET" and calls["GET"] == 1:
+            raise requests.ReadTimeout("read timeout=12")
+        if method == "POST":
+            raise requests.ReadTimeout("read timeout=12")
+        return _FakeResp(200, [{"symbol": "BTCUSDT", "positionAmt": "0"}])
+
+    monkeypatch.setattr(client.session, "request", fake_request)
+    res = client._signed("/fapi/v3/positionRisk", "GET", symbol="BTCUSDT")
+    assert calls["GET"] == 2
+    assert isinstance(res, list) and len(res) == 1
+
+    with pytest.raises(h3b_ex.ExchangeApiError, match="网络异常"):
+        client._signed("/fapi/v1/order", "POST", symbol="BTCUSDT")
+    assert calls["POST"] == 1

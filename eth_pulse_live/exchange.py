@@ -142,43 +142,57 @@ class BinanceFuturesClient:
     def _signed(self, path: str, *, method: str = "GET", **params) -> dict | list:
         if not self.configured:
             raise ExchangeApiError("未配置 BINANCE_API_KEY / BINANCE_API_SECRET。")
-        server_ms, _ = read_server_time()
-        query = urlencode({**params, "timestamp": server_ms, "recvWindow": 5000})
-        sig = hmac.digest(self.api_secret.encode(), query.encode(), "sha256").hex()
-        payload = f"{query}&signature={sig}"
+        method_upper = method.upper()
+        # 仅对幂等只读 GET 请求启用超时/瞬时 5xx 重试；POST/DELETE 下单撤单不盲目重试
+        attempts = 3 if method_upper == "GET" else 1
         url = f"{BINANCE_URL}{path}"
         headers = {"X-MBX-APIKEY": self.api_key}
-        try:
-            if method == "POST":
-                resp = _SESSION.post(
-                    url,
-                    data=payload.encode(),
-                    headers={**headers, "Content-Type": "application/x-www-form-urlencoded"},
-                    timeout=REQUEST_TIMEOUT,
-                )
-            elif method == "DELETE":
-                resp = _SESSION.delete(f"{url}?{payload}", headers=headers, timeout=REQUEST_TIMEOUT)
-            else:
-                resp = _SESSION.get(f"{url}?{payload}", headers=headers, timeout=REQUEST_TIMEOUT)
-            if resp.status_code >= 400:
-                code = None
-                msg = resp.text[:200]
-                try:
-                    err = resp.json()
-                    code = err.get("code")
-                    msg = str(err.get("msg", msg))
-                except ValueError:
-                    pass
-                raise ExchangeApiError(
-                    f"币安签名接口失败 HTTP {resp.status_code} (code={code}): {msg}",
-                    http_status=resp.status_code,
-                    code=code if isinstance(code, int) else None,
-                )
-            return resp.json()
-        except ExchangeApiError:
-            raise
-        except (requests.RequestException, ValueError) as exc:
-            raise ExchangeApiError(f"币安签名请求连接失败: {exc}") from None
+        last_exc: Exception | None = None
+
+        for attempt in range(attempts):
+            server_ms, _ = read_server_time()
+            query = urlencode({**params, "timestamp": server_ms, "recvWindow": 5000})
+            sig = hmac.digest(self.api_secret.encode(), query.encode(), "sha256").hex()
+            payload = f"{query}&signature={sig}"
+            try:
+                if method_upper == "POST":
+                    resp = _SESSION.post(
+                        url,
+                        data=payload.encode(),
+                        headers={**headers, "Content-Type": "application/x-www-form-urlencoded"},
+                        timeout=REQUEST_TIMEOUT,
+                    )
+                elif method_upper == "DELETE":
+                    resp = _SESSION.delete(f"{url}?{payload}", headers=headers, timeout=REQUEST_TIMEOUT)
+                else:
+                    resp = _SESSION.get(f"{url}?{payload}", headers=headers, timeout=REQUEST_TIMEOUT)
+                if resp.status_code >= 400:
+                    code = None
+                    msg = resp.text[:200]
+                    try:
+                        err = resp.json()
+                        code = err.get("code")
+                        msg = str(err.get("msg", msg))
+                    except ValueError:
+                        pass
+                    if method_upper == "GET" and resp.status_code >= 500 and attempt < attempts - 1:
+                        time.sleep(1.0 * (attempt + 1))
+                        continue
+                    raise ExchangeApiError(
+                        f"币安签名接口失败 HTTP {resp.status_code} (code={code}): {msg}",
+                        http_status=resp.status_code,
+                        code=code if isinstance(code, int) else None,
+                    )
+                return resp.json()
+            except ExchangeApiError:
+                raise
+            except (requests.RequestException, ValueError) as exc:
+                last_exc = exc
+                if attempt < attempts - 1:
+                    _SESSION.close()
+                    time.sleep(1.0 * (attempt + 1))
+                    continue
+        raise ExchangeApiError(f"币安签名请求连接失败: {last_exc}") from None
 
     def read_usdt_balance(self) -> dict:
         rows = self._signed("/fapi/v3/balance")
