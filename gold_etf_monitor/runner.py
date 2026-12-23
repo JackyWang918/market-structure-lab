@@ -15,6 +15,7 @@ from .market_data import fetch_daily_bars, fetch_etf_quote, fetch_intl_gold_quot
 from .news import fetch_latest_news
 from .notify import format_briefing_message, send_wecom_text
 from .storage import GoldStorage
+from .timing import evaluate_gold_timing, fetch_overnight_gold_volatility
 
 LOGGER = logging.getLogger(__name__)
 
@@ -84,15 +85,21 @@ def run_once(
 
     historical_bars = fetch_daily_bars(
         cfg.symbol,
-        limit=max(cfg.lookback_days + 15, 40),
+        limit=max(cfg.lookback_days + 15, 80),
         timeout=cfg.request_timeout_sec,
     )
     kline_count = storage.upsert_kline_bars(historical_bars, quote=quote)
+    merged_bars = storage.load_kline_bars() or historical_bars
     position = analyze_price_position(
-        historical_bars,
+        merged_bars,
         quote,
         lookback_days=cfg.lookback_days,
     )
+    vol_snapshot = fetch_overnight_gold_volatility(
+        quote.trade_date,
+        timeout=cfg.request_timeout_sec,
+    )
+    timing = evaluate_gold_timing(merged_bars, quote, vol_snapshot)
     intl_quotes = fetch_intl_gold_quotes(timeout=cfg.request_timeout_sec)
     news_items = fetch_latest_news(
         now_bj=now,
@@ -115,6 +122,7 @@ def run_once(
         position=position,
         intl_quotes=intl_quotes,
         ai_analysis=ai_analysis,
+        timing=timing,
         now_bj=now,
     )
 
@@ -144,6 +152,7 @@ def run_once(
         "kline_total_days": kline_count,
         "quote": quote.to_dict(),
         "position": position.to_dict(),
+        "timing": timing.to_dict(),
         "intl_gold": [iq.to_dict() for iq in intl_quotes],
         "news_count": len(news_items),
         "raw_news": [item.to_dict() for item in news_items],

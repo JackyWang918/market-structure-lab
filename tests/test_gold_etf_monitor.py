@@ -23,6 +23,11 @@ from gold_etf_monitor.market_data import (
 from gold_etf_monitor.notify import format_briefing_message
 from gold_etf_monitor.runner import compute_next_trigger, infer_slot, run_once
 from gold_etf_monitor.storage import GoldStorage
+from gold_etf_monitor.timing import (
+    GoldVolatilitySnapshot,
+    compute_overnight_volatility_snapshot,
+    evaluate_gold_timing,
+)
 
 
 SAMPLE_TENCENT_RT = (
@@ -224,6 +229,19 @@ def test_run_once_holiday_skip_and_archive(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr("gold_etf_monitor.runner.fetch_daily_bars", lambda *a, **kw: _sample_bars(22))
     monkeypatch.setattr("gold_etf_monitor.runner.fetch_intl_gold_quotes", lambda *a, **kw: [])
     monkeypatch.setattr("gold_etf_monitor.runner.fetch_latest_news", lambda *a, **kw: [])
+    monkeypatch.setattr(
+        "gold_etf_monitor.runner.fetch_overnight_gold_volatility",
+        lambda *a, **kw: GoldVolatilitySnapshot(
+            status="ok",
+            as_of_date="2026-12-18",
+            gvz=24.5,
+            gvz_pct_60d=0.55,
+            rv7=19.2,
+            spread_gvz_rv7=5.3,
+            is_high_vol=False,
+            is_iv_inverted=False,
+        ),
+    )
 
     # 非交易日（行情日期 12-21 与当前 12-22 不一致）自动跳过
     res_holiday = run_once(
@@ -246,3 +264,87 @@ def test_run_once_holiday_skip_and_archive(tmp_path: Path, monkeypatch: pytest.M
     record = json.loads(lines[0])
     assert record["trade_date"] == "2026-12-21"
     assert record["dry_run"] is True
+    assert "timing" in record
+
+
+def _long_bars(count: int = 65, base: float = 7.0, step: float = 0.01) -> list[DailyBar]:
+    from datetime import date, timedelta
+
+    start = date(2026, 8, 1)
+    bars: list[DailyBar] = []
+    for i in range(count):
+        d = (start + timedelta(days=i)).isoformat()
+        px = round(base + i * step, 3)
+        bars.append(DailyBar(date=d, open=px, high=px + 0.02, low=px - 0.02, close=px, volume=1000.0, source="tencent"))
+    return bars
+
+
+def test_overnight_volatility_and_timing_tiers() -> None:
+    from datetime import date, timedelta
+
+    start = date(2026, 9, 1)
+    gld_closes: dict[str, float] = {}
+    gvz_closes: dict[str, float] = {}
+    for i in range(70):
+        d = (start + timedelta(days=i)).isoformat()
+        gld_closes[d] = 300.0 + (i % 5) * 0.5
+        gvz_closes[d] = 18.0 + (i % 10) * 0.5
+    # 最新美股日故意设成 A 股当日，确认严格过滤 < as_of_trade_date（零未来函数）
+    today = (start + timedelta(days=69)).isoformat()
+    prev_day = (start + timedelta(days=68)).isoformat()
+    gvz_closes[today] = 99.0
+
+    vol = compute_overnight_volatility_snapshot(gld_closes, gvz_closes, as_of_trade_date=today)
+    assert vol.status == "ok"
+    assert vol.as_of_date == prev_day
+    assert vol.gvz is not None and vol.gvz < 50.0
+
+    bars = _long_bars(65, base=7.0, step=0.01)
+    # 1) 低于 MA60 -> 0% 空仓
+    q_low = EtfQuote(
+        symbol="sh518880", name="黄金ETF华安", price=6.800, prev_close=6.900, open=6.850,
+        high=6.900, low=6.780, change=-0.100, change_pct=-1.45, volume=1000,
+        trade_date="2026-12-21", quote_time="14:45:00", source="tencent",
+    )
+    sig_flat = evaluate_gold_timing(bars, q_low, vol)
+    assert sig_flat.target_position_pct == 0
+    assert sig_flat.above_ma60 is False
+
+    # 2) 高于 MA60 + 波动健康 -> 100% 满仓
+    q_high = EtfQuote(
+        symbol="sh518880", name="黄金ETF华安", price=7.900, prev_close=7.850, open=7.860,
+        high=7.920, low=7.850, change=0.050, change_pct=0.64, volume=1000,
+        trade_date="2026-12-21", quote_time="14:45:00", source="tencent",
+    )
+    vol_ok = GoldVolatilitySnapshot(
+        status="ok", as_of_date="2026-12-18", gvz=22.0, gvz_pct_60d=0.50,
+        rv7=18.0, spread_gvz_rv7=4.0, is_high_vol=False, is_iv_inverted=False,
+    )
+    sig_full = evaluate_gold_timing(bars, q_high, vol_ok)
+    assert sig_full.target_position_pct == 100
+
+    # 3) 高于 MA60 + IV 倒挂 -> 50% 半仓
+    vol_inv = GoldVolatilitySnapshot(
+        status="ok", as_of_date="2026-12-18", gvz=22.0, gvz_pct_60d=0.60,
+        rv7=28.0, spread_gvz_rv7=-6.0, is_high_vol=False, is_iv_inverted=True,
+    )
+    sig_half = evaluate_gold_timing(bars, q_high, vol_inv)
+    assert sig_half.target_position_pct == 50
+    assert "IV 倒挂" in sig_half.reason
+
+    # 4) 高于 MA60 + GVZ 缺失 -> 保守降级 50% 半仓
+    vol_na = GoldVolatilitySnapshot(
+        status="unavailable", as_of_date=None, gvz=None, gvz_pct_60d=None,
+        rv7=None, spread_gvz_rv7=None, is_high_vol=None, is_iv_inverted=None, error="timeout",
+    )
+    sig_fallback = evaluate_gold_timing(bars, q_high, vol_na)
+    assert sig_fallback.target_position_pct == 50
+
+    # 5) 简报排版包含择时板块
+    pos = analyze_price_position(bars, q_high, lookback_days=20)
+    ai = NewsAiAnalysis(status="disabled", model="deepseek-chat", sentiment="中性", summary="测试", key_points=[])
+    msg = format_briefing_message(
+        slot_label="尾盘前简报", quote=q_high, position=pos, intl_quotes=[], ai_analysis=ai, timing=sig_full,
+    )
+    assert "择时信号（MA60 + 隔夜 GVZ 双排雷）" in msg
+    assert "建议目标仓位：100%" in msg

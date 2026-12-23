@@ -11,6 +11,7 @@ from .ai_analyst import NewsAiAnalysis
 from .analytics import PricePositionAnalysis
 from .config import BJ_TZ
 from .market_data import EtfQuote, IntlGoldQuote
+from .timing import GoldTimingSignal
 
 LOGGER = logging.getLogger(__name__)
 
@@ -22,6 +23,7 @@ def format_briefing_message(
     position: PricePositionAnalysis,
     intl_quotes: list[IntlGoldQuote],
     ai_analysis: NewsAiAnalysis,
+    timing: GoldTimingSignal | None = None,
     now_bj: datetime | None = None,
 ) -> str:
     now = (now_bj or datetime.now(BJ_TZ)).astimezone(BJ_TZ)
@@ -57,14 +59,36 @@ def format_briefing_message(
         f"参考提示：{position.zone_hint}",
     ]
 
+    section_idx = 2
+    if timing is not None:
+        lines.append("")
+        lines.append(f"{'二'}、择时信号（MA60 + 隔夜 GVZ 双排雷）")
+        pos_text = f"{timing.target_position_pct}%" if timing.target_position_pct is not None else "暂无"
+        lines.append(f"建议目标仓位：{pos_text}（{timing.regime_label}）")
+        if timing.ma60 is not None and timing.bias_ma60_pct is not None:
+            rel = "高于" if timing.above_ma60 else "低于/等于"
+            lines.append(f"趋势锚 MA60：{timing.ma60:.3f}（现价{rel} MA60 {timing.bias_ma60_pct:+.2f}%）")
+        if timing.vol.status == "ok" and timing.vol.gvz is not None and timing.vol.gvz_pct_60d is not None and timing.vol.rv7 is not None:
+            spread = timing.vol.spread_gvz_rv7 or 0.0
+            lines.append(
+                f"隔夜波动率（{timing.vol.as_of_date}）：GVZ {timing.vol.gvz:.2f}"
+                f"（60日 P{timing.vol.gvz_pct_60d * 100:.0f}）｜GLD RV7 {timing.vol.rv7:.2f}（差值 {spread:+.2f}）"
+            )
+        else:
+            lines.append(f"隔夜波动率：暂不可用（{timing.vol.error or '数据源异常'}）")
+        lines.append(f"判定依据：{timing.reason}")
+        section_idx = 3
+
+    cn_nums = {2: "二", 3: "三", 4: "四"}
     if intl_quotes:
         lines.append("")
-        lines.append("二、国际金价参考")
+        lines.append(f"{cn_nums[section_idx]}、国际金价参考")
         for iq in intl_quotes:
             lines.append(f"- {iq.name}：{iq.price:.2f}（{iq.change_pct:+.2f}%）")
+        section_idx += 1
 
     lines.append("")
-    lines.append(f"三、AI 消息面解读（{ai_analysis.sentiment}）")
+    lines.append(f"{cn_nums[section_idx]}、AI 消息面解读（{ai_analysis.sentiment}）")
     lines.append(ai_analysis.summary)
     if ai_analysis.key_points:
         for point in ai_analysis.key_points:
