@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import json
 from pathlib import Path
 import sqlite3
 
@@ -97,6 +98,15 @@ class Storage:
                 )
                 """
             )
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS kv_state (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
 
     def list_open_positions(self) -> list[ManagedPosition]:
         with closing(self._connect()) as db:
@@ -180,17 +190,34 @@ class Storage:
             ).fetchone()
         return row is not None
 
+    def set_kv(self, key: str, value: dict | list) -> None:
+        with closing(self._connect()) as db, db:
+            db.execute(
+                """
+                INSERT OR REPLACE INTO kv_state (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                """,
+                (key, json.dumps(value, ensure_ascii=False), datetime.now(UTC).isoformat()),
+            )
+
+    def get_kv(self, key: str) -> dict | list | None:
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT value_json FROM kv_state WHERE key = ?", (key,)).fetchone()
+        return json.loads(row["value_json"]) if row else None
+
     def summary_stats(self) -> dict:
         with closing(self._connect()) as db:
             open_rows = db.execute("SELECT * FROM open_positions ORDER BY opened_at_ms").fetchall()
             closed_rows = db.execute("SELECT pnl_usd FROM closed_trades").fetchall()
             last_eval = db.execute(
                 "SELECT bar_close_ms, symbol, z_score, action, note, created_at "
-                "FROM eval_logs ORDER BY id DESC LIMIT 6"
+                "FROM eval_logs ORDER BY id DESC LIMIT 15"
             ).fetchall()
+            pool_row = db.execute("SELECT value_json FROM kv_state WHERE key = 'active_pool'").fetchone()
         pnls = [float(r["pnl_usd"]) for r in closed_rows]
         wins = sum(1 for x in pnls if x > 0)
         return {
+            "active_pool": json.loads(pool_row["value_json"]) if pool_row else None,
             "open_positions": [dict(r) for r in open_rows],
             "closed_count": len(pnls),
             "win_rate": (wins / len(pnls)) if pnls else 0.0,

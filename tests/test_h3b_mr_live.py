@@ -169,3 +169,91 @@ def test_h3b_signed_get_retries_and_close_delay_staggered(monkeypatch) -> None:
     with pytest.raises(h3b_ex.ExchangeApiError, match="网络异常"):
         client._signed("/fapi/v1/order", "POST", symbol="BTCUSDT")
     assert calls["POST"] == 1
+
+
+def test_engine_z_priority_and_max_per_side(tmp_path: Path) -> None:
+    # 3 simultaneous LONG signals with different |Z| (ZEC deepest > SOL > BTC) + 1 SHORT signal (DOGE)
+    # With max_slots=6 and max_per_side=2: ZEC & SOL open LONG, BTC is SKIP_MAX_PER_SIDE, DOGE opens SHORT!
+    base_up = [100.0 + i * 0.5 for i in range(80)] + [140.0 + (i % 2) * 1.0 for i in range(19)]
+    bars_btc = _make_bars(base_up + [138.0], spread=0.012)   # mild dip -> smaller |Z| (~2.5)
+    bars_sol = _make_bars(base_up + [136.0], spread=0.012)   # deeper dip -> medium |Z| (~3.4)
+    bars_zec = _make_bars(base_up + [133.5], spread=0.012)   # deepest dip -> largest |Z| (~3.9)
+
+    base_dn = [200.0 - i * 1.0 for i in range(80)] + [120.0] * 19
+    bars_doge = _make_bars(base_dn + [130.0], spread=0.015)  # SHORT signal
+
+    client = _FakeClient(
+        {"BTCUSDT": bars_btc, "SOLUSDT": bars_sol, "ZECUSDT": bars_zec, "DOGEUSDT": bars_doge},
+        {"BTCUSDT": 135.5, "SOLUSDT": 134.5, "ZECUSDT": 133.0, "DOGEUSDT": 130.0},
+    )
+    storage = Storage(tmp_path / "test_z_side.sqlite3")
+    cfg = RuntimeConfig(
+        mode="DRY_RUN",
+        symbols=("BTCUSDT", "SOLUSDT", "ZECUSDT", "DOGEUSDT"),
+        risk_usd=15.0,
+        max_notional_usd=600.0,
+        max_slots=6,
+        max_per_side=2,
+    )
+    engine = H3bEngine(cfg, storage=storage, client=client)
+
+    res = engine.evaluate_once()
+    actions = {r["symbol"]: r["action"] for r in res}
+    assert actions["ZECUSDT"] == "DRY_OPEN_LONG"
+    assert actions["SOLUSDT"] == "DRY_OPEN_LONG"
+    assert actions["BTCUSDT"] == "SKIP_MAX_PER_SIDE"
+    assert actions["DOGEUSDT"] == "DRY_OPEN_SHORT"
+    assert len(storage.list_open_positions()) == 3
+
+
+def test_dynamic_pool_refresh_cache_and_fallback(tmp_path: Path) -> None:
+    prices = [100.0 + i * 0.5 for i in range(80)] + [140.0] * 20  # no signal
+    bars = _make_bars(prices, spread=0.01)
+
+    class _DynClient(_FakeClient):
+        def __init__(self) -> None:
+            super().__init__(
+                {"BTCUSDT": bars, "SOLUSDT": bars, "SUIUSDT": bars},
+                {"BTCUSDT": 140.0, "SOLUSDT": 140.0, "SUIUSDT": 140.0},
+            )
+            self.fetch_calls = 0
+            self.should_fail = False
+
+        def fetch_dynamic_top_symbols(self, *, top_n, min_daily_vol_usd, min_listing_days, exclude_symbols):
+            self.fetch_calls += 1
+            if self.should_fail:
+                raise RuntimeError("api down")
+            return [("BTCUSDT", 5e9), ("SOLUSDT", 2e9), ("SUIUSDT", 3e8)][:top_n]
+
+    storage = Storage(tmp_path / "test_dyn.sqlite3")
+    client = _DynClient()
+    cfg = RuntimeConfig(
+        mode="DRY_RUN",
+        symbols=("BTCUSDT",),
+        dynamic_top_n=3,
+        min_daily_vol_usd=100_000_000.0,
+        max_slots=6,
+        max_per_side=3,
+    )
+    engine = H3bEngine(cfg, storage=storage, client=client)
+
+    syms = engine.resolve_active_symbols()
+    assert syms == ("BTCUSDT", "SOLUSDT", "SUIUSDT")
+    assert client.fetch_calls == 1
+
+    # Second call uses in-memory cache
+    assert engine.resolve_active_symbols() == ("BTCUSDT", "SOLUSDT", "SUIUSDT")
+    assert client.fetch_calls == 1
+
+    # Fresh engine instance reuses SQLite persisted active_pool within TTL
+    engine2 = H3bEngine(cfg, storage=storage, client=client)
+    assert engine2.resolve_active_symbols() == ("BTCUSDT", "SOLUSDT", "SUIUSDT")
+    assert client.fetch_calls == 1
+
+    stats = storage.summary_stats()
+    assert stats["active_pool"]["symbols"] == ["BTCUSDT", "SOLUSDT", "SUIUSDT"]
+
+    # Forced refresh failure gracefully keeps previous pool
+    client.should_fail = True
+    assert engine2.resolve_active_symbols(force_refresh=True) == ("BTCUSDT", "SOLUSDT", "SUIUSDT")
+    assert client.fetch_calls == 2

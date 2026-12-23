@@ -113,6 +113,59 @@ class BinanceFuturesClient:
         data = self._public_get("/fapi/v1/ticker/price", symbol=symbol)
         return float(data["price"])
 
+    def fetch_dynamic_top_symbols(
+        self,
+        *,
+        top_n: int,
+        min_daily_vol_usd: float,
+        min_listing_days: int,
+        exclude_symbols: tuple[str, ...],
+    ) -> list[tuple[str, float]]:
+        """拉取滚动 30d 日均成交额 Top N 高流动性 USDT 永续合约，返回 [(symbol, avg_daily_vol_usd), ...]。"""
+        now_ms = int(time.time() * 1000)
+        min_onboard_ms = now_ms - min_listing_days * 86_400_000
+        excl = set(exclude_symbols)
+
+        info = self._public_get("/fapi/v1/exchangeInfo")
+        eligible: set[str] = set()
+        for item in info.get("symbols", []):
+            sym = item.get("symbol", "")
+            if (
+                item.get("contractType") == "PERPETUAL"
+                and item.get("quoteAsset") == "USDT"
+                and item.get("status") == "TRADING"
+                and sym.isascii()
+                and sym not in excl
+                and int(item.get("onboardDate", now_ms)) <= min_onboard_ms
+            ):
+                eligible.add(sym)
+
+        tickers = self._public_get("/fapi/v1/ticker/24hr")
+        vol24: list[tuple[str, float]] = []
+        for t in tickers:
+            sym = t.get("symbol", "")
+            if sym in eligible:
+                vol24.append((sym, float(t.get("quoteVolume", 0.0))))
+        vol24.sort(key=lambda x: x[1], reverse=True)
+
+        # 取 24h 成交额前 max(36, top_n * 3) 个候选，再按精确过去 30 天已收盘日线成交额均值排序
+        candidates = [sym for sym, _ in vol24[: max(36, top_n * 3)]]
+        scored: list[tuple[str, float]] = []
+        for sym in candidates:
+            try:
+                raw = self._public_get("/fapi/v1/klines", symbol=sym, interval="1d", limit=31)
+            except ExchangeApiError:
+                continue
+            closed = [row for row in raw if int(row[6]) < now_ms][-30:]
+            if len(closed) < min(25, min_listing_days):
+                continue
+            avg_daily_qv = sum(float(row[7]) for row in closed) / len(closed)
+            if avg_daily_qv >= min_daily_vol_usd:
+                scored.append((sym, avg_daily_qv))
+
+        scored.sort(key=lambda x: x[1], reverse=True)
+        return scored[:top_n]
+
     def get_symbol_filter(self, symbol: str) -> SymbolFilter:
         if symbol in self._filters_cache:
             return self._filters_cache[symbol]
