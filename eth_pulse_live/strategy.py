@@ -137,9 +137,9 @@ def compute_partial_tp_price(side: str, entry_price: float, tp_pct: float | None
 def compute_partial_tp_quantity(
     quantity: Decimal,
     fraction: float = 0.5,
-    min_quantity: Decimal = Decimal("0.5"),
+    min_quantity: Decimal = Decimal("0.8"),
 ) -> Decimal | None:
-    """仅对不小于 min_quantity 的普通仓（如 0.6 ETH）计算分批止盈数量（步长 0.001 ETH）。"""
+    """仅对不小于 min_quantity 的普通仓（如 1.0 ETH）计算分批止盈数量（步长 0.001 ETH）。"""
     if quantity < min_quantity or fraction <= 0 or fraction >= 1:
         return None
     tp_qty = (quantity * Decimal(str(fraction))).quantize(Decimal("0.001"))
@@ -257,7 +257,7 @@ def find_pulse_pullback_entry(
     candles_1m_prev_hour: list[dict] | None,
     daily_dir: Direction | None,
 ) -> tuple[Setup | None, str | None]:
-    """COMBO_B2 多头趋势腿：上一根 1h 收阳且含向上 1m 脉冲(≥0.5%) + 本根 1h 回踩守中位 + 日线非跌 -> 0.6 ETH。"""
+    """COMBO_B2 多头趋势腿：上一根 1h 收阳且含向上 1m 脉冲(≥0.5%) + 本根 1h 回踩守中位 + 日线非跌 -> 1.0 ETH。"""
     if not candles_1m_prev_hour or not needs_prev_hour_1m_check(candles_1h):
         return None, None
 
@@ -364,7 +364,7 @@ def evaluate_hour(
                 vol_gate=vol_gate,
             )
 
-        # 检查是否同时触发合规反向信号 -> 反手一律降为轻仓 0.2 ETH
+        # 检查是否同时触发合规反向信号 -> 反手一律降为轻仓 0.5 ETH
         if filtered_signal is not None:
             sig_side = "LONG" if filtered_signal.position == Position.LONG else "SHORT"
             if sig_side != active_position.side:
