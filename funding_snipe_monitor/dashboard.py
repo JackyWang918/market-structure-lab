@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 import sys
@@ -17,6 +18,9 @@ if str(PROJECT_ROOT) not in sys.path:
 import plotly.graph_objects as go
 import streamlit as st
 
+from cs_mom_live.config import load_config as load_cs_mom_config
+from cs_mom_live.storage import get_realized_summary as cs_mom_realized_summary, load_open_legs, open_db as open_cs_mom_db
+from cs_mom_live.vps_sync import VPS_CS_MOM_MIRROR_DB, sync_cs_mom_snapshot
 from funding_snipe_monitor.config import DB_PATH, DISPLAY_ZONE, load_config
 from funding_snipe_monitor.storage import (
     list_all_trades,
@@ -367,31 +371,192 @@ def _live_body_auto(cfg, db_path: Path, is_vps_view: bool) -> None:
     _render_live_body(cfg, db_path, is_vps_view)
 
 
+def _fmt_iso_bj(iso_str: str) -> str:
+    try:
+        return datetime.fromisoformat(iso_str).astimezone(DISPLAY_ZONE).strftime("%m-%d %H:%M")
+    except Exception:
+        return iso_str
+
+
+def _render_cs_mom_body(db_path: Path) -> None:
+    if not db_path.is_file():
+        st.info("尚未拉取新加坡截面动量模拟盘镜像，请点击右上角「🔄 同步新加坡模拟盘」拉取最新只读快照。")
+        return
+
+    cs_cfg = load_cs_mom_config()
+    legs = load_open_legs(db_path)
+    real = cs_mom_realized_summary(db_path)
+    with closing(open_cs_mom_db(db_path)) as db:
+        closed_trades = [dict(r) for r in db.execute("SELECT * FROM closed_trades ORDER BY id DESC LIMIT 100").fetchall()]
+        reb_logs = [dict(r) for r in db.execute("SELECT * FROM rebalance_logs ORDER BY id DESC LIMIT 60").fetchall()]
+
+    longs = [l for l in legs.values() if l.side == "LONG"]
+    shorts = [l for l in legs.values() if l.side == "SHORT"]
+    tot_unreal = sum(l.unrealized_pnl_usd for l in legs.values())
+    tot_open_fr = sum(l.funding_pnl_usd for l in legs.values())
+    tot_notional = sum(l.notional_usd for l in legs.values())
+    tot_margin = sum(l.margin_usd for l in legs.values())
+    est_open_fee = tot_notional * cs_cfg.taker_fee_rate
+    base_cap = max(1.0, cs_cfg.leg_notional_usd * 2 * cs_cfg.k_legs)
+    tot_pnl = real["net"] + tot_unreal + tot_open_fr - est_open_fee
+    wr = (real["wins"] / real["count"] * 100.0) if real["count"] > 0 else 0.0
+
+    c1, c2, c3, c4, c5, c6 = st.columns(6)
+    mtime_ms = int(db_path.stat().st_mtime * 1000)
+    with c1:
+        st.metric("新加坡镜像快照", "🇸🇬 DRY_RUN 只读", f"同步于 {fmt_ts(mtime_ms)}")
+    with c2:
+        st.metric("当前模拟持仓", f"{len(longs)} 多 / {len(shorts)} 空", f"名义 {tot_notional:.0f} U · 保证金 {tot_margin:.1f} U")
+    with c3:
+        st.metric("合计模拟总盈亏", f"{tot_pnl:+.2f} U", f"{tot_pnl / base_cap * 100:+.2f}% (1000U口径)")
+    with c4:
+        st.metric("当前持仓浮盈", f"{tot_unreal:+.2f} U", f"资费 {tot_open_fr:+.2f} U")
+    with c5:
+        st.metric("已实现净利", f"{real['net']:+.2f} U", f"手续费 -{real['fee']:.2f} U")
+    with c6:
+        st.metric("已平仓笔数 / 胜率", f"{int(real['count'])} 笔", f"胜率 {wr:.1f}% ({int(real['wins'])}胜)")
+
+    t1, t2, t3 = st.tabs(["📌 当前持仓明细", "📈 净值走势与平仓记录", "📋 8h 调仓日志与规则"])
+
+    with t1:
+        if not legs:
+            st.caption("当前无持仓。")
+        else:
+            rows = []
+            for l in sorted(legs.values(), key=lambda x: (0 if x.side == "LONG" else 1, -x.unrealized_pnl_usd)):
+                pct = l.unrealized_pnl_usd / l.notional_usd * 100.0 if l.notional_usd > 0 else 0.0
+                rows.append(
+                    {
+                        "币种": l.symbol,
+                        "方向": "🟢 LONG" if l.side == "LONG" else "🔴 SHORT",
+                        "实际杠杆": f"{l.leverage}x",
+                        "占用保证金(U)": round(l.margin_usd, 1),
+                        "30d排名": l.entry_vol_rank,
+                        "入场14d涨幅": f"{l.entry_mom_14d*100:+.1f}%",
+                        "开仓价": f"{l.entry_price:.6g}",
+                        "最新标记价": f"{l.last_mark_price:.6g}",
+                        "-20%止损价": f"{l.stop_price:.6g}",
+                        "浮盈 (U)": round(l.unrealized_pnl_usd, 2),
+                        "浮盈 (%)": f"{pct:+.2f}%",
+                        "持仓资费 (U)": round(l.funding_pnl_usd, 3),
+                        "开仓时间": _fmt_iso_bj(l.opened_at),
+                    }
+                )
+            st.dataframe(rows, use_container_width=True, hide_index=True)
+
+    with t2:
+        if len(reb_logs) >= 1:
+            ordered = list(reversed(reb_logs))
+            xs = [datetime.fromisoformat(r["run_at"]).astimezone(DISPLAY_ZONE).replace(tzinfo=None) for r in ordered]
+            ys = [float(r["total_pnl_usd"]) for r in ordered]
+            fig = go.Figure()
+            fig.add_trace(
+                go.Scatter(
+                    x=xs,
+                    y=ys,
+                    mode="lines+markers",
+                    name="累计盈亏 (USDT)",
+                    line=dict(color="#47CEB1", width=2.5),
+                    marker=dict(size=6),
+                    hovertemplate="%{x|%m-%d %H:%M}<br>总盈亏: %{y:+.2f} U<extra></extra>",
+                )
+            )
+            fig.add_hline(y=0.0, line_dash="dot", line_color="#708596")
+            fig.update_layout(height=280, margin=dict(l=16, r=16, t=20, b=20), yaxis_title="总盈亏 (USDT)", hovermode="x unified")
+            st.plotly_chart(fig, use_container_width=True)
+
+        st.subheader("已平仓模拟记录")
+        if not closed_trades:
+            st.caption("暂无已平仓记录（每 8h 调仓或触发 -20% 止损后自动记录）。")
+        else:
+            t_rows = [
+                {
+                    "平仓时间": _fmt_iso_bj(t["closed_at"]),
+                    "币种": t["symbol"],
+                    "方向": "🟢 LONG" if t["side"] == "LONG" else "🔴 SHORT",
+                    "开仓价": f"{t['entry_price']:.6g}",
+                    "平仓价": f"{t['exit_price']:.6g}",
+                    "毛利 (U)": round(t["gross_pnl_usd"], 2),
+                    "资费 (U)": round(t["funding_pnl_usd"], 3),
+                    "手续费 (U)": round(-t["fee_usd"], 3),
+                    "净盈亏 (U)": round(t["net_pnl_usd"], 2),
+                    "净%": f"{t['net_pnl_pct']*100:+.2f}%",
+                    "平仓原因": t["reason"],
+                }
+                for t in closed_trades
+            ]
+            st.dataframe(t_rows, use_container_width=True, hide_index=True)
+
+    with t3:
+        col_l, col_r = st.columns([3, 2])
+        with col_l:
+            st.subheader("最近 8h 调仓日志")
+            if not reb_logs:
+                st.caption("暂无调仓日志。")
+            else:
+                for g in reb_logs[:20]:
+                    st.markdown(
+                        f"- **`{_fmt_iso_bj(g['run_at'])}`** (`{g['slot_key']}`) | 池 `{g['pool_size']}` 币 | "
+                        f"开 `{g['opened_count']}` / 平 `{g['closed_count']}` / 持 `{g['held_count']}` | "
+                        f"总盈亏 **`{g['total_pnl_usd']:+.2f} U`**"
+                    )
+                    if g["opened_detail"]:
+                        st.caption(f"  + 新开: {g['opened_detail']}")
+                    if g["closed_detail"]:
+                        st.caption(f"  - 平仓: {g['closed_detail']}")
+                    if g["skipped_funding"]:
+                        st.caption(f"  ! 负资费屏蔽空头: {g['skipped_funding']}")
+        with col_r:
+            st.subheader("⚙️ 方向 2 截面动量规则")
+            st.markdown(
+                f"""
+                - **托管服务**：🇸🇬 新加坡 `cs-mom-dryrun.service`（本地只读镜像）
+                - **动态币池**：过去 30d 成交额 **Rank `{cs_cfg.rank_min}~{cs_cfg.rank_max}`**（上市满 30d，与主线 ETH 和 H3b Top 12 物理隔离）
+                - **核心打分**：每 8h（`00:00 / 08:00 / 16:00` 北京时间 `+45s`）按 **14d 涨跌幅**排序，多 Top `{cs_cfg.k_legs}` + 空 Bottom `{cs_cfg.k_legs}`
+                - **省手续费缓冲**：`buf={cs_cfg.rank_buffer}`（在仓未跌出前 10 / 倒数前 10 不换手）
+                - **风控与杠杆**：每腿固定名义 `{cs_cfg.leg_notional_usd:.0f} U`（可配置，共 `{base_cap:.0f} U`）；目标杠杆 **`{cs_cfg.target_leverage}x`**（单币平台上限更低时自动向下钳位，如 `5x`）；空头屏蔽 8h 资费 `≤ {cs_cfg.short_min_funding_8h*100:.2f}%`；每 60s 监测 **`-{cs_cfg.leg_stop_pct*100:.0f}%`** 单腿灾备硬止损
+                """
+            )
+
+
 def main() -> None:
-    st.set_page_config(page_title="资费反空 · 本地模拟 & 新加坡实盘面板", page_icon="📡", layout="wide")
+    st.set_page_config(page_title="策略监控面板 · 资费反空 & 截面动量", page_icon="📡", layout="wide")
     st.markdown(
         "<style>[data-testid='stAppViewContainer'] * { opacity: 1 !important; transition: none !important; }</style>",
         unsafe_allow_html=True,
     )
     cfg = load_config()
 
-    col_title, col_view, col_btn = st.columns([5, 2.5, 1.8])
-    with col_title:
-        st.title("📡 「资费反空」监控与收益面板")
+    col_title, col_view, col_btn = st.columns([4.2, 3.8, 1.8])
     with col_view:
         st.write("")
         view_choice = st.radio(
             "数据源",
-            ["🇸🇬 新加坡实盘 (只读)", "🖥️ 本地模拟盘"],
+            ["🇸🇬 资费反空·实盘", "🖥️ 资费反空·本地", "📊 截面动量·SG模拟"],
             horizontal=True,
             label_visibility="collapsed",
         )
+    is_cs_mom = view_choice.startswith("📊")
     is_vps_view = view_choice.startswith("🇸🇬")
     active_db = VPS_MIRROR_DB if is_vps_view else DB_PATH
 
+    with col_title:
+        if is_cs_mom:
+            st.title("📊 「截面动量轮动」新加坡模拟面板")
+        else:
+            st.title("📡 「资费反空」监控与收益面板")
+
     with col_btn:
         st.write("")
-        if is_vps_view:
+        if is_cs_mom:
+            if st.button("🔄 同步新加坡模拟盘", use_container_width=True, type="primary"):
+                with st.spinner("正在经由 SSH 拉取截面动量只读快照..."):
+                    try:
+                        sync_cs_mom_snapshot(VPS_CS_MOM_MIRROR_DB)
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"同步失败: {exc}")
+        elif is_vps_view:
             if st.button("🔄 同步新加坡实盘", use_container_width=True, type="primary"):
                 with st.spinner("正在经由 SSH 拉取只读快照..."):
                     try:
@@ -407,7 +572,9 @@ def main() -> None:
                 except Exception as exc:
                     st.error(f"手动扫描失败: {exc}")
 
-    if is_vps_view:
+    if is_cs_mom:
+        _render_cs_mom_body(VPS_CS_MOM_MIRROR_DB)
+    elif is_vps_view:
         # 实盘只读镜像不需要 5s 轮询本地文件（点按钮时即刻同步刷新）
         _render_live_body(cfg, active_db, is_vps_view=True)
     else:

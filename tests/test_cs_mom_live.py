@@ -116,3 +116,14 @@ def test_wecom_empty_webhook_returns_false() -> None:
 
     assert send_wecom("", "测试标题", ["行1"]) is False
 
+
+def test_effective_leverage_clamps_to_exchange_cap() -> None:
+    from cs_mom_live.exchange import resolve_effective_leverage
+
+    caps = {"HOMEUSDT": 5, "RIVERUSDT": 20, "SKYAIUSDT": 8}
+    assert resolve_effective_leverage(10, caps, "HOMEUSDT") == 5
+    assert resolve_effective_leverage(10, caps, "RIVERUSDT") == 10
+    assert resolve_effective_leverage(10, caps, "SKYAIUSDT") == 8
+    assert resolve_effective_leverage(10, caps, "UNKNOWNUSDT") == 10
+
+

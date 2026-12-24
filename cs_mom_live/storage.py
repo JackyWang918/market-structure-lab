@@ -21,6 +21,8 @@ class OpenLeg:
     opened_at: str
     entry_mom_14d: float
     entry_vol_rank: int
+    leverage: int = 10
+    margin_usd: float = 10.0
     funding_pnl_usd: float = 0.0
     last_mark_price: float = 0.0
     unrealized_pnl_usd: float = 0.0
@@ -44,12 +46,20 @@ def open_db(path: Path = DB_PATH) -> sqlite3.Connection:
             opened_at TEXT NOT NULL,
             entry_mom_14d REAL NOT NULL,
             entry_vol_rank INTEGER NOT NULL,
+            leverage INTEGER NOT NULL DEFAULT 10,
+            margin_usd REAL NOT NULL DEFAULT 10.0,
             funding_pnl_usd REAL NOT NULL DEFAULT 0.0,
             last_mark_price REAL NOT NULL DEFAULT 0.0,
             unrealized_pnl_usd REAL NOT NULL DEFAULT 0.0
         )
         """
     )
+    # 兼容平滑迁移：为旧库补齐 leverage / margin_usd 列
+    existing_cols = {r["name"] for r in db.execute("PRAGMA table_info(open_legs)").fetchall()}
+    if "leverage" not in existing_cols:
+        db.execute("ALTER TABLE open_legs ADD COLUMN leverage INTEGER NOT NULL DEFAULT 10")
+    if "margin_usd" not in existing_cols:
+        db.execute("ALTER TABLE open_legs ADD COLUMN margin_usd REAL NOT NULL DEFAULT 10.0")
     db.execute(
         """
         CREATE TABLE IF NOT EXISTS closed_trades (
@@ -115,6 +125,8 @@ def load_open_legs(path: Path = DB_PATH) -> dict[str, OpenLeg]:
             opened_at=r["opened_at"],
             entry_mom_14d=float(r["entry_mom_14d"]),
             entry_vol_rank=int(r["entry_vol_rank"]),
+            leverage=int(r["leverage"]),
+            margin_usd=float(r["margin_usd"]),
             funding_pnl_usd=float(r["funding_pnl_usd"]),
             last_mark_price=float(r["last_mark_price"]),
             unrealized_pnl_usd=float(r["unrealized_pnl_usd"]),
@@ -129,13 +141,14 @@ def upsert_open_leg(leg: OpenLeg, path: Path = DB_PATH) -> None:
             """
             INSERT OR REPLACE INTO open_legs
             (symbol, side, entry_price, stop_price, notional_usd, qty, opened_at,
-             entry_mom_14d, entry_vol_rank, funding_pnl_usd, last_mark_price, unrealized_pnl_usd)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             entry_mom_14d, entry_vol_rank, leverage, margin_usd,
+             funding_pnl_usd, last_mark_price, unrealized_pnl_usd)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 leg.symbol, leg.side, leg.entry_price, leg.stop_price,
                 leg.notional_usd, leg.qty, leg.opened_at,
-                leg.entry_mom_14d, leg.entry_vol_rank,
+                leg.entry_mom_14d, leg.entry_vol_rank, leg.leverage, leg.margin_usd,
                 leg.funding_pnl_usd, leg.last_mark_price, leg.unrealized_pnl_usd,
             ),
         )

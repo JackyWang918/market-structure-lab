@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import hashlib
+import hmac
 from time import sleep
+from urllib.parse import urlencode
 
 import requests
 
@@ -47,6 +50,46 @@ def fetch_premium_index_map(session: requests.Session | None = None) -> dict[str
         except (TypeError, ValueError):
             continue
     return out
+
+
+def fetch_max_leverage_map(api_key: str, api_secret: str) -> dict[str, int]:
+    """只读查询币安 /fapi/v1/leverageBracket，获取全市场各币种第一档最高允许杠杆。
+
+    若未配置 API Key 或接口异常，静默返回空字典（回退使用目标杠杆）。
+    """
+    if not (api_key and api_secret):
+        return {}
+    try:
+        ts_ms = int(datetime.now(UTC).timestamp() * 1000)
+        query = urlencode({"timestamp": ts_ms, "recvWindow": 10000})
+        sig = hmac.new(api_secret.encode("utf-8"), query.encode("utf-8"), hashlib.sha256).hexdigest()
+        resp = requests.get(
+            f"{BINANCE_URL}/fapi/v1/leverageBracket?{query}&signature={sig}",
+            headers={"X-MBX-APIKEY": api_key},
+            timeout=REQUEST_TIMEOUT,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        out: dict[str, int] = {}
+        for item in data:
+            sym = str(item.get("symbol", ""))
+            brackets = item.get("brackets") or []
+            if sym and brackets:
+                max_lev = int(brackets[0].get("initialLeverage", 0))
+                if max_lev >= 1:
+                    out[sym] = max_lev
+        return out
+    except Exception:
+        return {}
+
+
+def resolve_effective_leverage(target_leverage: int, max_leverage_map: dict[str, int], symbol: str) -> int:
+    """按平台单币杠杆上限向下钳位：实际杠杆 = min(目标杠杆, 平台该币最高杠杆)。"""
+    target = max(1, int(target_leverage))
+    sym_max = max_leverage_map.get(symbol)
+    if sym_max is None or sym_max < 1:
+        return target
+    return max(1, min(target, int(sym_max)))
 
 
 def fetch_ranked_candidates(cfg: RuntimeConfig) -> list[CoinCandidate]:

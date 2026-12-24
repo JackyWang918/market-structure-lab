@@ -45,7 +45,8 @@ DEFAULT_MIN_LISTING_DAYS = 30
 DEFAULT_LOOKBACK_DAYS = 14
 DEFAULT_K_LEGS = 5
 DEFAULT_RANK_BUFFER = 5
-DEFAULT_LEG_NOTIONAL_USD = 100.0        # 每腿 100 U（5 多 + 5 空 = 总名义 1000 U）
+DEFAULT_LEG_NOTIONAL_USD = 100.0        # 每腿名义价值 100 U（可配置，不受单币杠杆上限影响）
+DEFAULT_TARGET_LEVERAGE = 10            # 目标杠杆上限 10x（单币平台上限更低时自动向下钳位，如 5x）
 DEFAULT_LEG_STOP_PCT = 0.20             # 单腿 -20% 灾备硬止损
 DEFAULT_SHORT_MIN_FUNDING_8H = -0.001   # 空头屏蔽最近 8h 资金费率 <= -0.10%
 DEFAULT_TAKER_FEE_RATE = 0.0005         # 模拟单边手续费 0.05%
@@ -66,10 +67,13 @@ class RuntimeConfig:
     k_legs: int = DEFAULT_K_LEGS
     rank_buffer: int = DEFAULT_RANK_BUFFER
     leg_notional_usd: float = DEFAULT_LEG_NOTIONAL_USD
+    target_leverage: int = DEFAULT_TARGET_LEVERAGE
     leg_stop_pct: float = DEFAULT_LEG_STOP_PCT
     short_min_funding_8h: float = DEFAULT_SHORT_MIN_FUNDING_8H
     taker_fee_rate: float = DEFAULT_TAKER_FEE_RATE
     exclude_symbols: tuple[str, ...] = DEFAULT_EXCLUDE_SYMBOLS
+    binance_api_key: str = ""
+    binance_api_secret: str = ""
     wecom_webhook_url: str = ""
     db_path: Path = DB_PATH
 
@@ -102,8 +106,11 @@ def load_config(env_path: Path = ENV_PATH) -> RuntimeConfig:
         k_legs=get_int("CS_MOM_K_LEGS", DEFAULT_K_LEGS),
         rank_buffer=get_int("CS_MOM_RANK_BUFFER", DEFAULT_RANK_BUFFER),
         leg_notional_usd=get_float("CS_MOM_LEG_NOTIONAL_USD", DEFAULT_LEG_NOTIONAL_USD),
+        target_leverage=max(1, get_int("CS_MOM_LEVERAGE", DEFAULT_TARGET_LEVERAGE)),
         leg_stop_pct=get_float("CS_MOM_LEG_STOP_PCT", DEFAULT_LEG_STOP_PCT),
         short_min_funding_8h=get_float("CS_MOM_SHORT_MIN_FUNDING_8H", DEFAULT_SHORT_MIN_FUNDING_8H),
         taker_fee_rate=get_float("CS_MOM_TAKER_FEE_RATE", DEFAULT_TAKER_FEE_RATE),
+        binance_api_key=get("BINANCE_API_KEY"),
+        binance_api_secret=get("BINANCE_API_SECRET"),
         wecom_webhook_url=get("CS_MOM_WECOM_WEBHOOK_URL") or get("WECOM_WEBHOOK_URL"),
     )

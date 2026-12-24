@@ -12,7 +12,12 @@ from .config import (
     REBALANCE_UTC_HOURS,
     RuntimeConfig,
 )
-from .exchange import fetch_premium_index_map, fetch_ranked_candidates
+from .exchange import (
+    fetch_max_leverage_map,
+    fetch_premium_index_map,
+    fetch_ranked_candidates,
+    resolve_effective_leverage,
+)
 from .notify import send_wecom
 from .storage import (
     OpenLeg,
@@ -74,8 +79,9 @@ def run_rebalance_cycle(cfg: RuntimeConfig, force: bool = False) -> dict:
         short_min_funding_8h=cfg.short_min_funding_8h,
     )
 
-    # 需要平掉不在新池里的老腿时，从全市场拿最新 mark_price
+    # 需要平掉不在新池里的老腿时，从全市场拿最新 mark_price；同时获取各币种杠杆上限
     prem_map = fetch_premium_index_map()
+    max_lev_map = fetch_max_leverage_map(cfg.binance_api_key, cfg.binance_api_secret)
 
     closed_strs: list[str] = []
     for sym, old_side, reason in decision.to_close:
@@ -95,6 +101,8 @@ def run_rebalance_cycle(cfg: RuntimeConfig, force: bool = False) -> dict:
         ep = c.mark_price
         qty = cfg.leg_notional_usd / ep
         sp = compute_stop_price(new_side, ep, cfg.leg_stop_pct)
+        eff_lev = resolve_effective_leverage(cfg.target_leverage, max_lev_map, sym)
+        margin_usd = cfg.leg_notional_usd / eff_lev
         leg = OpenLeg(
             symbol=sym,
             side=new_side,
@@ -105,15 +113,17 @@ def run_rebalance_cycle(cfg: RuntimeConfig, force: bool = False) -> dict:
             opened_at=now_iso,
             entry_mom_14d=c.mom_14d,
             entry_vol_rank=c.vol_rank,
+            leverage=eff_lev,
+            margin_usd=margin_usd,
             funding_pnl_usd=0.0,
             last_mark_price=ep,
             unrealized_pnl_usd=0.0,
         )
         upsert_open_leg(leg, path=cfg.db_path)
-        opened_strs.append(f"{sym}({new_side},mom={c.mom_14d*100:+.1f}%)")
+        opened_strs.append(f"{sym}({new_side},{eff_lev}x,mom={c.mom_14d*100:+.1f}%)")
         print(
-            f"  [开仓] {sym:12s} {new_side:5s} @ {ep:.6g} | 100U | SL={sp:.6g} | "
-            f"Rank={c.vol_rank} | 14d={c.mom_14d*100:+.1f}% | fr={c.last_funding_rate*100:+.3f}%",
+            f"  [开仓] {sym:12s} {new_side:5s} @ {ep:.6g} | {cfg.leg_notional_usd:.0f}U ({eff_lev}x 占{margin_usd:.1f}U) | "
+            f"SL={sp:.6g} | Rank={c.vol_rank} | 14d={c.mom_14d*100:+.1f}% | fr={c.last_funding_rate*100:+.3f}%",
             flush=True,
         )
 
@@ -232,8 +242,8 @@ def run_daemon(cfg: RuntimeConfig) -> None:
     print(
         f"=== cs_mom_live 本地 DRY_RUN 模拟启动 ===\n"
         f"配置: Rank {cfg.rank_min}~{cfg.rank_max} | 14d动量 | 多{cfg.k_legs}空{cfg.k_legs} | "
-        f"缓冲buf={cfg.rank_buffer} | 每腿={cfg.leg_notional_usd:.0f}U | 灾备硬损=-{cfg.leg_stop_pct*100:.0f}% | "
-        f"库={cfg.db_path}",
+        f"缓冲buf={cfg.rank_buffer} | 每腿={cfg.leg_notional_usd:.0f}U | 目标杠杆={cfg.target_leverage}x(自动钳位) | "
+        f"灾备硬损=-{cfg.leg_stop_pct*100:.0f}% | 库={cfg.db_path}",
         flush=True,
     )
     if not load_open_legs(cfg.db_path):

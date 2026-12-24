@@ -34,14 +34,18 @@ def cmd_status(refresh: bool = True) -> None:
     tot_unreal = sum(l.unrealized_pnl_usd for l in legs.values())
     tot_open_fr = sum(l.funding_pnl_usd for l in legs.values())
     tot_notional = sum(l.notional_usd for l in legs.values())
+    tot_margin = sum(l.margin_usd for l in legs.values())
     est_open_fee = tot_notional * cfg.taker_fee_rate
     tot_equity_pnl = real["net"] + tot_unreal + tot_open_fr - est_open_fee
 
-    print("=" * 84)
-    print(f"方向 2（cs_mom_live · DRY_RUN 模拟）状态总览 | Rank {cfg.rank_min}~{cfg.rank_max} | 14d 动量 | 每腿 {cfg.leg_notional_usd:.0f} U")
-    print("=" * 84)
+    print("=" * 94)
     print(
-        f"当前持仓: {len(longs)} 多 + {len(shorts)} 空 (总名义 {tot_notional:.0f} U) | "
+        f"方向 2（cs_mom_live · DRY_RUN 模拟）状态总览 | Rank {cfg.rank_min}~{cfg.rank_max} | "
+        f"14d 动量 | 每腿 {cfg.leg_notional_usd:.0f} U | 目标杠杆 {cfg.target_leverage}x(自动钳位)"
+    )
+    print("=" * 94)
+    print(
+        f"当前持仓: {len(longs)} 多 + {len(shorts)} 空 (总名义 {tot_notional:.0f} U / 占保证金 {tot_margin:.1f} U) | "
         f"已平仓笔数: {int(real['count'])} (胜 {int(real['wins'])})"
     )
     print(
@@ -52,13 +56,13 @@ def cmd_status(refresh: bool = True) -> None:
 
     if legs:
         print("\n--- 当前模拟持仓（10 腿）---")
-        print(f"{'币种':12s} {'方向':5s} {'30d排名':>6s} {'入场14d':>8s} {'开仓价':>10s} {'现价':>10s} {'止损价':>10s} {'浮盈U':>8s} {'涨跌%':>7s} {'开仓时间':>11s}")
+        print(f"{'币种':12s} {'方向':5s} {'杠杆':>4s} {'保证金':>6s} {'30d排名':>6s} {'入场14d':>8s} {'开仓价':>10s} {'现价':>10s} {'止损价':>10s} {'浮盈U':>8s} {'涨跌%':>7s}")
         for l in sorted(legs.values(), key=lambda x: (0 if x.side == "LONG" else 1, -x.unrealized_pnl_usd)):
             pct = l.unrealized_pnl_usd / l.notional_usd * 100 if l.notional_usd > 0 else 0.0
             print(
-                f"{l.symbol:12s} {l.side:5s} {l.entry_vol_rank:6d} {l.entry_mom_14d*100:+7.1f}% "
+                f"{l.symbol:12s} {l.side:5s} {l.leverage:3d}x {l.margin_usd:5.1f}U {l.entry_vol_rank:6d} {l.entry_mom_14d*100:+7.1f}% "
                 f"{l.entry_price:10.5g} {l.last_mark_price:10.5g} {l.stop_price:10.5g} "
-                f"{l.unrealized_pnl_usd:+8.2f} {pct:+6.2f}% {_fmt_ts(l.opened_at):>11s}"
+                f"{l.unrealized_pnl_usd:+8.2f} {pct:+6.2f}%"
             )
 
     with closing(open_db(cfg.db_path)) as db:
