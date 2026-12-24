@@ -9,7 +9,9 @@ from __future__ import annotations
 from contextlib import closing
 from datetime import UTC, datetime
 import importlib
+import json
 from pathlib import Path
+import sqlite3
 import sys
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -31,9 +33,10 @@ from funding_snipe_monitor.storage import (
     read_monitor_summary,
 )
 from funding_snipe_monitor import vps_sync as _vps_sync_mod
-if not hasattr(_vps_sync_mod, "sync_all_vps_snapshots"):
+if not hasattr(_vps_sync_mod, "ZEC_SIM_MIRROR_DB"):
     importlib.reload(_vps_sync_mod)
 VPS_MIRROR_DB = _vps_sync_mod.VPS_MIRROR_DB
+ZEC_SIM_MIRROR_DB = _vps_sync_mod.ZEC_SIM_MIRROR_DB
 sync_all_vps_snapshots = _vps_sync_mod.sync_all_vps_snapshots
 
 STATUS_LABELS = {
@@ -574,43 +577,278 @@ def _render_cs_mom_body(db_path: Path) -> None:
             )
 
 
+def _render_zec_sim_body(db_path: Path) -> None:
+    if not db_path.is_file():
+        st.info("尚未拉取新加坡「ZEC微观结构模拟」镜像，请点击右上角「🔄 同步新加坡数据」拉取最新快照。")
+        return
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        rt_row = conn.execute("SELECT value_json FROM runtime_state WHERE key = 'live_status'").fetchone()
+        live = json.loads(rt_row["value_json"]) if rt_row else {}
+
+        eq_rows = conn.execute(
+            """
+            SELECT ts_ms, strategy, mark_price, cash_balance, unrealized_pnl, equity,
+                   max_dd_pct, inv_units, notional, flow_ratio_60s, atr_pct, trades_count, total_fees
+            FROM equity_snapshots
+            ORDER BY ts_ms ASC
+            """
+        ).fetchall()
+        trade_rows = conn.execute(
+            """
+            SELECT id, ts_ms, strategy, side, action, price, qty, notional,
+                   fee, realized_pnl, inv_units, flow_ratio, reason
+            FROM trades
+            ORDER BY id DESC
+            LIMIT 300
+            """
+        ).fetchall()
+
+    if not eq_rows:
+        st.info("新加坡 ZEC 微观结构模拟服务已启动，暂无净值快照，请稍后再点「🔄 同步新加坡数据」。")
+        return
+
+    by_strat_eq: dict[str, list[dict]] = {"play1_cvd_mm": [], "play2_spike_sniper": []}
+    for r in eq_rows:
+        d = dict(r)
+        by_strat_eq.setdefault(d["strategy"], []).append(d)
+
+    trades = [dict(r) for r in trade_rows]
+    p1_eqs = by_strat_eq.get("play1_cvd_mm", [])
+    p2_eqs = by_strat_eq.get("play2_spike_sniper", [])
+    p1_last = p1_eqs[-1] if p1_eqs else None
+    p2_last = p2_eqs[-1] if p2_eqs else None
+
+    p1_live = live.get("play1", {}) if isinstance(live, dict) else {}
+    p2_live = live.get("play2", {}) if isinstance(live, dict) else {}
+
+    def _strat_realized(name: str) -> tuple[float, int, int]:
+        st_trades = [t for t in trades if t["strategy"] == name]
+        rpnl = sum(float(t["realized_pnl"]) for t in st_trades)
+        closings = [t for t in st_trades if t["action"].startswith(("CLOSE_", "REDUCE_", "STOP_"))]
+        wins = sum(1 for t in closings if float(t["realized_pnl"]) - float(t["fee"]) > 0)
+        return rpnl, len(closings), wins
+
+    p1_rpnl, p1_closed, p1_wins = _strat_realized("play1_cvd_mm")
+    p2_rpnl, p2_closed, p2_wins = _strat_realized("play2_spike_sniper")
+
+    c1, c2, c3, c4, c5, c6 = st.columns(6)
+    mtime_ms = int(db_path.stat().st_mtime * 1000)
+    with c1:
+        st.metric("新加坡镜像快照", "🇸🇬 ZEC 模拟只读", f"同步于 {fmt_ts(mtime_ms)}")
+    with c2:
+        mark = float(live.get("mark_price") or (p1_last["mark_price"] if p1_last else 0.0))
+        f60 = float(live.get("flow_ratio_60s") or (p1_last["flow_ratio_60s"] if p1_last else 0.0))
+        atr = float(live.get("atr_pct") or ((p1_last["atr_pct"] * 100.0) if p1_last else 0.0))
+        st.metric("ZEC 实时盘口", f"{mark:.2f} U", f"Flow60s {f60:+.2f} ｜ ATR {atr:.3f}%")
+    with c3:
+        if p1_last:
+            eq1 = float(p1_last["equity"])
+            ret1 = (eq1 - 1000.0) / 1000.0 * 100.0
+            st.metric("玩法1·CVD做市 净值", f"{eq1:.2f} U", f"{ret1:+.2f}% ｜ 持仓 {int(p1_last['inv_units']):+d} 份")
+        else:
+            st.metric("玩法1·CVD做市 净值", "1000.00 U", "初始化中")
+    with c4:
+        if p1_last:
+            st.metric(
+                "玩法1 成交 / 回撤",
+                f"{int(p1_last['trades_count'])} 笔",
+                f"手续费 -{float(p1_last['total_fees']):.2f} U ｜ 回撤 {float(p1_last['max_dd_pct']):.2f}%",
+            )
+        else:
+            st.metric("玩法1 成交 / 回撤", "0 笔", "—")
+    with c5:
+        if p2_last:
+            eq2 = float(p2_last["equity"])
+            ret2 = (eq2 - 1000.0) / 1000.0 * 100.0
+            st_lbl = str(p2_live.get("sniper_state") or "IDLE")
+            st.metric("玩法2·爆量狙击 净值", f"{eq2:.2f} U", f"{ret2:+.2f}% ｜ 状态 {st_lbl}")
+        else:
+            st.metric("玩法2·爆量狙击 净值", "1000.00 U", "初始化中")
+    with c6:
+        if p2_last:
+            st.metric(
+                "玩法2 成交 / 回撤",
+                f"{int(p2_last['trades_count'])} 笔",
+                f"手续费 -{float(p2_last['total_fees']):.2f} U ｜ 回撤 {float(p2_last['max_dd_pct']):.2f}%",
+            )
+        else:
+            st.metric("玩法2 成交 / 回撤", "0 笔", "—")
+
+    t1, t2, t3 = st.tabs(["📈 双策略收益对比", "🧾 虚拟成交明细", "⚙️ 实时挂单与规则"])
+
+    with t1:
+        fig = go.Figure()
+        if p1_eqs:
+            xs1 = [datetime.fromtimestamp(r["ts_ms"] / 1000, tz=UTC).astimezone(DISPLAY_ZONE).replace(tzinfo=None) for r in p1_eqs]
+            ys1 = [float(r["equity"]) for r in p1_eqs]
+            fig.add_trace(
+                go.Scatter(
+                    x=xs1,
+                    y=ys1,
+                    mode="lines",
+                    name="玩法1: CVD避雷针做市",
+                    line=dict(color="#47CEB1", width=2.4),
+                    hovertemplate="%{x|%m-%d %H:%M}<br>玩法1净值: %{y:.2f} U<extra></extra>",
+                )
+            )
+        if p2_eqs:
+            xs2 = [datetime.fromtimestamp(r["ts_ms"] / 1000, tz=UTC).astimezone(DISPLAY_ZONE).replace(tzinfo=None) for r in p2_eqs]
+            ys2 = [float(r["equity"]) for r in p2_eqs]
+            fig.add_trace(
+                go.Scatter(
+                    x=xs2,
+                    y=ys2,
+                    mode="lines",
+                    name="玩法2: 爆量插针狙击",
+                    line=dict(color="#F5A623", width=2.4),
+                    hovertemplate="%{x|%m-%d %H:%M}<br>玩法2净值: %{y:.2f} U<extra></extra>",
+                )
+            )
+        fig.add_hline(y=1000.0, line_dash="dot", line_color="#708596")
+        fig.update_layout(
+            height=320,
+            margin=dict(l=16, r=16, t=24, b=24),
+            yaxis_title="账户净值 (USDT)",
+            hovermode="x unified",
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        )
+        st.plotly_chart(fig, use_container_width=True)
+
+        st.subheader("双策略核心指标对比")
+        comp_rows = []
+        for label, last, rpnl, closed_cnt, win_cnt in [
+            ("玩法1 · CVD避雷针做市", p1_last, p1_rpnl, p1_closed, p1_wins),
+            ("玩法2 · 爆量插针狙击", p2_last, p2_rpnl, p2_closed, p2_wins),
+        ]:
+            if not last:
+                continue
+            eq = float(last["equity"])
+            wr_txt = f"{win_cnt / closed_cnt * 100:.1f}% ({win_cnt}/{closed_cnt})" if closed_cnt else "—"
+            comp_rows.append(
+                {
+                    "策略": label,
+                    "当前净值(U)": round(eq, 2),
+                    "累计净收益(U)": round(eq - 1000.0, 2),
+                    "收益率": f"{(eq - 1000.0) / 10.0:+.2f}%",
+                    "已实现盈亏(U)": round(rpnl, 2),
+                    "当前浮盈(U)": round(float(last["unrealized_pnl"]), 2),
+                    "累计手续费(U)": round(-float(last["total_fees"]), 2),
+                    "总成交笔数": int(last["trades_count"]),
+                    "平仓胜率": wr_txt,
+                    "最大回撤": f"{float(last['max_dd_pct']):.2f}%",
+                    "当前持仓": f"{int(last['inv_units']):+d} 份 ({float(last['notional']):.0f} U)",
+                }
+            )
+        st.dataframe(comp_rows, use_container_width=True, hide_index=True)
+
+    with t2:
+        filt = st.radio(
+            "按策略筛选",
+            ["全部", "玩法1: CVD做市", "玩法2: 爆量狙击"],
+            horizontal=True,
+            label_visibility="collapsed",
+        )
+        filtered = trades
+        if filt.startswith("玩法1"):
+            filtered = [t for t in trades if t["strategy"] == "play1_cvd_mm"]
+        elif filt.startswith("玩法2"):
+            filtered = [t for t in trades if t["strategy"] == "play2_spike_sniper"]
+
+        if not filtered:
+            st.caption("暂无虚拟成交记录（系统正实时监听盘口并等待穿透成交或爆量插针信号）。")
+        else:
+            name_map = {
+                "play1_cvd_mm": "玩法1·CVD做市",
+                "play2_spike_sniper": "玩法2·爆量狙击",
+            }
+            t_rows = [
+                {
+                    "成交时间": fmt_ts(int(t["ts_ms"])),
+                    "策略": name_map.get(t["strategy"], t["strategy"]),
+                    "方向": "🟢 BUY" if t["side"] == "BUY" else "🔴 SELL",
+                    "动作": t["action"],
+                    "成交价": f"{float(t['price']):.4f}",
+                    "数量(ZEC)": round(float(t["qty"]), 4),
+                    "名义金额(U)": round(float(t["notional"]), 1),
+                    "手续费(U)": round(-float(t["fee"]), 4),
+                    "已实现盈亏(U)": round(float(t["realized_pnl"]), 4),
+                    "成交后库存": f"{int(t['inv_units']):+d} 份",
+                    "当时Flow": f"{float(t['flow_ratio']):+.2f}",
+                    "原因": t["reason"],
+                }
+                for t in filtered
+            ]
+            st.dataframe(t_rows, use_container_width=True, hide_index=True)
+
+    with t3:
+        col_l, col_r = st.columns(2)
+        blk_map = {0: "🟢 双边正常", 1: "🛑 扫货过热·停空", -1: "🛑 砸盘过猛·停多"}
+        with col_l:
+            st.subheader("玩法 1 · CVD 避雷针做市（实时挂单）")
+            st.markdown(
+                f"""
+                - **当前买单价**：`{p1_live.get('bid_quote')}` ｜ **卖单价**：`{p1_live.get('ask_quote')}`
+                - **CVD 避雷针状态**：{blk_map.get(int(p1_live.get('cvd_block', 0)), '—')}（阈值 `|Flow60s| > 0.30`）
+                - **仓位与费率**：本金 `1000 U`，单笔 `100 U`，上限 `±10 份`，Maker `0.02%`
+                - **间距与保护**：`4.0x 60m-ATR`（限幅 `0.30% ~ 1.50%`），`Skew = 0.2`，前 `5 份`轻仓成本保护，触发 **`-5%`** 市价硬止损
+                """
+            )
+        with col_r:
+            st.subheader("玩法 2 · 爆量插针狙击（实时状态）")
+            st.markdown(
+                f"""
+                - **当前状态机**：`{p2_live.get('sniper_state', 'IDLE')}`
+                - **进场挂单**：`{p2_live.get('entry_quote')}` ｜ **止盈单**：`{p2_live.get('tp_quote')}` ｜ **硬止损**：`{p2_live.get('sl_price')}`
+                - **触发条件**：1m 成交额 `≥ 3.0x` 30m 均值 且 1m 急涨/急跌 `≥ 0.80%` → 等 20s `FlowRatio` 拐头 `±0.15` 挂 Maker 单进场
+                - **快进快出**：单笔 `300 U`，止盈 `+0.60%`（Maker），止损 `-0.50%`（Taker），最长持仓 `15 分钟`强制平仓
+                """
+            )
+
+
 def main() -> None:
-    st.set_page_config(page_title="策略监控面板 · 资费反空 & 截面动量", page_icon="📡", layout="wide")
+    st.set_page_config(page_title="策略监控面板 · 资费反空 & 截面动量 & ZEC微观结构", page_icon="📡", layout="wide")
     st.markdown(
         "<style>[data-testid='stAppViewContainer'] * { opacity: 1 !important; transition: none !important; }</style>",
         unsafe_allow_html=True,
     )
     cfg = load_config()
 
-    col_title, col_view, col_btn = st.columns([4.6, 3.4, 1.8])
+    col_title, col_view, col_btn = st.columns([3.8, 4.4, 1.8])
     with col_view:
         st.write("")
         view_choice = st.radio(
             "数据源",
-            ["🇸🇬 资费反空·实盘", "📊 截面动量·SG模拟"],
+            ["🇸🇬 资费反空·实盘", "📊 截面动量·SG模拟", "⚡ ZEC微观结构·SG模拟"],
             horizontal=True,
             label_visibility="collapsed",
         )
     is_cs_mom = view_choice.startswith("📊")
+    is_zec_sim = view_choice.startswith("⚡")
 
     with col_title:
         if is_cs_mom:
             st.title("📊 截面动量 · 新加坡模拟")
+        elif is_zec_sim:
+            st.title("⚡ ZEC 微观结构 · 新加坡模拟")
         else:
             st.title("📡 「资费反空」新加坡实盘监控面板")
 
     with col_btn:
         st.write("")
         if st.button("🔄 同步新加坡数据", use_container_width=True, type="primary"):
-            with st.spinner("正在一次同步新加坡「资费反空 + 截面动量」两份快照..."):
+            with st.spinner("正在一次同步新加坡三份快照（资费反空 + 截面动量 + ZEC微观结构）..."):
                 try:
-                    sync_all_vps_snapshots(VPS_MIRROR_DB, VPS_CS_MOM_MIRROR_DB)
+                    sync_all_vps_snapshots(VPS_MIRROR_DB, VPS_CS_MOM_MIRROR_DB, ZEC_SIM_MIRROR_DB)
                     st.rerun()
                 except Exception as exc:
                     st.error(f"同步失败: {exc}")
 
     if is_cs_mom:
         _render_cs_mom_body(VPS_CS_MOM_MIRROR_DB)
+    elif is_zec_sim:
+        _render_zec_sim_body(ZEC_SIM_MIRROR_DB)
     else:
         _render_live_body(cfg, VPS_MIRROR_DB)
 

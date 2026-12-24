@@ -19,6 +19,10 @@ CS_MOM_MIRROR_DB = PROJECT_ROOT / "cs_mom_live" / "data" / "vps_dryrun_mirror.sq
 CS_MOM_REMOTE_DB = "/srv/market-structure-lab/cs_mom_live/data/cs_mom_live.sqlite3"
 CS_MOM_REMOTE_TMP = "/tmp/cs_mom_dryrun_snapshot.sqlite3"
 
+ZEC_SIM_MIRROR_DB = PROJECT_ROOT / "zec_micro_sim" / "data" / "vps_zec_micro_mirror.sqlite3"
+ZEC_SIM_REMOTE_DB = "/srv/market-structure-lab/zec_micro_sim/data/zec_micro_sim.sqlite3"
+ZEC_SIM_REMOTE_TMP = "/tmp/zec_micro_sim_snapshot.sqlite3"
+
 
 def _atomic_replace(tmp_local: Path, out_path: Path) -> None:
     for suffix in ("-wal", "-shm"):
@@ -81,22 +85,25 @@ def _sync_with_paramiko(out_path: Path) -> Path:
 def sync_all_vps_snapshots(
     funding_out: Path = VPS_MIRROR_DB,
     cs_mom_out: Path = CS_MOM_MIRROR_DB,
-) -> tuple[Path, Path]:
-    """一次连接同时拉取新加坡「资费反空实盘」与「截面动量模拟」两份只读快照。"""
+    zec_sim_out: Path = ZEC_SIM_MIRROR_DB,
+) -> tuple[Path, Path, Path]:
+    """一次连接同时拉取新加坡「资费反空实盘」「截面动量模拟」「ZEC微观结构模拟」三份只读快照。"""
     try:
         import paramiko  # noqa: F401
         res = _sync_batch_with_paramiko(
             [
                 (REMOTE_DB, REMOTE_TMP, funding_out),
                 (CS_MOM_REMOTE_DB, CS_MOM_REMOTE_TMP, cs_mom_out),
+                (ZEC_SIM_REMOTE_DB, ZEC_SIM_REMOTE_TMP, zec_sim_out),
             ]
         )
-        return res[0], res[1]
+        return res[0], res[1], res[2]
     except ImportError:
         proc = subprocess.run(
             [
                 "uv", "run", "--with", "paramiko", "python", "-m",
-                "funding_snipe_monitor.vps_sync", "--all", str(funding_out), str(cs_mom_out),
+                "funding_snipe_monitor.vps_sync", "--all",
+                str(funding_out), str(cs_mom_out), str(zec_sim_out),
             ],
             cwd=str(PROJECT_ROOT),
             capture_output=True,
@@ -106,7 +113,7 @@ def sync_all_vps_snapshots(
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()[-240:]
             raise RuntimeError(f"同步新加坡快照失败: {detail}")
-        return funding_out, cs_mom_out
+        return funding_out, cs_mom_out, zec_sim_out
 
 
 def sync_vps_snapshot(out_path: Path = VPS_MIRROR_DB) -> Path:
@@ -132,13 +139,19 @@ if __name__ == "__main__":
     if len(sys.argv) >= 2 and sys.argv[1] == "--all":
         f_out = Path(sys.argv[2]) if len(sys.argv) > 2 else VPS_MIRROR_DB
         c_out = Path(sys.argv[3]) if len(sys.argv) > 3 else CS_MOM_MIRROR_DB
-        p1, p2 = _sync_batch_with_paramiko(
+        z_out = Path(sys.argv[4]) if len(sys.argv) > 4 else ZEC_SIM_MIRROR_DB
+        p1, p2, p3 = _sync_batch_with_paramiko(
             [
                 (REMOTE_DB, REMOTE_TMP, f_out),
                 (CS_MOM_REMOTE_DB, CS_MOM_REMOTE_TMP, c_out),
+                (ZEC_SIM_REMOTE_DB, ZEC_SIM_REMOTE_TMP, z_out),
             ]
         )
-        print(f"OK: {p1.name} ({p1.stat().st_size}B), {p2.name} ({p2.stat().st_size}B)")
+        print(
+            f"OK: {p1.name} ({p1.stat().st_size}B), "
+            f"{p2.name} ({p2.stat().st_size}B), "
+            f"{p3.name} ({p3.stat().st_size}B)"
+        )
     else:
         target = Path(sys.argv[1]) if len(sys.argv) > 1 else VPS_MIRROR_DB
         p = _sync_with_paramiko(target)
