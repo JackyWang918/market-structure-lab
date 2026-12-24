@@ -384,18 +384,19 @@ def _render_cs_mom_body(db_path: Path) -> None:
         return
 
     cs_cfg = load_cs_mom_config()
-    legs = load_open_legs(db_path)
     real = cs_mom_realized_summary(db_path)
     with closing(open_cs_mom_db(db_path)) as db:
+        legs = [dict(r) for r in db.execute("SELECT * FROM open_legs ORDER BY side, symbol").fetchall()]
         closed_trades = [dict(r) for r in db.execute("SELECT * FROM closed_trades ORDER BY id DESC LIMIT 100").fetchall()]
         reb_logs = [dict(r) for r in db.execute("SELECT * FROM rebalance_logs ORDER BY id DESC LIMIT 60").fetchall()]
 
-    longs = [l for l in legs.values() if l.side == "LONG"]
-    shorts = [l for l in legs.values() if l.side == "SHORT"]
-    tot_unreal = sum(l.unrealized_pnl_usd for l in legs.values())
-    tot_open_fr = sum(l.funding_pnl_usd for l in legs.values())
-    tot_notional = sum(l.notional_usd for l in legs.values())
-    tot_margin = sum(l.margin_usd for l in legs.values())
+    target_lev = getattr(cs_cfg, "target_leverage", 10)
+    longs = [l for l in legs if l["side"] == "LONG"]
+    shorts = [l for l in legs if l["side"] == "SHORT"]
+    tot_unreal = sum(float(l["unrealized_pnl_usd"]) for l in legs)
+    tot_open_fr = sum(float(l["funding_pnl_usd"]) for l in legs)
+    tot_notional = sum(float(l["notional_usd"]) for l in legs)
+    tot_margin = sum(float(l.get("margin_usd", float(l["notional_usd"]) / max(1, int(l.get("leverage", target_lev))))) for l in legs)
     est_open_fee = tot_notional * cs_cfg.taker_fee_rate
     base_cap = max(1.0, cs_cfg.leg_notional_usd * 2 * cs_cfg.k_legs)
     tot_pnl = real["net"] + tot_unreal + tot_open_fr - est_open_fee
@@ -423,23 +424,27 @@ def _render_cs_mom_body(db_path: Path) -> None:
             st.caption("当前无持仓。")
         else:
             rows = []
-            for l in sorted(legs.values(), key=lambda x: (0 if x.side == "LONG" else 1, -x.unrealized_pnl_usd)):
-                pct = l.unrealized_pnl_usd / l.notional_usd * 100.0 if l.notional_usd > 0 else 0.0
+            for l in sorted(legs, key=lambda x: (0 if x["side"] == "LONG" else 1, -float(x["unrealized_pnl_usd"]))):
+                notional = float(l["notional_usd"])
+                unreal = float(l["unrealized_pnl_usd"])
+                lev = int(l.get("leverage", target_lev))
+                margin = float(l.get("margin_usd", notional / max(1, lev)))
+                pct = unreal / notional * 100.0 if notional > 0 else 0.0
                 rows.append(
                     {
-                        "币种": l.symbol,
-                        "方向": "🟢 LONG" if l.side == "LONG" else "🔴 SHORT",
-                        "实际杠杆": f"{l.leverage}x",
-                        "占用保证金(U)": round(l.margin_usd, 1),
-                        "30d排名": l.entry_vol_rank,
-                        "入场14d涨幅": f"{l.entry_mom_14d*100:+.1f}%",
-                        "开仓价": f"{l.entry_price:.6g}",
-                        "最新标记价": f"{l.last_mark_price:.6g}",
-                        "-20%止损价": f"{l.stop_price:.6g}",
-                        "浮盈 (U)": round(l.unrealized_pnl_usd, 2),
+                        "币种": l["symbol"],
+                        "方向": "🟢 LONG" if l["side"] == "LONG" else "🔴 SHORT",
+                        "实际杠杆": f"{lev}x",
+                        "占用保证金(U)": round(margin, 1),
+                        "30d排名": int(l["entry_vol_rank"]),
+                        "入场14d涨幅": f"{float(l['entry_mom_14d'])*100:+.1f}%",
+                        "开仓价": f"{float(l['entry_price']):.6g}",
+                        "最新标记价": f"{float(l['last_mark_price']):.6g}",
+                        "-20%止损价": f"{float(l['stop_price']):.6g}",
+                        "浮盈 (U)": round(unreal, 2),
                         "浮盈 (%)": f"{pct:+.2f}%",
-                        "持仓资费 (U)": round(l.funding_pnl_usd, 3),
-                        "开仓时间": _fmt_iso_bj(l.opened_at),
+                        "持仓资费 (U)": round(float(l["funding_pnl_usd"]), 3),
+                        "开仓时间": _fmt_iso_bj(l["opened_at"]),
                     }
                 )
             st.dataframe(rows, use_container_width=True, hide_index=True)
@@ -514,7 +519,7 @@ def _render_cs_mom_body(db_path: Path) -> None:
                 - **动态币池**：过去 30d 成交额 **Rank `{cs_cfg.rank_min}~{cs_cfg.rank_max}`**（上市满 30d，与主线 ETH 和 H3b Top 12 物理隔离）
                 - **核心打分**：每 8h（`00:00 / 08:00 / 16:00` 北京时间 `+45s`）按 **14d 涨跌幅**排序，多 Top `{cs_cfg.k_legs}` + 空 Bottom `{cs_cfg.k_legs}`
                 - **省手续费缓冲**：`buf={cs_cfg.rank_buffer}`（在仓未跌出前 10 / 倒数前 10 不换手）
-                - **风控与杠杆**：每腿固定名义 `{cs_cfg.leg_notional_usd:.0f} U`（可配置，共 `{base_cap:.0f} U`）；目标杠杆 **`{cs_cfg.target_leverage}x`**（单币平台上限更低时自动向下钳位，如 `5x`）；空头屏蔽 8h 资费 `≤ {cs_cfg.short_min_funding_8h*100:.2f}%`；每 60s 监测 **`-{cs_cfg.leg_stop_pct*100:.0f}%`** 单腿灾备硬止损
+                - **风控与杠杆**：每腿固定名义 `{cs_cfg.leg_notional_usd:.0f} U`（可配置，共 `{base_cap:.0f} U`）；目标杠杆 **`{target_lev}x`**（单币平台上限更低时自动向下钳位，如 `5x`）；空头屏蔽 8h 资费 `≤ {cs_cfg.short_min_funding_8h*100:.2f}%`；每 60s 监测 **`-{cs_cfg.leg_stop_pct*100:.0f}%`** 单腿灾备硬止损
                 """
             )
 
@@ -542,7 +547,7 @@ def main() -> None:
 
     with col_title:
         if is_cs_mom:
-            st.title("📊 「截面动量轮动」新加坡模拟面板")
+            st.title("📊 截面动量 · 新加坡模拟")
         else:
             st.title("📡 「资费反空」监控与收益面板")
 
