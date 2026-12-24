@@ -1,0 +1,554 @@
+"""玩法 1（CVD 避雷针做市）与玩法 2（爆量插针狙击）的实时盘口模拟引擎。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from .config import CvdMakerConfig, MMR, SpikeSniperConfig
+from .microstructure import MicrostructureTracker
+
+
+@dataclass
+class ActiveQuote:
+    side: str          # "BUY" | "SELL"
+    price: float
+    notional: float
+    placed_ts_ms: int
+    reason: str = ""
+
+
+class PaperAccount:
+    """单向净仓位模拟账户（严格计算手续费、均价、浮盈亏、最大回撤）。"""
+
+    def __init__(self, strategy_name: str, initial_capital: float) -> None:
+        self.strategy_name = strategy_name
+        self.initial_capital = initial_capital
+        self.cash: float = initial_capital
+        self.qty: float = 0.0          # >0 多单, <0 空单
+        self.avg_entry: float = 0.0
+        self.inv_units: int = 0
+        self.total_fees: float = 0.0
+        self.trades_count: int = 0
+        self.peak_equity: float = initial_capital
+        self.max_dd_pct: float = 0.0
+        self.liquidated: bool = False
+
+    def unrealized_pnl(self, mark_price: float) -> float:
+        if self.qty > 0:
+            return self.qty * (mark_price - self.avg_entry)
+        if self.qty < 0:
+            return (-self.qty) * (self.avg_entry - mark_price)
+        return 0.0
+
+    def notional(self, mark_price: float) -> float:
+        return abs(self.qty) * mark_price
+
+    def equity(self, mark_price: float) -> float:
+        if self.liquidated:
+            return 0.0
+        return self.cash + self.unrealized_pnl(mark_price)
+
+    def update_drawdown(self, mark_price: float) -> None:
+        if self.liquidated or mark_price <= 0:
+            return
+        eq = self.equity(mark_price)
+        if eq > self.peak_equity:
+            self.peak_equity = eq
+        if self.peak_equity > 0:
+            dd = (self.peak_equity - eq) / self.peak_equity * 100.0
+            if dd > self.max_dd_pct:
+                self.max_dd_pct = dd
+        if eq <= self.notional(mark_price) * MMR:
+            self.liquidated = True
+            self.cash = 0.0
+            self.qty = 0.0
+            self.avg_entry = 0.0
+            self.inv_units = 0
+
+    def execute_unit_fill(
+        self,
+        *,
+        ts_ms: int,
+        side: str,
+        price: float,
+        unit_notional: float,
+        fee_rate: float,
+        flow_ratio: float,
+        reason: str,
+    ) -> dict[str, Any]:
+        """按 1 份单位成交（开仓/加仓按 unit_notional，减仓按均分持仓，归零无残留）。"""
+        realized = 0.0
+        if side == "BUY":
+            if self.inv_units >= 0:
+                action = "OPEN_LONG" if self.inv_units == 0 else "ADD_LONG"
+                fill_qty = unit_notional / price
+                new_qty = self.qty + fill_qty
+                self.avg_entry = (
+                    (self.qty * self.avg_entry + fill_qty * price) / new_qty
+                    if self.qty > 0
+                    else price
+                )
+                self.qty = new_qty
+                self.inv_units += 1
+            else:
+                action = "CLOSE_SHORT" if self.inv_units == -1 else "REDUCE_SHORT"
+                fill_qty = (-self.qty) / (-self.inv_units)
+                realized = fill_qty * (self.avg_entry - price)
+                self.cash += realized
+                self.qty += fill_qty
+                self.inv_units += 1
+                if self.inv_units == 0:
+                    self.qty = 0.0
+                    self.avg_entry = 0.0
+        else:  # SELL
+            if self.inv_units <= 0:
+                action = "OPEN_SHORT" if self.inv_units == 0 else "ADD_SHORT"
+                fill_qty = unit_notional / price
+                new_abs = (-self.qty) + fill_qty
+                self.avg_entry = (
+                    ((-self.qty) * self.avg_entry + fill_qty * price) / new_abs
+                    if self.qty < 0
+                    else price
+                )
+                self.qty = -new_abs
+                self.inv_units -= 1
+            else:
+                action = "CLOSE_LONG" if self.inv_units == 1 else "REDUCE_LONG"
+                fill_qty = self.qty / self.inv_units
+                realized = fill_qty * (price - self.avg_entry)
+                self.cash += realized
+                self.qty -= fill_qty
+                self.inv_units -= 1
+                if self.inv_units == 0:
+                    self.qty = 0.0
+                    self.avg_entry = 0.0
+
+        notional = fill_qty * price
+        fee = notional * fee_rate
+        self.cash -= fee
+        self.total_fees += fee
+        self.trades_count += 1
+        self.update_drawdown(price)
+
+        return {
+            "ts_ms": ts_ms,
+            "strategy": self.strategy_name,
+            "side": side,
+            "action": action,
+            "price": price,
+            "qty": fill_qty,
+            "notional": notional,
+            "fee": fee,
+            "realized_pnl": realized,
+            "inv_units": self.inv_units,
+            "flow_ratio": flow_ratio,
+            "reason": reason,
+        }
+
+    def flatten_all(
+        self,
+        *,
+        ts_ms: int,
+        price: float,
+        fee_rate: float,
+        flow_ratio: float,
+        reason: str,
+    ) -> dict[str, Any] | None:
+        """市价全平当前所有净仓位（用于硬止损或超时强平）。"""
+        if self.inv_units == 0 or self.qty == 0.0:
+            return None
+        if self.qty > 0:
+            side = "SELL"
+            action = "STOP_LONG"
+            fill_qty = self.qty
+            realized = fill_qty * (price - self.avg_entry)
+        else:
+            side = "BUY"
+            action = "STOP_SHORT"
+            fill_qty = -self.qty
+            realized = fill_qty * (self.avg_entry - price)
+
+        notional = fill_qty * price
+        fee = notional * fee_rate
+        self.cash += realized - fee
+        self.total_fees += fee
+        self.trades_count += 1
+        self.qty = 0.0
+        self.avg_entry = 0.0
+        self.inv_units = 0
+        self.update_drawdown(price)
+
+        return {
+            "ts_ms": ts_ms,
+            "strategy": self.strategy_name,
+            "side": side,
+            "action": action,
+            "price": price,
+            "qty": fill_qty,
+            "notional": notional,
+            "fee": fee,
+            "realized_pnl": realized,
+            "inv_units": 0,
+            "flow_ratio": flow_ratio,
+            "reason": reason,
+        }
+
+    def snapshot(self, ts_ms: int, tracker: MicrostructureTracker) -> dict[str, Any]:
+        mark = tracker.mid
+        self.update_drawdown(mark)
+        return {
+            "ts_ms": ts_ms,
+            "strategy": self.strategy_name,
+            "mark_price": mark,
+            "cash_balance": self.cash,
+            "unrealized_pnl": self.unrealized_pnl(mark),
+            "equity": self.equity(mark),
+            "max_dd_pct": self.max_dd_pct,
+            "inv_units": self.inv_units,
+            "notional": self.notional(mark),
+            "flow_ratio_60s": tracker.flow_ratio(60.0, ts_ms),
+            "atr_pct": tracker.atr_pct(60),
+            "trades_count": self.trades_count,
+            "total_fees": self.total_fees,
+        }
+
+
+class CvdMakerSim:
+    """玩法 1：CVD 订单流避雷针 + 动态 ATR 做市 + 轻仓成本保护 + 5% 硬止损。"""
+
+    NAME = "play1_cvd_mm"
+
+    def __init__(self, cfg: CvdMakerConfig | None = None) -> None:
+        self.cfg = cfg or CvdMakerConfig()
+        self.account = PaperAccount(self.NAME, self.cfg.initial_capital)
+        self.bid_quote: ActiveQuote | None = None
+        self.ask_quote: ActiveQuote | None = None
+        self._last_refresh_ms: int = 0
+        self._last_block_state: int = 0  # +1 停空, -1 停多, 0 双边正常
+
+    def on_tick(self, ts_ms: int, tracker: MicrostructureTracker) -> list[dict[str, Any]]:
+        if self.account.liquidated or tracker.best_bid <= 0 or tracker.best_ask <= 0:
+            return []
+
+        fills: list[dict[str, Any]] = []
+        flow = tracker.flow_ratio(self.cfg.cvd_window_sec, ts_ms)
+
+        # 1. 硬止损检查（按当前盘口对手价）
+        if self.account.inv_units != 0 and self.cfg.stop_loss_pct > 0:
+            if self.account.inv_units > 0:
+                stop_px = self.account.avg_entry * (1.0 - self.cfg.stop_loss_pct)
+                if tracker.best_bid <= stop_px:
+                    exec_px = tracker.best_bid * (1.0 - self.cfg.stop_slippage)
+                    ev = self.account.flatten_all(
+                        ts_ms=ts_ms,
+                        price=exec_px,
+                        fee_rate=self.cfg.taker_fee,
+                        flow_ratio=flow,
+                        reason=f"hard_stop_loss_{self.cfg.stop_loss_pct*100:.1f}%",
+                    )
+                    if ev:
+                        fills.append(ev)
+                    self.bid_quote = None
+                    self.ask_quote = None
+                    self._last_refresh_ms = 0
+                    return fills
+            else:
+                stop_px = self.account.avg_entry * (1.0 + self.cfg.stop_loss_pct)
+                if tracker.best_ask >= stop_px:
+                    exec_px = tracker.best_ask * (1.0 + self.cfg.stop_slippage)
+                    ev = self.account.flatten_all(
+                        ts_ms=ts_ms,
+                        price=exec_px,
+                        fee_rate=self.cfg.taker_fee,
+                        flow_ratio=flow,
+                        reason=f"hard_stop_loss_{self.cfg.stop_loss_pct*100:.1f}%",
+                    )
+                    if ev:
+                        fills.append(ev)
+                    self.bid_quote = None
+                    self.ask_quote = None
+                    self._last_refresh_ms = 0
+                    return fills
+
+        # 2. 检查当前挂单是否被盘口严格穿透成交
+        #    Maker 买单：best_ask <= bid_price 必成交
+        #    Maker 卖单：best_bid >= ask_price 必成交
+        filled_any = False
+        if self.bid_quote is not None and tracker.best_ask <= self.bid_quote.price:
+            ev = self.account.execute_unit_fill(
+                ts_ms=ts_ms,
+                side="BUY",
+                price=self.bid_quote.price,
+                unit_notional=self.cfg.order_notional,
+                fee_rate=self.cfg.maker_fee,
+                flow_ratio=flow,
+                reason=self.bid_quote.reason,
+            )
+            fills.append(ev)
+            self.bid_quote = None
+            filled_any = True
+        elif self.ask_quote is not None and tracker.best_bid >= self.ask_quote.price:
+            ev = self.account.execute_unit_fill(
+                ts_ms=ts_ms,
+                side="SELL",
+                price=self.ask_quote.price,
+                unit_notional=self.cfg.order_notional,
+                fee_rate=self.cfg.maker_fee,
+                flow_ratio=flow,
+                reason=self.ask_quote.reason,
+            )
+            fills.append(ev)
+            self.ask_quote = None
+            filled_any = True
+
+        # 3. CVD 避雷针状态判断
+        if flow > self.cfg.cvd_block_threshold:
+            block_state = 1   # 资金疯狂扫货 -> 暂停新开空单
+        elif flow < -self.cfg.cvd_block_threshold:
+            block_state = -1  # 资金疯狂砸盘 -> 暂停新开多单
+        else:
+            block_state = 0
+
+        need_refresh = (
+            filled_any
+            or self._last_refresh_ms == 0
+            or block_state != self._last_block_state
+            or (ts_ms - self._last_refresh_ms) >= int(self.cfg.quote_refresh_sec * 1000)
+        )
+        if need_refresh:
+            self._refresh_quotes(ts_ms, tracker, block_state)
+            self._last_block_state = block_state
+            self._last_refresh_ms = ts_ms
+
+        self.account.update_drawdown(tracker.mid)
+        return fills
+
+    def _refresh_quotes(self, ts_ms: int, tracker: MicrostructureTracker, block_state: int) -> None:
+        mid = tracker.mid
+        hs = tracker.atr_pct(60) * self.cfg.atr_mult
+        hs = max(self.cfg.min_half_spread, min(self.cfg.max_half_spread, hs))
+
+        inv = self.account.inv_units
+        center = mid * (1.0 - self.cfg.skew_ratio * hs * inv)
+        bid_px = center * (1.0 - hs)
+        ask_px = center * (1.0 + hs)
+
+        # 轻仓成本价保护（ProtU = 5）
+        if self.cfg.protect_max_units > 0 and inv != 0:
+            if inv > 0:
+                bid_px = min(bid_px, self.account.avg_entry * (1.0 - hs))
+                if inv <= self.cfg.protect_max_units:
+                    ask_px = max(ask_px, self.account.avg_entry * (1.0 + self.cfg.profit_floor))
+            else:
+                ask_px = max(ask_px, self.account.avg_entry * (1.0 + hs))
+                if (-inv) <= self.cfg.protect_max_units:
+                    bid_px = min(bid_px, self.account.avg_entry * (1.0 - self.cfg.profit_floor))
+
+        # Post-Only 约束：不跨盘口吃单
+        bid_px = min(bid_px, tracker.best_bid)
+        ask_px = max(ask_px, tracker.best_ask)
+
+        # 买单资格：减空单始终允许；新开/加多单需未达上限且未被 CVD 砸盘避雷针拦截
+        allow_buy = (inv < 0) or (inv < self.cfg.max_units and block_state != -1)
+        # 卖单资格：减多单始终允许；新开/加空单需未达上限且未被 CVD 扫货避雷针拦截
+        allow_sell = (inv > 0) or (inv > -self.cfg.max_units and block_state != 1)
+
+        self.bid_quote = (
+            ActiveQuote("BUY", bid_px, self.cfg.order_notional, ts_ms, f"cvd_mm_hs={hs*100:.2f}%")
+            if allow_buy
+            else None
+        )
+        self.ask_quote = (
+            ActiveQuote("SELL", ask_px, self.cfg.order_notional, ts_ms, f"cvd_mm_hs={hs*100:.2f}%")
+            if allow_sell
+            else None
+        )
+
+    def status_dict(self, ts_ms: int, tracker: MicrostructureTracker) -> dict[str, Any]:
+        snap = self.account.snapshot(ts_ms, tracker)
+        snap["bid_quote"] = round(self.bid_quote.price, 4) if self.bid_quote else None
+        snap["ask_quote"] = round(self.ask_quote.price, 4) if self.ask_quote else None
+        snap["cvd_block"] = self._last_block_state
+        return snap
+
+
+class SpikeSniperSim:
+    """玩法 2：爆量插针 + 20 秒订单流拐头狙击（快进快出，绝不扛单）。"""
+
+    NAME = "play2_spike_sniper"
+
+    def __init__(self, cfg: SpikeSniperConfig | None = None) -> None:
+        self.cfg = cfg or SpikeSniperConfig()
+        self.account = PaperAccount(self.NAME, self.cfg.initial_capital)
+        self.state: str = "IDLE"  # IDLE | ARMED_LONG | ARMED_SHORT | PENDING_ENTRY | IN_POSITION
+        self.armed_until_ms: int = 0
+        self.spike_extreme: float = 0.0
+        self.entry_quote: ActiveQuote | None = None
+        self.tp_quote: ActiveQuote | None = None
+        self.sl_price: float = 0.0
+        self.entry_ts_ms: int = 0
+        self.cooldown_until_ms: int = 0
+
+    def on_tick(self, ts_ms: int, tracker: MicrostructureTracker) -> list[dict[str, Any]]:
+        if self.account.liquidated or tracker.best_bid <= 0 or tracker.best_ask <= 0:
+            return []
+
+        fills: list[dict[str, Any]] = []
+        flow20 = tracker.flow_ratio(self.cfg.confirm_window_sec, ts_ms)
+
+        # 状态 1：持仓中 -> 检查止盈 / 硬止损 / 15 分钟超时强平
+        if self.state == "IN_POSITION" and self.account.inv_units != 0:
+            is_long = self.account.inv_units > 0
+            # 硬止损优先
+            if (is_long and tracker.best_bid <= self.sl_price) or (
+                not is_long and tracker.best_ask >= self.sl_price
+            ):
+                exec_px = (
+                    tracker.best_bid * (1.0 - self.cfg.stop_slippage)
+                    if is_long
+                    else tracker.best_ask * (1.0 + self.cfg.stop_slippage)
+                )
+                ev = self.account.flatten_all(
+                    ts_ms=ts_ms,
+                    price=exec_px,
+                    fee_rate=self.cfg.taker_fee,
+                    flow_ratio=flow20,
+                    reason="sniper_stop_loss",
+                )
+                if ev:
+                    fills.append(ev)
+                self._reset_to_idle(ts_ms)
+                return fills
+
+            # Maker 止盈穿透检查
+            if self.tp_quote is not None:
+                tp_hit = (
+                    (is_long and tracker.best_bid >= self.tp_quote.price)
+                    or (not is_long and tracker.best_ask <= self.tp_quote.price)
+                )
+                if tp_hit:
+                    ev = self.account.execute_unit_fill(
+                        ts_ms=ts_ms,
+                        side=self.tp_quote.side,
+                        price=self.tp_quote.price,
+                        unit_notional=self.cfg.order_notional,
+                        fee_rate=self.cfg.maker_fee,
+                        flow_ratio=flow20,
+                        reason="sniper_take_profit",
+                    )
+                    fills.append(ev)
+                    self._reset_to_idle(ts_ms)
+                    return fills
+
+            # 最长持仓超时强平（绝不过夜扛单）
+            if (ts_ms - self.entry_ts_ms) >= int(self.cfg.max_hold_sec * 1000):
+                exec_px = tracker.best_bid if is_long else tracker.best_ask
+                ev = self.account.flatten_all(
+                    ts_ms=ts_ms,
+                    price=exec_px,
+                    fee_rate=self.cfg.taker_fee,
+                    flow_ratio=flow20,
+                    reason="sniper_max_hold_timeout",
+                )
+                if ev:
+                    fills.append(ev)
+                self._reset_to_idle(ts_ms)
+                return fills
+
+            self.account.update_drawdown(tracker.mid)
+            return fills
+
+        # 状态 2：Maker 进场单等待成交
+        if self.state == "PENDING_ENTRY" and self.entry_quote is not None:
+            q = self.entry_quote
+            hit = (
+                (q.side == "BUY" and tracker.best_ask <= q.price)
+                or (q.side == "SELL" and tracker.best_bid >= q.price)
+            )
+            if hit:
+                ev = self.account.execute_unit_fill(
+                    ts_ms=ts_ms,
+                    side=q.side,
+                    price=q.price,
+                    unit_notional=self.cfg.order_notional,
+                    fee_rate=self.cfg.maker_fee,
+                    flow_ratio=flow20,
+                    reason=q.reason,
+                )
+                fills.append(ev)
+                self.entry_quote = None
+                self.entry_ts_ms = ts_ms
+                self.state = "IN_POSITION"
+                if q.side == "BUY":
+                    tp_px = q.price * (1.0 + self.cfg.tp_pct)
+                    self.tp_quote = ActiveQuote("SELL", tp_px, self.cfg.order_notional, ts_ms, "sniper_tp")
+                    self.sl_price = q.price * (1.0 - self.cfg.sl_pct)
+                else:
+                    tp_px = q.price * (1.0 - self.cfg.tp_pct)
+                    self.tp_quote = ActiveQuote("BUY", tp_px, self.cfg.order_notional, ts_ms, "sniper_tp")
+                    self.sl_price = q.price * (1.0 + self.cfg.sl_pct)
+                return fills
+
+            if (ts_ms - q.placed_ts_ms) >= int(self.cfg.entry_timeout_sec * 1000):
+                self.entry_quote = None
+                self.state = "IDLE"
+            return fills
+
+        # 冷却期内不寻找新信号
+        if ts_ms < self.cooldown_until_ms:
+            return fills
+
+        # 状态 3：已捕捉到爆量插针，等待 20 秒订单流拐头确认
+        if self.state == "ARMED_LONG":
+            if ts_ms > self.armed_until_ms:
+                self.state = "IDLE"
+            elif flow20 >= self.cfg.confirm_flow_flip:
+                self.entry_quote = ActiveQuote(
+                    "BUY", tracker.best_bid, self.cfg.order_notional, ts_ms,
+                    f"spike_dump_flip_f20={flow20:+.2f}",
+                )
+                self.state = "PENDING_ENTRY"
+            return fills
+
+        if self.state == "ARMED_SHORT":
+            if ts_ms > self.armed_until_ms:
+                self.state = "IDLE"
+            elif flow20 <= -self.cfg.confirm_flow_flip:
+                self.entry_quote = ActiveQuote(
+                    "SELL", tracker.best_ask, self.cfg.order_notional, ts_ms,
+                    f"spike_pump_flip_f20={flow20:+.2f}",
+                )
+                self.state = "PENDING_ENTRY"
+            return fills
+
+        # 状态 4：IDLE -> 监测当前 1m K 线是否出现爆量急拉/急砸
+        bar = tracker.current_bar
+        if bar is not None and tracker.closed_bars_count >= 5:
+            vol_ratio = tracker.current_volume_ratio(30)
+            ret = bar.return_pct
+            if vol_ratio >= self.cfg.vol_spike_mult and abs(ret) >= self.cfg.price_spike_pct:
+                self.armed_until_ms = ts_ms + int(self.cfg.arm_ttl_sec * 1000)
+                if ret <= -self.cfg.price_spike_pct:
+                    self.state = "ARMED_LONG"
+                    self.spike_extreme = bar.low
+                else:
+                    self.state = "ARMED_SHORT"
+                    self.spike_extreme = bar.high
+
+        return fills
+
+    def _reset_to_idle(self, ts_ms: int) -> None:
+        self.state = "IDLE"
+        self.entry_quote = None
+        self.tp_quote = None
+        self.sl_price = 0.0
+        self.cooldown_until_ms = ts_ms + int(self.cfg.cooldown_sec * 1000)
+
+    def status_dict(self, ts_ms: int, tracker: MicrostructureTracker) -> dict[str, Any]:
+        snap = self.account.snapshot(ts_ms, tracker)
+        snap["sniper_state"] = self.state
+        snap["entry_quote"] = round(self.entry_quote.price, 4) if self.entry_quote else None
+        snap["tp_quote"] = round(self.tp_quote.price, 4) if self.tp_quote else None
+        snap["sl_price"] = round(self.sl_price, 4) if self.sl_price > 0 else None
+        return snap

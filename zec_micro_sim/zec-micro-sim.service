@@ -1,0 +1,16 @@
+[Unit]
+Description=ZECUSDT Microstructure Dual Paper Simulator (CVD Maker + Spike Sniper)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/srv/market-structure-lab
+ExecStart=/srv/market-structure-lab/.venv/bin/python -X utf8 -m zec_micro_sim run --log-interval 60
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
