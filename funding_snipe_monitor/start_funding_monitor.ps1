@@ -20,18 +20,11 @@ foreach ($p in $old) {
 }
 if ($old) { Start-Sleep -Seconds 1 }
 
-Write-Host "启动 funding_snipe_monitor 全市场监听与模拟成交守护进程..."
-Start-Process -FilePath $python -WorkingDirectory $root `
-    -ArgumentList @('-X', 'utf8', '-m', 'funding_snipe_monitor', 'run') `
-    -WindowStyle Hidden `
-    -RedirectStandardOutput (Join-Path $logDir 'worker.out.log') `
-    -RedirectStandardError (Join-Path $logDir 'worker.err.log')
-
-Write-Host "启动本地监控面板 http://127.0.0.1:$Port ..."
+Write-Host "启动本地只读监控面板 http://127.0.0.1:$Port ..."
 Start-Process -FilePath $python -WorkingDirectory $root `
     -ArgumentList @('-X', 'utf8', '-m', 'funding_snipe_monitor', 'dashboard', '--port', "$Port") `
     -WindowStyle Hidden `
     -RedirectStandardOutput (Join-Path $logDir 'dashboard.out.log') `
     -RedirectStandardError (Join-Path $logDir 'dashboard.err.log')
 
-Write-Host "完成！请打开 http://127.0.0.1:$Port 查看实时监听与模拟盘收益面板。"
+Write-Host "完成！请打开 http://127.0.0.1:$Port 查看新加坡「资费反空实盘 & 截面动量模拟」只读监控面板。"

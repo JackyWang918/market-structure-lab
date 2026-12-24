@@ -1,4 +1,4 @@
-"""极端资金费率监听与模拟/新加坡实盘本地监控面板。
+"""极端资金费率（新加坡实盘）与截面动量（新加坡模拟）本地只读监控面板。
 
 启动方式：
     uv run python -m funding_snipe_monitor dashboard --port 8520
@@ -20,9 +20,9 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from cs_mom_live.config import load_config as load_cs_mom_config
-from cs_mom_live.storage import get_realized_summary as cs_mom_realized_summary, load_open_legs, open_db as open_cs_mom_db
-from cs_mom_live.vps_sync import VPS_CS_MOM_MIRROR_DB, sync_cs_mom_snapshot
-from funding_snipe_monitor.config import DB_PATH, DISPLAY_ZONE, load_config
+from cs_mom_live.storage import get_realized_summary as cs_mom_realized_summary, open_db as open_cs_mom_db
+from cs_mom_live.vps_sync import VPS_CS_MOM_MIRROR_DB
+from funding_snipe_monitor.config import DISPLAY_ZONE, load_config
 from funding_snipe_monitor.storage import (
     list_all_trades,
     list_equity_curve,
@@ -35,7 +35,6 @@ if not hasattr(_vps_sync_mod, "sync_all_vps_snapshots"):
     importlib.reload(_vps_sync_mod)
 VPS_MIRROR_DB = _vps_sync_mod.VPS_MIRROR_DB
 sync_all_vps_snapshots = _vps_sync_mod.sync_all_vps_snapshots
-from funding_snipe_monitor.worker import FundingMonitorWorker
 
 STATUS_LABELS = {
     "OPEN": "🔴 持仓中",
@@ -128,9 +127,9 @@ def make_equity_chart(curve: list[dict], ref_equity: float) -> go.Figure:
     return fig
 
 
-def _render_live_body(cfg, db_path: Path, is_vps_view: bool) -> None:
-    if is_vps_view and not db_path.is_file():
-        st.info("尚未拉取新加坡实盘镜像，请点击右上角「🔄 同步新加坡实盘」拉取最新只读快照。")
+def _render_live_body(cfg, db_path: Path) -> None:
+    if not db_path.is_file():
+        st.info("尚未拉取新加坡实盘镜像，请点击右上角「🔄 同步新加坡数据」拉取最新只读快照。")
         return
 
     summary = read_monitor_summary(db_path)
@@ -139,10 +138,7 @@ def _render_live_body(cfg, db_path: Path, is_vps_view: bool) -> None:
     curve = list_equity_curve(db_path)
     logs = list_recent_logs(db_path, limit=120)
 
-    last_scan_ms = int(summary.get("last_scan_ms", "0"))
     now_ms = int(datetime.now(UTC).timestamp() * 1000)
-    heartbeat_age = (now_ms - last_scan_ms) // 1000 if last_scan_ms else 999999
-    worker_alive = heartbeat_age <= 60
 
     main_trades = [t for t in trades if t.get("mode") != "POS_DRY_RUN"]
     pos_dryrun_trades = [t for t in trades if t.get("mode") == "POS_DRY_RUN"]
@@ -154,19 +150,12 @@ def _render_live_body(cfg, db_path: Path, is_vps_view: bool) -> None:
     # 核心指标卡片
     c1, c2, c3, c4, c5, c6 = st.columns(6)
     with c1:
-        if is_vps_view:
-            mtime_ms = int(db_path.stat().st_mtime * 1000)
-            st.metric(
-                "新加坡镜像快照",
-                "🇸🇬 LIVE 只读",
-                f"同步于 {fmt_ts(mtime_ms)}",
-            )
-        else:
-            st.metric(
-                "后台监听状态",
-                "🟢 运行中" if worker_alive else "🔴 未运行/超时",
-                f"心跳 {heartbeat_age}s 前 · {summary.get('data_source', 'WS')}" if last_scan_ms else "尚未扫描",
-            )
+        mtime_ms = int(db_path.stat().st_mtime * 1000)
+        st.metric(
+            "新加坡镜像快照",
+            "🇸🇬 LIVE 只读",
+            f"同步于 {fmt_ts(mtime_ms)}",
+        )
     with c2:
         st.metric(
             "全市场覆盖 / 观察池",
@@ -175,13 +164,13 @@ def _render_live_body(cfg, db_path: Path, is_vps_view: bool) -> None:
         )
     with c3:
         st.metric(
-            "合约钱包余额" if is_vps_view else "模拟账户净值",
+            "合约钱包余额",
             f"{current_equity:.2f} U",
             f"策略累计 {stats['total_pnl']:+.2f} U ({stats['total_ret']*100:+.2f}%)",
         )
     with c4:
         st.metric(
-            "实盘成交笔数" if is_vps_view else "模拟成交笔数",
+            "实盘成交笔数",
             f"{stats['closed_count']} 笔",
             f"当前持仓 {stats['open_count']} 笔",
         )
@@ -192,11 +181,10 @@ def _render_live_body(cfg, db_path: Path, is_vps_view: bool) -> None:
             f"PF {stats['pf']:.2f}" if stats["closed_count"] else "等待首笔成交",
         )
     with c6:
-        size_hint = f"固定 {cfg.live_notional_usdt:.0f}U · 逐仓{cfg.live_leverage}x" if is_vps_view else f"单笔名义 {cfg.position_notional_ratio:.1f}x"
         st.metric(
             "策略最大回撤",
             f"{stats['max_dd']*100:.2f}%",
-            size_hint,
+            f"固定 {cfg.live_notional_usdt:.0f}U · 逐仓{cfg.live_leverage}x",
         )
 
     last_err = summary.get("last_error", "")
@@ -311,8 +299,7 @@ def _render_live_body(cfg, db_path: Path, is_vps_view: bool) -> None:
         else:
             st.info("暂无净值曲线数据。")
 
-        title_sub = "🧾 新加坡实盘成交台账（含实测滑点与币安订单号）" if is_vps_view else "🧾 本地模拟成交记录"
-        st.subheader(title_sub)
+        st.subheader("🧾 新加坡实盘成交台账（含实测滑点与币安订单号）")
         if main_trades:
             t_rows = []
             for t in main_trades:
@@ -421,33 +408,17 @@ def _render_live_body(cfg, db_path: Path, is_vps_view: bool) -> None:
                 st.caption("暂无日志。")
         with col_r:
             st.subheader("⚙️ 当前策略规则")
-            if is_vps_view:
-                st.markdown(
-                    f"""
-                    - **视图模式**：🇸🇬 新加坡实盘（本地只读镜像，绝不触碰远端下单）
-                    - **开空条件**：结前 `20s ~ 65s` · 预测资费 `≤ {cfg.trigger_neg_fr*100:.2f}%` · 30m量 `≥ {cfg.min_vol_30m_usdt/1e6:.1f}M U`
-                    - **实盘仓位**：单笔固定 **`{cfg.live_notional_usdt:.0f} U`** 名义 · 逐仓 **`{cfg.live_leverage}x`**（占 `{cfg.live_notional_usdt/cfg.live_leverage:.0f} U`）
-                    - **并发与留底**：同整点最多 `{cfg.max_concurrent_positions}` 笔 · 可用余额留底 `≥ {cfg.live_min_avail_usdt:.0f} U` 保护主线
-                    - **服务端风控**：开仓即挂币安 `STOP_MARKET` `+{cfg.stop_loss_pct*100:.0f}%` 硬止损 · 结后 `{cfg.hold_after_settle_sec // 60}m` 平仓撤单
-                    - **正费率副策略（仅 DRY_RUN）**：预测资费 `≥ +{cfg.trigger_pos_fr*100:.2f}%` · 30m量 `≥ {cfg.pos_min_vol_30m_usdt/1e6:.1f}M U` · `ask1` 开多 / `bid1` 平多 · 固定 `{cfg.pos_dryrun_notional_usdt:.0f} U` 独立模拟记账（绝不下实盘）
-                    - **屏蔽标的**：`ETHUSDT` / `BTCUSDT`
-                    """
-                )
-            else:
-                st.markdown(
-                    f"""
-                    - **视图模式**：🖥️ 本地模拟盘（DRY_RUN）
-                    - **开空条件**：结前 `20s ~ 65s` · 预测资费 `≤ {cfg.trigger_neg_fr*100:.2f}%` · 30m量 `≥ {cfg.min_vol_30m_usdt/1e6:.1f}M U`
-                    - **模拟仓位**：初始 `{cfg.initial_equity_usdt:.0f} U`，单笔 `{cfg.position_notional_ratio:.1f}x` 净值，最多 `{cfg.max_concurrent_positions}` 笔
-                    - **出场风控**：盘中 `ask1` `+{cfg.stop_loss_pct*100:.0f}%` 止损，否则结后 `{cfg.hold_after_settle_sec // 60}m` 平仓
-                    - **正费率副策略（仅 DRY_RUN）**：预测资费 `≥ +{cfg.trigger_pos_fr*100:.2f}%` · 30m量 `≥ {cfg.pos_min_vol_30m_usdt/1e6:.1f}M U` · `ask1` 开多 / `bid1` 平多 · 固定 `{cfg.pos_dryrun_notional_usdt:.0f} U` 独立模拟记账
-                    """
-                )
-
-
-@st.fragment(run_every=5)
-def _live_body_auto(cfg, db_path: Path, is_vps_view: bool) -> None:
-    _render_live_body(cfg, db_path, is_vps_view)
+            st.markdown(
+                f"""
+                - **视图模式**：🇸🇬 新加坡实盘（本地只读镜像，绝不触碰远端下单）
+                - **开空条件**：结前 `20s ~ 65s` · 预测资费 `≤ {cfg.trigger_neg_fr*100:.2f}%` · 30m量 `≥ {cfg.min_vol_30m_usdt/1e6:.1f}M U`
+                - **实盘仓位**：单笔固定 **`{cfg.live_notional_usdt:.0f} U`** 名义 · 逐仓 **`{cfg.live_leverage}x`**（占 `{cfg.live_notional_usdt/cfg.live_leverage:.0f} U`）
+                - **并发与留底**：同整点最多 `{cfg.max_concurrent_positions}` 笔 · 可用余额留底 `≥ {cfg.live_min_avail_usdt:.0f} U` 保护主线
+                - **服务端风控**：开仓即挂币安 `STOP_MARKET` `+{cfg.stop_loss_pct*100:.0f}%` 硬止损 · 结后 `{cfg.hold_after_settle_sec // 60}m` 平仓撤单
+                - **正费率副策略（仅 DRY_RUN）**：预测资费 `≥ +{cfg.trigger_pos_fr*100:.2f}%` · 30m量 `≥ {cfg.pos_min_vol_30m_usdt/1e6:.1f}M U` · `ask1` 开多 / `bid1` 平多 · 固定 `{cfg.pos_dryrun_notional_usdt:.0f} U` 独立模拟记账（绝不下实盘）
+                - **屏蔽标的**：`ETHUSDT` / `BTCUSDT`
+                """
+            )
 
 
 def _fmt_iso_bj(iso_str: str) -> str:
@@ -459,7 +430,7 @@ def _fmt_iso_bj(iso_str: str) -> str:
 
 def _render_cs_mom_body(db_path: Path) -> None:
     if not db_path.is_file():
-        st.info("尚未拉取新加坡截面动量模拟盘镜像，请点击右上角「🔄 同步新加坡模拟盘」拉取最新只读快照。")
+        st.info("尚未拉取新加坡截面动量模拟盘镜像，请点击右上角「🔄 同步新加坡数据」拉取最新只读快照。")
         return
 
     cs_cfg = load_cs_mom_config()
@@ -611,50 +582,37 @@ def main() -> None:
     )
     cfg = load_config()
 
-    col_title, col_view, col_btn = st.columns([4.2, 3.8, 1.8])
+    col_title, col_view, col_btn = st.columns([4.6, 3.4, 1.8])
     with col_view:
         st.write("")
         view_choice = st.radio(
             "数据源",
-            ["🇸🇬 资费反空·实盘", "🖥️ 资费反空·本地", "📊 截面动量·SG模拟"],
+            ["🇸🇬 资费反空·实盘", "📊 截面动量·SG模拟"],
             horizontal=True,
             label_visibility="collapsed",
         )
     is_cs_mom = view_choice.startswith("📊")
-    is_vps_view = view_choice.startswith("🇸🇬")
-    active_db = VPS_MIRROR_DB if is_vps_view else DB_PATH
 
     with col_title:
         if is_cs_mom:
             st.title("📊 截面动量 · 新加坡模拟")
         else:
-            st.title("📡 「资费反空」监控与收益面板")
+            st.title("📡 「资费反空」新加坡实盘监控面板")
 
     with col_btn:
         st.write("")
-        if is_cs_mom or is_vps_view:
-            if st.button("🔄 同步新加坡数据", use_container_width=True, type="primary"):
-                with st.spinner("正在一次同步新加坡「资费反空 + 截面动量」两份快照..."):
-                    try:
-                        sync_all_vps_snapshots(VPS_MIRROR_DB, VPS_CS_MOM_MIRROR_DB)
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(f"同步失败: {exc}")
-        else:
-            if st.button("🔄 立即手动扫描", use_container_width=True):
+        if st.button("🔄 同步新加坡数据", use_container_width=True, type="primary"):
+            with st.spinner("正在一次同步新加坡「资费反空 + 截面动量」两份快照..."):
                 try:
-                    FundingMonitorWorker(cfg=cfg).run_once()
+                    sync_all_vps_snapshots(VPS_MIRROR_DB, VPS_CS_MOM_MIRROR_DB)
                     st.rerun()
                 except Exception as exc:
-                    st.error(f"手动扫描失败: {exc}")
+                    st.error(f"同步失败: {exc}")
 
     if is_cs_mom:
         _render_cs_mom_body(VPS_CS_MOM_MIRROR_DB)
-    elif is_vps_view:
-        # 实盘只读镜像不需要 5s 轮询本地文件（点按钮时即刻同步刷新）
-        _render_live_body(cfg, active_db, is_vps_view=True)
     else:
-        _live_body_auto(cfg, active_db, is_vps_view=False)
+        _render_live_body(cfg, VPS_MIRROR_DB)
 
 
 if __name__ == "__main__":

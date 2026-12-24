@@ -1,8 +1,10 @@
-# funding_snipe_monitor — 极端资金费率监听与模拟盘观察系统
+# funding_snipe_monitor — 极端资金费率新加坡实盘执行与本地只读监控系统
 
-本地只读监听 Binance 全部 U 本位永续合约（约 500+ 个）的实时预测资金费率，基于 [extreme_funding_event_research_2026-12-21.md](../research/extreme_funding_event_research_2026-12-21.md) 结论，以真实盘口（`bid1` 开空 / `ask1` 平空 + 实结资费 + 双边 Taker 手续费）自动记录模拟成交与收益曲线。
+基于 [extreme_funding_event_research_2026-12-21.md](../research/extreme_funding_event_research_2026-12-21.md) 结论，在新加坡服务器全市场实时监听 Binance 全部 U 本位永续合约（约 500+ 个）的预测资金费率并执行「资费反空」实盘策略（同时独立记录正费率副策略模拟观察）。
 
-## 一键启动（后台守护 + 本地面板）
+本地不再运行模拟守护进程，仅启动只读监控面板同步查看新加坡「资费反空·实盘」与「截面动量·SG模拟」两份快照。
+
+## 一键启动本地只读监控面板
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File funding_snipe_monitor\start_funding_monitor.ps1
@@ -13,17 +15,14 @@ powershell -ExecutionPolicy Bypass -File funding_snipe_monitor\start_funding_mon
 ## 常用命令
 
 ```powershell
-# 执行一次全市场扫描
-uv run python -m funding_snipe_monitor once
-
-# 查看后台心跳与模拟净值
-uv run python -m funding_snipe_monitor status
-
-# 单独前台运行监听进程
-uv run python -m funding_snipe_monitor run
-
-# 单独启动面板
+# 启动本地只读监控面板
 uv run python -m funding_snipe_monitor dashboard --port 8520
+
+# 新加坡服务器实盘运行
+uv run python -m funding_snipe_monitor run --live
+
+# 查看守护状态
+uv run python -m funding_snipe_monitor status
 ```
 
 ## 默认规则参数（可通过环境变量覆写）
