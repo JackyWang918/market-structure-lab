@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import closing
 from datetime import UTC, datetime
+import importlib
 from pathlib import Path
 import sys
 
@@ -29,7 +30,11 @@ from funding_snipe_monitor.storage import (
     list_watchlist,
     read_monitor_summary,
 )
-from funding_snipe_monitor.vps_sync import VPS_MIRROR_DB, sync_vps_snapshot
+from funding_snipe_monitor import vps_sync as _vps_sync_mod
+if not hasattr(_vps_sync_mod, "sync_all_vps_snapshots"):
+    importlib.reload(_vps_sync_mod)
+VPS_MIRROR_DB = _vps_sync_mod.VPS_MIRROR_DB
+sync_all_vps_snapshots = _vps_sync_mod.sync_all_vps_snapshots
 from funding_snipe_monitor.worker import FundingMonitorWorker
 
 STATUS_LABELS = {
@@ -553,19 +558,11 @@ def main() -> None:
 
     with col_btn:
         st.write("")
-        if is_cs_mom:
-            if st.button("🔄 同步新加坡模拟盘", use_container_width=True, type="primary"):
-                with st.spinner("正在经由 SSH 拉取截面动量只读快照..."):
+        if is_cs_mom or is_vps_view:
+            if st.button("🔄 同步新加坡数据", use_container_width=True, type="primary"):
+                with st.spinner("正在一次同步新加坡「资费反空 + 截面动量」两份快照..."):
                     try:
-                        sync_cs_mom_snapshot(VPS_CS_MOM_MIRROR_DB)
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(f"同步失败: {exc}")
-        elif is_vps_view:
-            if st.button("🔄 同步新加坡实盘", use_container_width=True, type="primary"):
-                with st.spinner("正在经由 SSH 拉取只读快照..."):
-                    try:
-                        sync_vps_snapshot(VPS_MIRROR_DB)
+                        sync_all_vps_snapshots(VPS_MIRROR_DB, VPS_CS_MOM_MIRROR_DB)
                         st.rerun()
                     except Exception as exc:
                         st.error(f"同步失败: {exc}")

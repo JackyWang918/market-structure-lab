@@ -15,8 +15,21 @@ VPS_MIRROR_DB = DATA_DIR / "vps_live_mirror.sqlite3"
 REMOTE_DB = "/srv/market-structure-lab/funding_snipe_monitor/data/monitor.sqlite3"
 REMOTE_TMP = "/tmp/funding_snipe_snapshot.sqlite3"
 
+CS_MOM_MIRROR_DB = PROJECT_ROOT / "cs_mom_live" / "data" / "vps_dryrun_mirror.sqlite3"
+CS_MOM_REMOTE_DB = "/srv/market-structure-lab/cs_mom_live/data/cs_mom_live.sqlite3"
+CS_MOM_REMOTE_TMP = "/tmp/cs_mom_dryrun_snapshot.sqlite3"
 
-def _sync_with_paramiko(out_path: Path) -> Path:
+
+def _atomic_replace(tmp_local: Path, out_path: Path) -> None:
+    for suffix in ("-wal", "-shm"):
+        p = Path(str(out_path) + suffix)
+        if p.exists():
+            p.unlink(missing_ok=True)
+    shutil.move(str(tmp_local), str(out_path))
+
+
+def _sync_batch_with_paramiko(targets: list[tuple[str, str, Path]]) -> list[Path]:
+    """在单次 SSH/SFTP 连接内安全备份并拉取多个远端 SQLite 快照。"""
     import paramiko  # type: ignore
 
     env = dotenv_values(ENV_PATH) if ENV_PATH.is_file() else {}
@@ -27,42 +40,73 @@ def _sync_with_paramiko(out_path: Path) -> Path:
     if not (host and user and pw):
         raise RuntimeError("本地 .env 缺少新加坡服务器连接配置（VULYR_IP / VULYR_UN / VULYR_PW）。")
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_local = out_path.with_suffix(".sqlite3.tmp")
-
     client = paramiko.SSHClient()
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    synced: list[Path] = []
     try:
         client.connect(hostname=host, port=port, username=user, password=pw, timeout=15)
-        backup_cmd = (
-            "cd /srv/market-structure-lab && .venv/bin/python -c "
-            f"\"import sqlite3; "
-            f"src=sqlite3.connect('{REMOTE_DB}', timeout=10); "
-            f"dst=sqlite3.connect('{REMOTE_TMP}'); "
-            f"src.backup(dst); dst.close(); src.close()\""
-        )
-        _, out, err = client.exec_command(backup_cmd, timeout=15)
-        rc = out.channel.recv_exit_status()
-        if rc != 0:
-            err_msg = err.read().decode("utf-8", "ignore").strip()
-            raise RuntimeError(f"远端快照生成失败 (rc={rc}): {err_msg}")
-
         sftp = client.open_sftp()
         try:
-            sftp.get(REMOTE_TMP, str(tmp_local))
+            for remote_db, remote_tmp, out_path in targets:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_local = out_path.with_suffix(".sqlite3.tmp")
+                backup_cmd = (
+                    "cd /srv/market-structure-lab && .venv/bin/python -c "
+                    f"\"import sqlite3; "
+                    f"src=sqlite3.connect('{remote_db}', timeout=10); "
+                    f"dst=sqlite3.connect('{remote_tmp}'); "
+                    f"src.backup(dst); dst.close(); src.close()\""
+                )
+                _, out, err = client.exec_command(backup_cmd, timeout=15)
+                rc = out.channel.recv_exit_status()
+                if rc != 0:
+                    err_msg = err.read().decode("utf-8", "ignore").strip()
+                    raise RuntimeError(f"远端快照生成失败 ({remote_db}, rc={rc}): {err_msg}")
+
+                sftp.get(remote_tmp, str(tmp_local))
+                client.exec_command(f"rm -f {remote_tmp}", timeout=8)
+                _atomic_replace(tmp_local, out_path)
+                synced.append(out_path)
         finally:
             sftp.close()
-        client.exec_command(f"rm -f {REMOTE_TMP}", timeout=8)
     finally:
         client.close()
+    return synced
 
-    # 原子替换本地镜像文件（先清理可能残留的 WAL/SHM 避免读脏缓存）
-    for suffix in ("-wal", "-shm"):
-        p = Path(str(out_path) + suffix)
-        if p.exists():
-            p.unlink(missing_ok=True)
-    shutil.move(str(tmp_local), str(out_path))
-    return out_path
+
+def _sync_with_paramiko(out_path: Path) -> Path:
+    return _sync_batch_with_paramiko([(REMOTE_DB, REMOTE_TMP, out_path)])[0]
+
+
+def sync_all_vps_snapshots(
+    funding_out: Path = VPS_MIRROR_DB,
+    cs_mom_out: Path = CS_MOM_MIRROR_DB,
+) -> tuple[Path, Path]:
+    """一次连接同时拉取新加坡「资费反空实盘」与「截面动量模拟」两份只读快照。"""
+    try:
+        import paramiko  # noqa: F401
+        res = _sync_batch_with_paramiko(
+            [
+                (REMOTE_DB, REMOTE_TMP, funding_out),
+                (CS_MOM_REMOTE_DB, CS_MOM_REMOTE_TMP, cs_mom_out),
+            ]
+        )
+        return res[0], res[1]
+    except ImportError:
+        proc = subprocess.run(
+            [
+                "uv", "run", "--with", "paramiko", "python", "-m",
+                "funding_snipe_monitor.vps_sync", "--all", str(funding_out), str(cs_mom_out),
+            ],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()[-240:]
+            raise RuntimeError(f"同步新加坡快照失败: {detail}")
+        return funding_out, cs_mom_out
 
 
 def sync_vps_snapshot(out_path: Path = VPS_MIRROR_DB) -> Path:
@@ -85,6 +129,17 @@ def sync_vps_snapshot(out_path: Path = VPS_MIRROR_DB) -> Path:
 
 
 if __name__ == "__main__":
-    target = Path(sys.argv[1]) if len(sys.argv) > 1 else VPS_MIRROR_DB
-    p = _sync_with_paramiko(target)
-    print(f"OK: {p} ({p.stat().st_size} bytes)")
+    if len(sys.argv) >= 2 and sys.argv[1] == "--all":
+        f_out = Path(sys.argv[2]) if len(sys.argv) > 2 else VPS_MIRROR_DB
+        c_out = Path(sys.argv[3]) if len(sys.argv) > 3 else CS_MOM_MIRROR_DB
+        p1, p2 = _sync_batch_with_paramiko(
+            [
+                (REMOTE_DB, REMOTE_TMP, f_out),
+                (CS_MOM_REMOTE_DB, CS_MOM_REMOTE_TMP, c_out),
+            ]
+        )
+        print(f"OK: {p1.name} ({p1.stat().st_size}B), {p2.name} ({p2.stat().st_size}B)")
+    else:
+        target = Path(sys.argv[1]) if len(sys.argv) > 1 else VPS_MIRROR_DB
+        p = _sync_with_paramiko(target)
+        print(f"OK: {p} ({p.stat().st_size} bytes)")
