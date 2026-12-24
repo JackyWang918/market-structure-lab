@@ -1,0 +1,109 @@
+"""方向 2（8h 截面动量轮动）配置模块。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import timedelta
+import os
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from dotenv import dotenv_values
+
+PACKAGE_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = PACKAGE_DIR.parent
+ENV_PATH = PROJECT_ROOT / ".env"
+
+DATA_DIR = PACKAGE_DIR / "data"
+DB_PATH = DATA_DIR / "cs_mom_live.sqlite3"
+RUNTIME_DIR = DATA_DIR / "runtime"
+
+BINANCE_URL = "https://fapi.binance.com"
+DISPLAY_ZONE = ZoneInfo("Asia/Shanghai")
+
+# 强制排除主线币种（ETHUSDT）以及稳定币/商品/指数合约
+DEFAULT_EXCLUDE_SYMBOLS: tuple[str, ...] = (
+    "ETHUSDT",
+    "USDCUSDT",
+    "USDEUSDT",
+    "FDUSDUSDT",
+    "TUSDUSDT",
+    "BUSDUSDT",
+    "DAIUSDT",
+    "EURUSDT",
+    "XAUUSDT",
+    "PAXGUSDT",
+    "XAGUSDT",
+    "BTCDOMUSDT",
+    "DEFIUSDT",
+)
+
+# 策略核心参数（与 H3b 动态 Top 12 物理隔离：留 13~14 缓冲带，取 Rank 15~45）
+DEFAULT_RANK_MIN = 15
+DEFAULT_RANK_MAX = 45
+DEFAULT_MIN_LISTING_DAYS = 30
+DEFAULT_LOOKBACK_DAYS = 14
+DEFAULT_K_LEGS = 5
+DEFAULT_RANK_BUFFER = 5
+DEFAULT_LEG_NOTIONAL_USD = 100.0        # 每腿 100 U（5 多 + 5 空 = 总名义 1000 U）
+DEFAULT_LEG_STOP_PCT = 0.20             # 单腿 -20% 灾备硬止损
+DEFAULT_SHORT_MIN_FUNDING_8H = -0.001   # 空头屏蔽最近 8h 资金费率 <= -0.10%
+DEFAULT_TAKER_FEE_RATE = 0.0005         # 模拟单边手续费 0.05%
+
+REBALANCE_UTC_HOURS: tuple[int, ...] = (0, 8, 16)
+CLOSE_DELAY = timedelta(seconds=45)     # 与 eth-pulse(+12s) 和 h3b(+25s) 错峰
+POLL_INTERVAL_SECONDS = 60
+REQUEST_TIMEOUT = 15
+
+
+@dataclass(frozen=True)
+class RuntimeConfig:
+    mode: str = "DRY_RUN"
+    rank_min: int = DEFAULT_RANK_MIN
+    rank_max: int = DEFAULT_RANK_MAX
+    min_listing_days: int = DEFAULT_MIN_LISTING_DAYS
+    lookback_days: int = DEFAULT_LOOKBACK_DAYS
+    k_legs: int = DEFAULT_K_LEGS
+    rank_buffer: int = DEFAULT_RANK_BUFFER
+    leg_notional_usd: float = DEFAULT_LEG_NOTIONAL_USD
+    leg_stop_pct: float = DEFAULT_LEG_STOP_PCT
+    short_min_funding_8h: float = DEFAULT_SHORT_MIN_FUNDING_8H
+    taker_fee_rate: float = DEFAULT_TAKER_FEE_RATE
+    exclude_symbols: tuple[str, ...] = DEFAULT_EXCLUDE_SYMBOLS
+    wecom_webhook_url: str = ""
+    db_path: Path = DB_PATH
+
+
+def _read_env(path: Path = ENV_PATH) -> dict[str, str]:
+    values = dotenv_values(path, interpolate=False, encoding="utf-8-sig") if path.is_file() else {}
+    return {k: (v or "").strip() for k, v in values.items() if k}
+
+
+def load_config(env_path: Path = ENV_PATH) -> RuntimeConfig:
+    file_env = _read_env(env_path)
+
+    def get(name: str, default: str = "") -> str:
+        return os.getenv(name, "").strip() or file_env.get(name, default).strip()
+
+    def get_int(name: str, default: int) -> int:
+        raw = get(name, "")
+        return int(raw) if raw else default
+
+    def get_float(name: str, default: float) -> float:
+        raw = get(name, "")
+        return float(raw) if raw else default
+
+    return RuntimeConfig(
+        mode="DRY_RUN",
+        rank_min=get_int("CS_MOM_RANK_MIN", DEFAULT_RANK_MIN),
+        rank_max=get_int("CS_MOM_RANK_MAX", DEFAULT_RANK_MAX),
+        min_listing_days=get_int("CS_MOM_MIN_LISTING_DAYS", DEFAULT_MIN_LISTING_DAYS),
+        lookback_days=get_int("CS_MOM_LOOKBACK_DAYS", DEFAULT_LOOKBACK_DAYS),
+        k_legs=get_int("CS_MOM_K_LEGS", DEFAULT_K_LEGS),
+        rank_buffer=get_int("CS_MOM_RANK_BUFFER", DEFAULT_RANK_BUFFER),
+        leg_notional_usd=get_float("CS_MOM_LEG_NOTIONAL_USD", DEFAULT_LEG_NOTIONAL_USD),
+        leg_stop_pct=get_float("CS_MOM_LEG_STOP_PCT", DEFAULT_LEG_STOP_PCT),
+        short_min_funding_8h=get_float("CS_MOM_SHORT_MIN_FUNDING_8H", DEFAULT_SHORT_MIN_FUNDING_8H),
+        taker_fee_rate=get_float("CS_MOM_TAKER_FEE_RATE", DEFAULT_TAKER_FEE_RATE),
+        wecom_webhook_url=get("CS_MOM_WECOM_WEBHOOK_URL") or get("WECOM_WEBHOOK_URL"),
+    )

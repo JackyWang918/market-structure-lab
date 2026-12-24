@@ -1,0 +1,16 @@
+[Unit]
+Description=Cross-Sectional 14d Momentum Rotation Dry-Run Worker (Rank 15-45, 8h)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/srv/market-structure-lab
+ExecStart=/srv/market-structure-lab/.venv/bin/python -X utf8 -m cs_mom_live run
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
