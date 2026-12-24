@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    一键注册或卸载 Windows 任务计划程序，在工作日 11:15 与 14:45 自动执行 518880 简报。
+    一键注册或卸载 Windows 任务计划程序，在工作日 09:30 与 14:45 自动执行 518880 简报。
 .EXAMPLE
     .\gold_etf_monitor\register_windows_tasks.ps1
     .\gold_etf_monitor\register_windows_tasks.ps1 -Unregister
@@ -18,7 +18,7 @@ if (-not (Test-Path $PythonExe)) {
 }
 
 $Tasks = @(
-    @{ Name = "GoldETF518880_Morning_1115";   Time = "11:15"; Args = "-m gold_etf_monitor --once --slot morning" },
+    @{ Name = "GoldETF518880_Morning_0930";   Time = "09:30"; Args = "-m gold_etf_monitor --once --slot morning" },
     @{ Name = "GoldETF518880_Afternoon_1445"; Time = "14:45"; Args = "-m gold_etf_monitor --once --slot afternoon" }
 )
 

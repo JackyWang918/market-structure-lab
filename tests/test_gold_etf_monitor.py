@@ -170,17 +170,17 @@ def test_storage_kline_upsert_and_slot_dedup(tmp_path: Path) -> None:
 
 
 def test_schedule_and_slot_inference() -> None:
-    dt_mon_morning = datetime(2026, 12, 21, 10, 0, tzinfo=BJ_TZ)
-    next_dt, slot = compute_next_trigger(("11:15", "14:45"), dt_mon_morning)
-    assert next_dt.strftime("%Y-%m-%d %H:%M") == "2026-12-21 11:15"
+    dt_mon_morning = datetime(2026, 12, 21, 9, 0, tzinfo=BJ_TZ)
+    next_dt, slot = compute_next_trigger(("09:30", "14:45"), dt_mon_morning)
+    assert next_dt.strftime("%Y-%m-%d %H:%M") == "2026-12-21 09:30"
     assert slot == "morning"
 
     dt_fri_after = datetime(2026, 12, 25, 15, 5, tzinfo=BJ_TZ)
-    next_dt2, slot2 = compute_next_trigger(("11:15", "14:45"), dt_fri_after)
-    assert next_dt2.strftime("%Y-%m-%d %H:%M") == "2026-12-28 11:15"
+    next_dt2, slot2 = compute_next_trigger(("09:30", "14:45"), dt_fri_after)
+    assert next_dt2.strftime("%Y-%m-%d %H:%M") == "2026-12-28 09:30"
     assert slot2 == "morning"
 
-    assert infer_slot(datetime(2026, 12, 21, 11, 15, tzinfo=BJ_TZ))[0] == "morning"
+    assert infer_slot(datetime(2026, 12, 21, 9, 30, tzinfo=BJ_TZ))[0] == "morning"
     assert infer_slot(datetime(2026, 12, 21, 14, 45, tzinfo=BJ_TZ))[0] == "afternoon"
 
 
@@ -201,12 +201,12 @@ def test_extract_json_object_and_format_message() -> None:
         key_points=["11:10 现货黄金走强"],
     )
     msg = format_briefing_message(
-        slot_label="午盘前简报",
+        slot_label="早盘简报",
         quote=quote,
         position=pos,
         intl_quotes=intl,
         ai_analysis=ai,
-        now_bj=datetime(2026, 12, 21, 11, 15, tzinfo=BJ_TZ),
+        now_bj=datetime(2026, 12, 21, 9, 30, tzinfo=BJ_TZ),
     )
     assert "518880" in msg
     assert "伦敦金" in msg
@@ -221,7 +221,7 @@ def test_run_once_holiday_skip_and_archive(tmp_path: Path, monkeypatch: pytest.M
         deepseek_model="deepseek-chat",
         deepseek_proxy_mode="system",
         ai_enabled=False,
-        schedule_times=("11:15", "14:45"),
+        schedule_times=("09:30", "14:45"),
         data_dir=tmp_path,
     )
     quote = parse_tencent_etf_quote(SAMPLE_TENCENT_RT, "sh518880")

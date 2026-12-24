@@ -23,7 +23,7 @@ def _parse_bool(raw: str | None, default: bool) -> bool:
 
 def _parse_schedule_times(raw: str | None) -> tuple[str, ...]:
     if not raw or not raw.strip():
-        return ("11:15", "14:45")
+        return ("09:30", "14:45")
     items: list[str] = []
     for part in raw.split(","):
         val = part.strip()
@@ -31,7 +31,7 @@ def _parse_schedule_times(raw: str | None) -> tuple[str, ...]:
             continue
         hh, mm = val.split(":", 1)
         items.append(f"{int(hh):02d}:{int(mm):02d}")
-    return tuple(items) if items else ("11:15", "14:45")
+    return tuple(items) if items else ("09:30", "14:45")
 
 
 @dataclass(frozen=True)

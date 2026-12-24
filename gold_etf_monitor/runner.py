@@ -32,13 +32,13 @@ class RunOutcome:
 def infer_slot(now_bj: datetime) -> tuple[str, str]:
     """根据当前北京时间推断简报槽位。"""
     if now_bj.hour < 12 or (now_bj.hour == 12 and now_bj.minute < 30):
-        return "morning", "午盘前简报"
+        return "morning", "早盘简报"
     return "afternoon", "尾盘前简报"
 
 
 def slot_display_name(slot: str) -> str:
     return {
-        "morning": "午盘前简报",
+        "morning": "早盘简报",
         "afternoon": "尾盘前简报",
     }.get(slot, f"定时简报({slot})")
 
@@ -203,7 +203,7 @@ def run_daemon(
     dry_run: bool = False,
     no_ai: bool = False,
 ) -> None:
-    """轻量常驻模式：平日只在设定时刻（默认 11:15、14:45）唤醒执行，其余时间休眠。"""
+    """轻量常驻模式：平日只在设定时刻（默认 09:30、14:45）唤醒执行，其余时间休眠。"""
     LOGGER.info(
         "黄金ETF监测守护进程已启动 | 标的=%s | 定时=%s | AI=%s | 数据目录=%s",
         cfg.symbol,
