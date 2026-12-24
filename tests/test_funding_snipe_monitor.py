@@ -223,3 +223,138 @@ def test_live_mode_respects_min_available_balance(tmp_path: Path) -> None:
     res = worker.run_once(now_ms=t_open)
     assert res["open_count"] == 0
     assert len(exch.opened) == 0
+
+
+def test_pos_dryrun_open_and_close_5m_profit_and_low_liq_skip(tmp_path: Path) -> None:
+    db_path = tmp_path / "test_pos_dryrun.sqlite3"
+    cfg = MonitorConfig(
+        initial_equity_usdt=1000.0,
+        enable_pos_dryrun=True,
+        trigger_pos_fr=0.0075,
+        pos_min_vol_30m_usdt=2_000_000.0,
+        pos_dryrun_notional_usdt=100.0,
+        taker_fee_rate=0.0005,
+    )
+    client = FakeClient()
+    worker = FundingMonitorWorker(cfg=cfg, client=client, db_path=db_path)
+
+    settle_ms = 1_800_000_000_000
+    t_open = settle_ms - 50_000
+
+    client.tickers = [
+        PremiumTicker("SQZUSDT", 1.00, 0.99, 0.0090, settle_ms, t_open),
+        PremiumTicker("THINPOSUSDT", 2.00, 1.98, 0.0120, settle_ms, t_open),
+    ]
+    client.books = {
+        "SQZUSDT": BookTop("SQZUSDT", bid_price=0.999, bid_qty=5000, ask_price=1.000, ask_qty=5000),
+        "THINPOSUSDT": BookTop("THINPOSUSDT", bid_price=1.99, bid_qty=100, ask_price=2.00, ask_qty=100),
+    }
+    client.vols = {"SQZUSDT": 3_500_000.0, "THINPOSUSDT": 800_000.0}
+
+    res1 = worker.run_once(now_ms=t_open)
+    assert res1["open_count"] == 1
+
+    wl = {w["symbol"]: w for w in list_watchlist(db_path)}
+    assert wl["SQZUSDT"]["status"] == "OPEN"
+    assert wl["THINPOSUSDT"]["status"] == "LOW_LIQ"
+
+    # 结后 5m：SQZUSDT 逼空拉升 +3.0%（bid1 = 1.030），实结正资费 +0.90%
+    t_close = settle_ms + 300_000
+    client.books["SQZUSDT"] = BookTop("SQZUSDT", bid_price=1.030, bid_qty=5000, ask_price=1.031, ask_qty=5000)
+    client.settled_fr["SQZUSDT"] = 0.0090
+
+    res2 = worker.run_once(now_ms=t_close)
+    assert res2["open_count"] == 0
+
+    trades = list_all_trades(db_path)
+    assert len(trades) == 1
+    tr = trades[0]
+    assert tr["mode"] == "POS_DRY_RUN"
+    assert tr["side"] == "LONG"
+    assert tr["status"] == "CLOSED"
+    assert tr["exit_reason"] == "TIME_5M"
+    assert tr["equity_after"] is None
+    # 名义 100U：价格盈利 +3% (+3.0U) - 正资费支出 0.9% (-0.9U) - 双边Taker 0.1% (-0.1U) = +2.0U
+    assert abs(tr["price_pnl_usdt"] - 3.0) < 1e-6
+    assert abs(tr["funding_pnl_usdt"] - (-0.9)) < 1e-6
+    assert abs(tr["fee_usdt"] - 0.1) < 1e-6
+    assert abs(tr["net_pnl_usdt"] - 2.0) < 1e-6
+
+    # 独立记账：绝不污染主线账户净值
+    summary = read_monitor_summary(db_path)
+    assert abs(float(summary["equity_usdt"]) - 1000.0) < 1e-6
+
+
+def test_pos_dryrun_stop_loss_before_settlement_pays_zero_funding(tmp_path: Path) -> None:
+    db_path = tmp_path / "test_pos_sl.sqlite3"
+    cfg = MonitorConfig(
+        enable_pos_dryrun=True,
+        trigger_pos_fr=0.0075,
+        pos_min_vol_30m_usdt=2_000_000.0,
+        pos_dryrun_notional_usdt=100.0,
+        stop_loss_pct=0.05,
+    )
+    client = FakeClient()
+    worker = FundingMonitorWorker(cfg=cfg, client=client, db_path=db_path)
+
+    settle_ms = 1_800_000_000_000
+    t_open = settle_ms - 50_000
+    client.tickers = [PremiumTicker("DUMPUSDT", 10.0, 9.9, 0.0150, settle_ms, t_open)]
+    client.books = {"DUMPUSDT": BookTop("DUMPUSDT", 9.99, 1000, 10.0, 1000)}
+    client.vols = {"DUMPUSDT": 5_000_000.0}
+
+    worker.run_once(now_ms=t_open)
+
+    # 结算前 10 秒暴跌 -6% 触发 -5% 硬止损 -> 未经历资费结算，资费支出应为 0
+    t_sl = settle_ms - 10_000
+    client.books["DUMPUSDT"] = BookTop("DUMPUSDT", 9.40, 1000, 9.41, 1000)
+    worker.run_once(now_ms=t_sl)
+
+    tr = list_all_trades(db_path)[0]
+    assert tr["mode"] == "POS_DRY_RUN"
+    assert tr["side"] == "LONG"
+    assert tr["status"] == "CLOSED"
+    assert tr["exit_reason"] == "STOP_LOSS_5%"
+    assert tr["funding_pnl_usdt"] == 0.0
+    assert abs(tr["price_pnl_usdt"] - (-6.0)) < 1e-6
+
+
+def test_pos_dryrun_never_places_live_orders_in_live_mode(tmp_path: Path) -> None:
+    db_path = tmp_path / "test_pos_live_isolation.sqlite3"
+    cfg = MonitorConfig(
+        mode="LIVE",
+        enable_pos_dryrun=True,
+        trigger_pos_fr=0.0075,
+        pos_min_vol_30m_usdt=2_000_000.0,
+        pos_dryrun_notional_usdt=100.0,
+        live_notional_usdt=100.0,
+        live_min_avail_usdt=120.0,
+        wecom_webhook_url="",
+    )
+    client = FakeClient()
+    exch = FakeLiveExchange(wallet=400.0, available=300.0)
+    worker = FundingMonitorWorker(cfg=cfg, client=client, db_path=db_path, live_exchange=exch)
+
+    settle_ms = 1_800_000_000_000
+    t_open = settle_ms - 50_000
+    client.tickers = [PremiumTicker("POSONLYUSDT", 1.00, 0.99, 0.0100, settle_ms, t_open)]
+    client.books = {"POSONLYUSDT": BookTop("POSONLYUSDT", 0.999, 5000, 1.000, 5000)}
+    client.vols = {"POSONLYUSDT": 4_000_000.0}
+
+    res = worker.run_once(now_ms=t_open)
+    assert res["open_count"] == 1
+    # 关键约束：即使在 LIVE 模式下，正费率副策略也绝不调用实盘交易所下单
+    assert len(exch.opened) == 0
+
+    t_close = settle_ms + 300_000
+    client.books["POSONLYUSDT"] = BookTop("POSONLYUSDT", 1.020, 5000, 1.021, 5000)
+    client.settled_fr["POSONLYUSDT"] = 0.0100
+    worker.run_once(now_ms=t_close)
+    assert len(exch.closed) == 0
+
+    tr = list_all_trades(db_path)[0]
+    assert tr["mode"] == "POS_DRY_RUN"
+    assert tr["side"] == "LONG"
+    assert tr["status"] == "CLOSED"
+    assert tr["open_order_id"] is None
+    assert tr["close_order_id"] is None

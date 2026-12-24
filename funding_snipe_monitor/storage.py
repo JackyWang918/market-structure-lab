@@ -87,6 +87,7 @@ def open_db(path: Path = DB_PATH) -> sqlite3.Connection:
     existing_cols = {str(r["name"]) for r in db.execute("PRAGMA table_info(paper_trades)").fetchall()}
     migrations = [
         ("mode", "TEXT NOT NULL DEFAULT 'DRY_RUN'"),
+        ("side", "TEXT NOT NULL DEFAULT 'SHORT'"),
         ("open_order_id", "TEXT"),
         ("sl_algo_id", "TEXT"),
         ("close_order_id", "TEXT"),

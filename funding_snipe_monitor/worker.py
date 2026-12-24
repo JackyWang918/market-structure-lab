@@ -73,11 +73,15 @@ class FundingMonitorWorker:
         actual_fr: float | None = None,
     ) -> None:
         sym = trade["symbol"]
+        side = str(trade.get("side") or "SHORT").upper()
+        is_long = side == "LONG"
+        is_pos_dryrun = trade.get("mode") == "POS_DRY_RUN"
         entry_price = float(trade["entry_price"])
         notional = float(trade["notional_usdt"])
         qty = float(trade["qty"])
         settle_ms = int(trade["settlement_time_ms"])
-        trade_is_live = (trade.get("mode") == "LIVE") and (self.live_exchange is not None)
+        # 双重保险：只有主线 SHORT 且 mode == LIVE 才允许调用实盘交易所接口
+        trade_is_live = (trade.get("mode") == "LIVE") and (not is_long) and (self.live_exchange is not None)
         close_order_id = ""
         wallet_after: float | None = None
 
@@ -114,26 +118,35 @@ class FundingMonitorWorker:
                     actual_fr = None
             settled_fr = float(actual_fr) if actual_fr is not None else float(trade["trigger_fr"])
 
-        price_pnl = (entry_price - exit_price) * qty
-        funding_pnl = notional * settled_fr if now_ms >= settle_ms else 0.0
+        if is_long:
+            price_pnl = (exit_price - entry_price) * qty
+            # 正费率时多头付费（settled_fr > 0 => funding_pnl < 0）
+            funding_pnl = (-notional * settled_fr) if now_ms >= settle_ms else 0.0
+            adverse = max(float(trade["max_adverse_pct"]), (entry_price - exit_price) / entry_price)
+        else:
+            price_pnl = (entry_price - exit_price) * qty
+            funding_pnl = (notional * settled_fr) if now_ms >= settle_ms else 0.0
+            adverse = max(float(trade["max_adverse_pct"]), (exit_price - entry_price) / entry_price)
+
         fee = notional * (self.cfg.taker_fee_rate * 2.0)
         net_pnl = price_pnl + funding_pnl - fee
         net_ret = net_pnl / notional if notional > 0 else 0.0
 
-        if trade_is_live and self.live_exchange is not None:
-            try:
-                wallet_after = self.live_exchange.read_usdt_balance()["wallet"]
-            except LiveExchangeError:
-                wallet_after = None
+        equity_after: float | None = None
+        if not is_pos_dryrun:
+            if trade_is_live and self.live_exchange is not None:
+                try:
+                    wallet_after = self.live_exchange.read_usdt_balance()["wallet"]
+                except LiveExchangeError:
+                    wallet_after = None
 
-        equity = (
-            wallet_after
-            if wallet_after is not None
-            else (get_equity(db, self.cfg.initial_equity_usdt) + net_pnl)
-        )
-        set_state(db, "equity_usdt", f"{equity:.6f}")
+            equity_after = (
+                wallet_after
+                if wallet_after is not None
+                else (get_equity(db, self.cfg.initial_equity_usdt) + net_pnl)
+            )
+            set_state(db, "equity_usdt", f"{equity_after:.6f}")
 
-        adverse = max(float(trade["max_adverse_pct"]), (exit_price - entry_price) / entry_price)
         db.execute(
             """
             UPDATE paper_trades
@@ -158,15 +171,21 @@ class FundingMonitorWorker:
                 fee,
                 net_pnl,
                 net_ret,
-                equity,
+                equity_after,
                 trade["id"],
             ),
         )
-        db.execute(
-            "INSERT OR REPLACE INTO equity_curve (ts_ms, equity_usdt, trade_id, note) VALUES (?, ?, ?, ?)",
-            (now_ms, equity, trade["id"], f"{sym} {exit_reason} {net_pnl:+.2f}U"),
-        )
-        mode_tag = "实盘平空" if trade_is_live else "模拟平空"
+        if not is_pos_dryrun and equity_after is not None:
+            db.execute(
+                "INSERT OR REPLACE INTO equity_curve (ts_ms, equity_usdt, trade_id, note) VALUES (?, ?, ?, ?)",
+                (now_ms, equity_after, trade["id"], f"{sym} {exit_reason} {net_pnl:+.2f}U"),
+            )
+        if is_pos_dryrun:
+            mode_tag = "[POS_DRY_RUN] 模拟平多"
+            eq_suffix = " (独立模拟)"
+        else:
+            mode_tag = "实盘平空" if trade_is_live else "模拟平空"
+            eq_suffix = f" | 净值={equity_after:.2f}U" if equity_after is not None else ""
         add_log(
             db,
             now_ms,
@@ -174,7 +193,7 @@ class FundingMonitorWorker:
             (
                 f"{mode_tag} {sym} [{exit_reason}] | 进={entry_price:.6g} 出={exit_price:.6g} | "
                 f"价格PnL={price_pnl:+.2f}U 资费={funding_pnl:+.2f}U 费=-{fee:.2f}U | "
-                f"净利={net_pnl:+.2f}U ({net_ret*100:+.2f}%) | 净值={equity:.2f}U"
+                f"净利={net_pnl:+.2f}U ({net_ret*100:+.2f}%){eq_suffix}"
             ),
             symbol=sym,
         )
@@ -208,25 +227,34 @@ class FundingMonitorWorker:
                     remaining.append(tr)
                     continue
 
-            ask1 = book.ask_price
+            side = str(tr.get("side") or "SHORT").upper()
+            is_long = side == "LONG"
             entry_price = float(tr["entry_price"])
             sl_price = float(tr["sl_price"])
             settle_ms = int(tr["settlement_time_ms"])
-            adverse = max(float(tr["max_adverse_pct"]), (ask1 - entry_price) / entry_price)
 
-            if ask1 >= sl_price:
-                self._close_trade(db, tr, exit_price=ask1, exit_reason="STOP_LOSS_5%", now_ms=now_ms)
+            if is_long:
+                mark_exit = book.bid_price
+                adverse = max(float(tr["max_adverse_pct"]), (entry_price - mark_exit) / entry_price)
+                sl_hit = mark_exit <= sl_price
+            else:
+                mark_exit = book.ask_price
+                adverse = max(float(tr["max_adverse_pct"]), (mark_exit - entry_price) / entry_price)
+                sl_hit = mark_exit >= sl_price
+
+            if sl_hit:
+                self._close_trade(db, tr, exit_price=mark_exit, exit_reason="STOP_LOSS_5%", now_ms=now_ms)
                 continue
 
             if now_ms >= settle_ms + self.cfg.hold_after_settle_sec * 1000:
-                self._close_trade(db, tr, exit_price=ask1, exit_reason="TIME_5M", now_ms=now_ms)
+                self._close_trade(db, tr, exit_price=mark_exit, exit_reason="TIME_5M", now_ms=now_ms)
                 continue
 
             db.execute(
                 "UPDATE paper_trades SET last_price = ?, max_adverse_pct = ? WHERE id = ?",
-                (ask1, adverse, tr["id"]),
+                (mark_exit, adverse, tr["id"]),
             )
-            tr["last_price"] = ask1
+            tr["last_price"] = mark_exit
             tr["max_adverse_pct"] = adverse
             remaining.append(tr)
         return remaining
@@ -238,7 +266,9 @@ class FundingMonitorWorker:
         open_trades: list[dict],
         now_ms: int,
     ) -> set[str]:
-        opened_syms: set[str] = {t["symbol"] for t in open_trades}
+        opened_syms: set[str] = {
+            t["symbol"] for t in open_trades if t.get("mode") != "POS_DRY_RUN"
+        }
         candidates.sort(key=lambda x: x[0].funding_rate)
 
         for ticker, book, vol_30m, countdown_sec in candidates:
@@ -361,8 +391,8 @@ class FundingMonitorWorker:
                     symbol, settlement_time_ms, trigger_fr, vol_30m_usdt,
                     entry_time_ms, entry_price, entry_mark, entry_spread_pct,
                     notional_usdt, qty, sl_price, last_price, max_adverse_pct, status,
-                    mode, open_order_id, sl_algo_id, entry_slippage_bps
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 'OPEN', ?, ?, ?, ?)
+                    mode, side, open_order_id, sl_algo_id, entry_slippage_bps
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 'OPEN', ?, 'SHORT', ?, ?, ?)
                 """,
                 (
                     sym,
@@ -412,6 +442,122 @@ class FundingMonitorWorker:
                 )
         return opened_syms
 
+    def _maybe_open_pos_dryrun_trades(
+        self,
+        db,
+        candidates: list[tuple[PremiumTicker, BookTop | None, float | None, int]],
+        open_trades: list[dict],
+        now_ms: int,
+    ) -> set[str]:
+        """正费率镜像副策略（>= +0.75% 付费做多逼空）：严格仅 DRY_RUN 模拟记录，绝不调用实盘下单。"""
+        opened_syms: set[str] = {
+            t["symbol"] for t in open_trades if t.get("mode") == "POS_DRY_RUN"
+        }
+        if not self.cfg.enable_pos_dryrun:
+            return opened_syms
+
+        candidates.sort(key=lambda x: x[0].funding_rate, reverse=True)
+
+        for ticker, book, vol_30m, countdown_sec in candidates:
+            sym = ticker.symbol
+            settle_ms = ticker.next_funding_time_ms
+            if sym in self.cfg.blacklist_symbols:
+                continue
+            if not (self.cfg.entry_window_min_sec <= countdown_sec <= self.cfg.entry_window_max_sec):
+                continue
+            if ticker.funding_rate < self.cfg.trigger_pos_fr:
+                continue
+
+            exists = db.execute(
+                "SELECT 1 FROM paper_trades WHERE symbol = ? AND settlement_time_ms = ?",
+                (sym, settle_ms),
+            ).fetchone()
+            if exists:
+                continue
+
+            fresh_vol = self._get_vol_30m(sym, now_ms, force=True)
+            if fresh_vol is None:
+                fresh_vol = vol_30m or 0.0
+
+            if fresh_vol < self.cfg.pos_min_vol_30m_usdt:
+                key = (sym, settle_ms)
+                if key not in self._logged_skips:
+                    self._logged_skips.add(key)
+                    add_log(
+                        db,
+                        now_ms,
+                        "SKIP",
+                        f"[POS_DRY_RUN] 跳过 {sym}：正资费 {ticker.funding_rate*100:+.3f}% 达标，但 30m 成交额仅 {fresh_vol/1e6:.2f}M U (< {self.cfg.pos_min_vol_30m_usdt/1e6:.1f}M U)",
+                        symbol=sym,
+                    )
+                continue
+
+            if len(opened_syms) >= self.cfg.max_concurrent_positions:
+                key = (sym, settle_ms)
+                if key not in self._logged_skips:
+                    self._logged_skips.add(key)
+                    add_log(
+                        db,
+                        now_ms,
+                        "SKIP",
+                        f"[POS_DRY_RUN] 跳过 {sym}：正费率模拟并发已达上限 ({self.cfg.max_concurrent_positions})",
+                        symbol=sym,
+                    )
+                continue
+
+            if book is None or book.ask_price <= 0:
+                try:
+                    book = self.client.fetch_book_ticker(sym)
+                except MarketApiError:
+                    continue
+
+            if book.ask_price <= 0:
+                continue
+
+            notional = self.cfg.pos_dryrun_notional_usdt
+            if notional <= 0:
+                continue
+            entry_price = book.ask_price
+            qty = notional / entry_price
+            sl_price = entry_price * (1.0 - self.cfg.stop_loss_pct)
+
+            db.execute(
+                """
+                INSERT INTO paper_trades (
+                    symbol, settlement_time_ms, trigger_fr, vol_30m_usdt,
+                    entry_time_ms, entry_price, entry_mark, entry_spread_pct,
+                    notional_usdt, qty, sl_price, last_price, max_adverse_pct, status,
+                    mode, side, open_order_id, sl_algo_id, entry_slippage_bps
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, 'OPEN', 'POS_DRY_RUN', 'LONG', NULL, NULL, 0.0)
+                """,
+                (
+                    sym,
+                    settle_ms,
+                    ticker.funding_rate,
+                    fresh_vol,
+                    now_ms,
+                    entry_price,
+                    ticker.mark_price,
+                    book.spread_pct,
+                    notional,
+                    qty,
+                    sl_price,
+                    book.bid_price,
+                ),
+            )
+            opened_syms.add(sym)
+            add_log(
+                db,
+                now_ms,
+                "OPEN",
+                (
+                    f"[POS_DRY_RUN] 模拟开多 {sym} | 预测资费={ticker.funding_rate*100:+.3f}% | 30m量={fresh_vol/1e6:.2f}M U | "
+                    f"开多价(卖一)={entry_price:.6g} | 名义={notional:.1f}U | 止损(-{self.cfg.stop_loss_pct*100:.0f}%)={sl_price:.6g}"
+                ),
+                symbol=sym,
+            )
+        return opened_syms
+
     def run_once(self, now_ms: int | None = None) -> dict:
         """执行一次完整的全市场扫描 + 观察池更新 + 仓位管理（盘口优先直读 WebSocket）。"""
         ts_ms = now_ms if now_ms is not None else now_ms_utc()
@@ -450,6 +596,7 @@ class FundingMonitorWorker:
 
                 watch_rows: list[tuple] = []
                 trigger_candidates: list[tuple[PremiumTicker, BookTop | None, float | None, int]] = []
+                pos_trigger_candidates: list[tuple[PremiumTicker, BookTop | None, float | None, int]] = []
                 qualified_count = 0
                 urgent = bool(open_trades)
                 vol_fetches_this_cycle = 0
@@ -464,11 +611,19 @@ class FundingMonitorWorker:
                     book = books.get(tk.symbol)
                     vol_30m: float | None = None
 
-                    if is_neg and (tk.funding_rate <= -0.0050 or countdown_sec <= 1200):
+                    need_neg_vol = is_neg and (tk.funding_rate <= -0.0050 or countdown_sec <= 1200)
+                    need_pos_vol = is_pos and self.cfg.enable_pos_dryrun and (
+                        tk.funding_rate >= 0.0050 or countdown_sec <= 1200
+                    )
+                    if need_neg_vol or need_pos_vol:
+                        is_urgent_trigger = (
+                            (is_neg and tk.funding_rate <= self.cfg.trigger_neg_fr)
+                            or (is_pos and self.cfg.enable_pos_dryrun and tk.funding_rate >= self.cfg.trigger_pos_fr)
+                        )
                         cached_v = self._vol_cache.get(tk.symbol)
                         if cached_v and (ts_ms - cached_v[0]) < 180_000:
                             vol_30m = cached_v[1]
-                        elif vol_fetches_this_cycle < 2 or tk.funding_rate <= self.cfg.trigger_neg_fr:
+                        elif vol_fetches_this_cycle < 2 or is_urgent_trigger:
                             vol_30m = self._get_vol_30m(tk.symbol, ts_ms)
                             vol_fetches_this_cycle += 1
                         elif cached_v:
@@ -485,9 +640,20 @@ class FundingMonitorWorker:
                         trigger_candidates.append((tk, book, vol_30m, countdown_sec))
                         if countdown_sec <= 120:
                             urgent = True
+                    elif is_pos and self.cfg.enable_pos_dryrun and tk.funding_rate >= self.cfg.trigger_pos_fr:
+                        if vol_30m is not None and vol_30m >= self.cfg.pos_min_vol_30m_usdt:
+                            status = "QUALIFIED"
+                            qualified_count += 1
+                        else:
+                            status = "LOW_LIQ"
+                        pos_trigger_candidates.append((tk, book, vol_30m, countdown_sec))
+                        if countdown_sec <= 120:
+                            urgent = True
                     else:
                         status = "WATCHING"
                         if is_neg and tk.funding_rate <= -0.0100 and countdown_sec <= 90:
+                            urgent = True
+                        elif is_pos and self.cfg.enable_pos_dryrun and tk.funding_rate >= 0.0050 and countdown_sec <= 90:
                             urgent = True
 
                     watch_rows.append(
@@ -509,7 +675,9 @@ class FundingMonitorWorker:
                         )
                     )
 
-                opened_syms = self._maybe_open_trades(db, trigger_candidates, open_trades, ts_ms)
+                opened_short_syms = self._maybe_open_trades(db, trigger_candidates, open_trades, ts_ms)
+                opened_pos_syms = self._maybe_open_pos_dryrun_trades(db, pos_trigger_candidates, open_trades, ts_ms)
+                opened_syms = opened_short_syms | opened_pos_syms
                 if opened_syms != open_syms:
                     watch_rows = [
                         (*r[:12], "OPEN" if r[0] in opened_syms else r[12], r[13])
@@ -563,6 +731,11 @@ class FundingMonitorWorker:
                     if self.cfg.is_live
                     else f"模拟 {self.cfg.position_notional_ratio:.1f}x"
                 )
+                pos_desc = (
+                    f" | 正费率模拟: >=+{self.cfg.trigger_pos_fr*100:.2f}% & 量>={self.cfg.pos_min_vol_30m_usdt/1e6:.1f}M U ({self.cfg.pos_dryrun_notional_usdt:.0f}U DRY_RUN)"
+                    if self.cfg.enable_pos_dryrun
+                    else ""
+                )
                 add_log(
                     db,
                     ts0,
@@ -570,7 +743,7 @@ class FundingMonitorWorker:
                     (
                         f"[{self.cfg.mode}] 守护进程启动 (PID={os.getpid()}) | 观察={self.cfg.watch_neg_fr*100:.2f}% | "
                         f"触发={self.cfg.trigger_neg_fr*100:.2f}% | 量>={self.cfg.min_vol_30m_usdt/1e6:.1f}M U | "
-                        f"{size_desc} | 最多{self.cfg.max_concurrent_positions}笔"
+                        f"{size_desc} | 最多{self.cfg.max_concurrent_positions}笔{pos_desc}"
                     ),
                 )
 

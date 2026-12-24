@@ -144,9 +144,12 @@ def _render_live_body(cfg, db_path: Path, is_vps_view: bool) -> None:
     heartbeat_age = (now_ms - last_scan_ms) // 1000 if last_scan_ms else 999999
     worker_alive = heartbeat_age <= 60
 
+    main_trades = [t for t in trades if t.get("mode") != "POS_DRY_RUN"]
+    pos_dryrun_trades = [t for t in trades if t.get("mode") == "POS_DRY_RUN"]
+
     ref_init_eq = float(curve[0]["equity_usdt"]) if curve else cfg.initial_equity_usdt
     current_equity = float(summary.get("equity_usdt", ref_init_eq))
-    stats = compute_stats(trades, ref_init_eq, current_equity)
+    stats = compute_stats(main_trades, ref_init_eq, current_equity)
 
     # 核心指标卡片
     c1, c2, c3, c4, c5, c6 = st.columns(6)
@@ -215,19 +218,25 @@ def _render_live_body(cfg, db_path: Path, is_vps_view: bool) -> None:
                 lp = float(t["last_price"] or ep)
                 qty = float(t["qty"])
                 notional = float(t["notional_usdt"])
-                unrl_px = (ep - lp) * qty
-                est_fr = notional * float(t["trigger_fr"])
+                is_long = str(t.get("side") or "SHORT").upper() == "LONG"
+                if is_long:
+                    unrl_px = (lp - ep) * qty
+                    est_fr = -notional * float(t["trigger_fr"])
+                else:
+                    unrl_px = (ep - lp) * qty
+                    est_fr = notional * float(t["trigger_fr"])
                 est_fee = notional * (cfg.taker_fee_rate * 2.0)
                 est_net = unrl_px + est_fr - est_fee
                 exit_rem = max(0, (int(t["settlement_time_ms"]) + cfg.hold_after_settle_sec * 1000 - now_ms) // 1000)
                 open_rows.append(
                     {
+                        "方向": "🟢 多(正资费模拟)" if is_long else "🔴 空(负资费反空)",
                         "币种": t["symbol"],
                         "开仓时间": fmt_ts(t["entry_time_ms"]),
                         "预测资费": f"{float(t['trigger_fr'])*100:+.3f}%",
-                        "开空均价": f"{ep:.6g}",
-                        "最新卖一": f"{lp:.6g}",
-                        "硬止损价(+5%)": f"{float(t['sl_price']):.6g}",
+                        "开仓均价": f"{ep:.6g}",
+                        "最新平仓盘口": f"{lp:.6g}",
+                        "硬止损价(±5%)": f"{float(t['sl_price']):.6g}",
                         "估算净盈亏(含资费)": f"{est_net:+.2f} U ({est_net/notional*100:+.2f}%)",
                         "距5m平仓": fmt_countdown(exit_rem),
                     }
@@ -264,16 +273,29 @@ def _render_live_body(cfg, db_path: Path, is_vps_view: bool) -> None:
         else:
             st.info(f"当前全市场没有负费率 ≤ {cfg.watch_neg_fr*100:.2f}% 的标的，守护进程持续监听中。")
 
-        with st.expander(f"📊 极端正资金费率对照观察榜（≥ +{cfg.watch_pos_fr*100:.2f}%，共 {len(pos_list)} 个）", expanded=False):
+        has_active_pos = any(w["status"] in ("QUALIFIED", "OPEN") for w in pos_list)
+        pos_title = (
+            f"🧪 极端正资金费率观察榜（≥ +{cfg.watch_pos_fr*100:.2f}%，≥ +{cfg.trigger_pos_fr*100:.2f}% 且 ≥ {cfg.pos_min_vol_30m_usdt/1e6:.0f}M U 触发模拟开多，共 {len(pos_list)} 个）"
+            if cfg.enable_pos_dryrun
+            else f"📊 极端正资金费率对照观察榜（≥ +{cfg.watch_pos_fr*100:.2f}%，共 {len(pos_list)} 个）"
+        )
+        with st.expander(pos_title, expanded=has_active_pos):
             if pos_list:
                 pos_rows = [
                     {
+                        "状态": STATUS_LABELS.get(w["status"], w["status"]),
                         "币种": w["symbol"],
                         "预测资费": f"{float(w['funding_rate'])*100:+.4f}%",
                         "结算倒计时": fmt_countdown(max(0, (int(w["next_funding_time_ms"]) - now_ms) // 1000)),
+                        "30m成交额": fmt_vol(w["vol_30m_usdt"]),
                         "标记价": f"{float(w['mark_price']):.6g}",
                         "基差(标-指)": f"{float(w['basis_pct'])*100:+.3f}%",
                         "盘口点差": f"{float(w['spread_pct'])*100:.3f}%" if w["spread_pct"] is not None else "—",
+                        "买一 / 卖一": (
+                            f"{float(w['bid1']):.6g} / {float(w['ask1']):.6g}"
+                            if w["bid1"] and w["ask1"]
+                            else "—"
+                        ),
                     }
                     for w in pos_list
                 ]
@@ -291,9 +313,9 @@ def _render_live_body(cfg, db_path: Path, is_vps_view: bool) -> None:
 
         title_sub = "🧾 新加坡实盘成交台账（含实测滑点与币安订单号）" if is_vps_view else "🧾 本地模拟成交记录"
         st.subheader(title_sub)
-        if trades:
+        if main_trades:
             t_rows = []
-            for t in trades:
+            for t in main_trades:
                 row = {
                     "ID": t["id"],
                     "状态": "持仓中" if t["status"] == "OPEN" else (t["exit_reason"] or "已平仓"),
@@ -327,7 +349,57 @@ def _render_live_body(cfg, db_path: Path, is_vps_view: bool) -> None:
                 t_rows.append(row)
             st.dataframe(t_rows, use_container_width=True, hide_index=True)
         else:
-            st.info("暂无成交记录。")
+            st.info("暂无主线成交记录。")
+
+        st.divider()
+        st.subheader(
+            f"🧪 正费率副策略模拟台账（≥ +{cfg.trigger_pos_fr*100:.2f}% 付费做多逼空 · 仅 DRY_RUN，独立记账）"
+        )
+        pos_closed = [t for t in pos_dryrun_trades if t["status"] == "CLOSED" and t["net_pnl_usdt"] is not None]
+        pos_wins = [float(t["net_pnl_usdt"]) for t in pos_closed if float(t["net_pnl_usdt"]) > 0]
+        pos_losses = [-float(t["net_pnl_usdt"]) for t in pos_closed if float(t["net_pnl_usdt"]) < 0]
+        pos_pf = (sum(pos_wins) / sum(pos_losses)) if pos_losses else (99.0 if pos_wins else 0.0)
+        pos_wr = (len(pos_wins) / len(pos_closed)) if pos_closed else 0.0
+        pos_net = sum(float(t["net_pnl_usdt"]) for t in pos_closed)
+        pc1, pc2, pc3, pc4 = st.columns(4)
+        pc1.metric("模拟成交笔数", f"{len(pos_closed)} 笔", f"持仓中 {len(pos_dryrun_trades) - len(pos_closed)} 笔")
+        pc2.metric("胜率", f"{pos_wr*100:.1f}%" if pos_closed else "—")
+        pc3.metric("PF", f"{pos_pf:.2f}" if pos_closed else "—")
+        pc4.metric("累计模拟净利", f"{pos_net:+.2f} U", f"固定 {cfg.pos_dryrun_notional_usdt:.0f}U/笔")
+        if pos_dryrun_trades:
+            p_rows = []
+            for t in pos_dryrun_trades:
+                p_rows.append(
+                    {
+                        "ID": t["id"],
+                        "状态": "持仓中" if t["status"] == "OPEN" else (t["exit_reason"] or "已平仓"),
+                        "币种": t["symbol"],
+                        "开仓时间": fmt_ts(t["entry_time_ms"]),
+                        "平仓时间": fmt_ts(t["exit_time_ms"]),
+                        "触发/实结资费": (
+                            f"{float(t['trigger_fr'])*100:+.3f}% / {float(t['actual_fr'])*100:+.3f}%"
+                            if t["actual_fr"] is not None
+                            else f"{float(t['trigger_fr'])*100:+.3f}% / —"
+                        ),
+                        "30m量": fmt_vol(t["vol_30m_usdt"]),
+                        "开多价(卖一)": f"{float(t['entry_price']):.6g}",
+                        "平多价(买一)": f"{float(t['exit_price']):.6g}" if t["exit_price"] else "—",
+                        "点差": f"{float(t['entry_spread_pct'])*100:.3f}%",
+                        "价格PnL": f"{float(t['price_pnl_usdt']):+.2f} U" if t["price_pnl_usdt"] is not None else "—",
+                        "资费支出": f"{float(t['funding_pnl_usdt']):+.2f} U" if t["funding_pnl_usdt"] is not None else "—",
+                        "净盈亏": (
+                            f"{float(t['net_pnl_usdt']):+.2f} U ({float(t['net_return_pct'])*100:+.2f}%)"
+                            if t["net_pnl_usdt"] is not None
+                            else "—"
+                        ),
+                        "最大回撤": f"-{float(t['max_adverse_pct'])*100:.2f}%",
+                    }
+                )
+            st.dataframe(p_rows, use_container_width=True, hide_index=True)
+        else:
+            st.caption(
+                f"暂无正费率模拟记录（待全市场出现预测资费 ≥ +{cfg.trigger_pos_fr*100:.2f}% 且 30m 成交额 ≥ {cfg.pos_min_vol_30m_usdt/1e6:.0f}M U 时自动触发）。"
+            )
 
     # ---------------- Tab 3: 运行日志与规则说明 ----------------
     with tab_logs:
@@ -357,6 +429,7 @@ def _render_live_body(cfg, db_path: Path, is_vps_view: bool) -> None:
                     - **实盘仓位**：单笔固定 **`{cfg.live_notional_usdt:.0f} U`** 名义 · 逐仓 **`{cfg.live_leverage}x`**（占 `{cfg.live_notional_usdt/cfg.live_leverage:.0f} U`）
                     - **并发与留底**：同整点最多 `{cfg.max_concurrent_positions}` 笔 · 可用余额留底 `≥ {cfg.live_min_avail_usdt:.0f} U` 保护主线
                     - **服务端风控**：开仓即挂币安 `STOP_MARKET` `+{cfg.stop_loss_pct*100:.0f}%` 硬止损 · 结后 `{cfg.hold_after_settle_sec // 60}m` 平仓撤单
+                    - **正费率副策略（仅 DRY_RUN）**：预测资费 `≥ +{cfg.trigger_pos_fr*100:.2f}%` · 30m量 `≥ {cfg.pos_min_vol_30m_usdt/1e6:.1f}M U` · `ask1` 开多 / `bid1` 平多 · 固定 `{cfg.pos_dryrun_notional_usdt:.0f} U` 独立模拟记账（绝不下实盘）
                     - **屏蔽标的**：`ETHUSDT` / `BTCUSDT`
                     """
                 )
@@ -367,6 +440,7 @@ def _render_live_body(cfg, db_path: Path, is_vps_view: bool) -> None:
                     - **开空条件**：结前 `20s ~ 65s` · 预测资费 `≤ {cfg.trigger_neg_fr*100:.2f}%` · 30m量 `≥ {cfg.min_vol_30m_usdt/1e6:.1f}M U`
                     - **模拟仓位**：初始 `{cfg.initial_equity_usdt:.0f} U`，单笔 `{cfg.position_notional_ratio:.1f}x` 净值，最多 `{cfg.max_concurrent_positions}` 笔
                     - **出场风控**：盘中 `ask1` `+{cfg.stop_loss_pct*100:.0f}%` 止损，否则结后 `{cfg.hold_after_settle_sec // 60}m` 平仓
+                    - **正费率副策略（仅 DRY_RUN）**：预测资费 `≥ +{cfg.trigger_pos_fr*100:.2f}%` · 30m量 `≥ {cfg.pos_min_vol_30m_usdt/1e6:.1f}M U` · `ask1` 开多 / `bid1` 平多 · 固定 `{cfg.pos_dryrun_notional_usdt:.0f} U` 独立模拟记账
                     """
                 )
 
