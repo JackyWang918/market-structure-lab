@@ -783,6 +783,10 @@ def _render_zec_sim_body(db_path: Path) -> None:
             st.dataframe(t_rows, use_container_width=True, hide_index=True)
 
     with t3:
+        from zec_micro_sim.config import CvdMakerConfig, SpikeSniperConfig
+
+        p1_cfg = CvdMakerConfig()
+        p2_cfg = SpikeSniperConfig()
         col_l, col_r = st.columns(2)
         blk_map = {0: "🟢 双边正常", 1: "🛑 扫货过热·停空", -1: "🛑 砸盘过猛·停多"}
         with col_l:
@@ -790,9 +794,9 @@ def _render_zec_sim_body(db_path: Path) -> None:
             st.markdown(
                 f"""
                 - **当前买单价**：`{p1_live.get('bid_quote')}` ｜ **卖单价**：`{p1_live.get('ask_quote')}`
-                - **CVD 避雷针状态**：{blk_map.get(int(p1_live.get('cvd_block', 0)), '—')}（阈值 `|Flow60s| > 0.30`）
-                - **仓位与费率**：本金 `1000 U`，单笔 `100 U`，上限 `±10 份`，Maker `0.02%`
-                - **间距与保护**：`4.0x 60m-ATR`（限幅 `0.30% ~ 1.50%`），`Skew = 0.2`，前 `5 份`轻仓成本保护，触发 **`-5%`** 市价硬止损
+                - **CVD 避雷针状态**：{blk_map.get(int(p1_live.get('cvd_block', 0)), '—')}（阈值 `|Flow60s| > {p1_cfg.cvd_block_threshold:.2f}`）
+                - **仓位与费率**：本金 `{p1_cfg.initial_capital:.0f} U`，单笔 `{p1_cfg.order_notional:.0f} U`，上限 `±{p1_cfg.max_units} 份`，Maker `{p1_cfg.maker_fee*100:.2f}%`
+                - **间距与保护**：`{p1_cfg.atr_mult:.1f}x 60m-ATR`（限幅 `{p1_cfg.min_half_spread*100:.2f}% ~ {p1_cfg.max_half_spread*100:.2f}%`，每 `{p1_cfg.quote_refresh_sec:.0f}s` 重挂），`Skew = {p1_cfg.skew_ratio:.2f}`，前 `{p1_cfg.protect_max_units} 份`轻仓成本保护（`±{p1_cfg.profit_floor*100:.2f}%`），触发 **`-{p1_cfg.stop_loss_pct*100:.0f}%`** 市价硬止损
                 """
             )
         with col_r:
@@ -801,8 +805,8 @@ def _render_zec_sim_body(db_path: Path) -> None:
                 f"""
                 - **当前状态机**：`{p2_live.get('sniper_state', 'IDLE')}`
                 - **进场挂单**：`{p2_live.get('entry_quote')}` ｜ **止盈单**：`{p2_live.get('tp_quote')}` ｜ **硬止损**：`{p2_live.get('sl_price')}`
-                - **触发条件**：1m 成交额 `≥ 3.0x` 30m 均值 且 1m 急涨/急跌 `≥ 0.80%` → 等 20s `FlowRatio` 拐头 `±0.15` 挂 Maker 单进场
-                - **快进快出**：单笔 `300 U`，止盈 `+0.60%`（Maker），止损 `-0.50%`（Taker），最长持仓 `15 分钟`强制平仓
+                - **触发与过滤**：1m 成交额 `≥ {p2_cfg.vol_spike_mult:.1f}x` 30m 均值 且 振幅 `≥ max({p2_cfg.price_spike_pct*100:.2f}%, {p2_cfg.price_spike_atr_mult:.1f}x ATR)`；{p2_cfg.trend_window_bars}m 趋势 `≥ ±{p2_cfg.trend_block_pct*100:.2f}%` 禁逆势；等 20s `FlowRatio` 拐头 `±{p2_cfg.confirm_flow_flip:.2f}` 挂 Maker 单（`{p2_cfg.entry_timeout_sec:.0f}s` 超时 / 订单流反扑即撤）
+                - **快进快出**：单笔 `{p2_cfg.order_notional:.0f} U`，止盈 `+{p2_cfg.tp_pct*100:.2f}%`（Maker），止损 `-{p2_cfg.sl_pct*100:.2f}%`（Taker），最长持仓 `{p2_cfg.max_hold_sec/60:.0f} 分钟`强制平仓
                 """
             )
 

@@ -28,15 +28,15 @@ class CvdMakerConfig:
     initial_capital: float = INITIAL_CAPITAL
     order_notional: float = 100.0
     max_units: int = 10
-    atr_mult: float = 4.0
-    min_half_spread: float = 0.0030   # 0.30% 最小半价差
-    max_half_spread: float = 0.0150   # 1.50% 最大半价差
-    skew_ratio: float = 0.2
+    atr_mult: float = 1.2
+    min_half_spread: float = 0.0015   # 0.15% 最小半价差（往返 0.30% = 7.5x 双边 Maker 费）
+    max_half_spread: float = 0.0060   # 0.60% 最大半价差（防止高波动期挂太远零成交）
+    skew_ratio: float = 0.25
     protect_max_units: int = 5        # 前 5 份轻仓成本价保护
-    profit_floor: float = 0.0008      # 保护线：成本价 ± 0.08%
+    profit_floor: float = 0.0012      # 保护线：成本价 ± 0.12%（3x 双边 Maker 费）
     cvd_window_sec: float = 60.0      # 60 秒主动买卖净流入窗口
-    cvd_block_threshold: float = 0.30 # |FlowRatio| > 0.30 时暂停逆势开仓
-    quote_refresh_sec: float = 5.0    # 每 5 秒重算挂单价
+    cvd_block_threshold: float = 0.35 # |FlowRatio| > 0.35 时暂停逆势开仓
+    quote_refresh_sec: float = 30.0   # 每 30 秒重算挂单价（让挂单停留盘口吃震荡成交）
     stop_loss_pct: float = 0.05       # 5% 硬止损（相对持仓均价）
     maker_fee: float = MAKER_FEE
     taker_fee: float = TAKER_FEE
@@ -49,13 +49,16 @@ class SpikeSniperConfig:
 
     initial_capital: float = INITIAL_CAPITAL
     order_notional: float = 300.0     # 单笔狙击名义金额（10x 杠杆占 30U 保证金）
-    vol_spike_mult: float = 3.0       # 1m 成交额 >= 30m 均值的 3 倍
-    price_spike_pct: float = 0.0080   # 1m 急速涨跌幅 >= 0.80%
+    vol_spike_mult: float = 3.5       # 1m 成交额 >= 30m 均值的 3.5 倍
+    price_spike_pct: float = 0.0120   # 1m 急速涨跌幅下限 >= 1.20%
+    price_spike_atr_mult: float = 3.5 # 动态门槛：max(price_spike_pct, 3.5 * 60m ATR)
+    trend_window_bars: int = 60       # 60m 趋势过滤窗口（单边强趋势中禁止逆势摸顶/抄底）
+    trend_block_pct: float = 0.0150   # 60m 涨跌幅 >= ±1.50% 时屏蔽逆势方向狙击
     arm_ttl_sec: float = 90.0         # 发现爆量插针后最多观察 90 秒等待拐头
     confirm_window_sec: float = 20.0  # 20 秒订单流拐头确认窗口
-    confirm_flow_flip: float = 0.15   # 砸盘后 FlowRatio >= +0.15 确认抄底（拉盘对称）
-    entry_timeout_sec: float = 30.0   # Maker 进场单 30 秒未成交则撤单
-    tp_pct: float = 0.0060            # +0.60% Maker 止盈
+    confirm_flow_flip: float = 0.20   # 砸盘后 FlowRatio >= +0.20 确认抄底（拉盘对称）
+    entry_timeout_sec: float = 15.0   # Maker 进场单 15 秒未成交则撤单
+    tp_pct: float = 0.0100            # +1.00% Maker 止盈（扣费后净盈亏比 ~1.55:1）
     sl_pct: float = 0.0050            # -0.50% Taker 硬止损
     max_hold_sec: float = 900.0       # 最长持仓 15 分钟强制平仓
     cooldown_sec: float = 60.0        # 平仓后冷却 60 秒

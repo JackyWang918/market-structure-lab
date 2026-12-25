@@ -198,3 +198,14 @@ class MicrostructureTracker:
         if base <= 0 or self._cur_bar is None:
             return 0.0
         return self._cur_bar.quote_vol / base
+
+    def window_return_pct(self, window: int = 60) -> float:
+        """最近 window 根已闭合 1m K 线的累计涨跌幅（不含当前插针柱本身，用于背景趋势过滤）。"""
+        bars = list(self._closed_bars)[-window:]
+        if not bars:
+            return 0.0
+        ref_open = bars[0].open
+        ref_close = bars[-1].close
+        if ref_open <= 0 or ref_close <= 0:
+            return 0.0
+        return (ref_close - ref_open) / ref_open

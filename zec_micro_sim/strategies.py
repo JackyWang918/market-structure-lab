@@ -493,6 +493,13 @@ class SpikeSniperSim:
             if (ts_ms - q.placed_ts_ms) >= int(self.cfg.entry_timeout_sec * 1000):
                 self.entry_quote = None
                 self.state = "IDLE"
+                return fills
+
+            # 防逆向选择：挂单尚未被穿透前，若 20s 订单流已重新反扑（多单转净卖 / 空单转净买），立即撤单
+            flow_reversed = (q.side == "BUY" and flow20 < 0.0) or (q.side == "SELL" and flow20 > 0.0)
+            if flow_reversed:
+                self.entry_quote = None
+                self.state = "IDLE"
             return fills
 
         # 冷却期内不寻找新信号
@@ -522,19 +529,33 @@ class SpikeSniperSim:
                 self.state = "PENDING_ENTRY"
             return fills
 
-        # 状态 4：IDLE -> 监测当前 1m K 线是否出现爆量急拉/急砸
+        # 状态 4：IDLE -> 监测当前 1m K 线是否出现爆量急拉/急砸（含 ATR 动态门槛与 60m 单边趋势过滤）
         bar = tracker.current_bar
         if bar is not None and tracker.closed_bars_count >= 5:
             vol_ratio = tracker.current_volume_ratio(30)
             ret = bar.return_pct
-            if vol_ratio >= self.cfg.vol_spike_mult and abs(ret) >= self.cfg.price_spike_pct:
-                self.armed_until_ms = ts_ms + int(self.cfg.arm_ttl_sec * 1000)
-                if ret <= -self.cfg.price_spike_pct:
-                    self.state = "ARMED_LONG"
-                    self.spike_extreme = bar.low
+            min_spike = max(
+                self.cfg.price_spike_pct,
+                tracker.atr_pct(60) * self.cfg.price_spike_atr_mult,
+            )
+            if vol_ratio >= self.cfg.vol_spike_mult and abs(ret) >= min_spike:
+                trend_ret = (
+                    tracker.window_return_pct(self.cfg.trend_window_bars)
+                    if self.cfg.trend_block_pct > 0
+                    else 0.0
+                )
+                if ret <= -min_spike:
+                    # 60m 单边暴跌时不盲目接飞刀抄底
+                    if self.cfg.trend_block_pct <= 0 or trend_ret > -self.cfg.trend_block_pct:
+                        self.armed_until_ms = ts_ms + int(self.cfg.arm_ttl_sec * 1000)
+                        self.state = "ARMED_LONG"
+                        self.spike_extreme = bar.low
                 else:
-                    self.state = "ARMED_SHORT"
-                    self.spike_extreme = bar.high
+                    # 60m 单边主升浪时不逆势摸顶空插针
+                    if self.cfg.trend_block_pct <= 0 or trend_ret < self.cfg.trend_block_pct:
+                        self.armed_until_ms = ts_ms + int(self.cfg.arm_ttl_sec * 1000)
+                        self.state = "ARMED_SHORT"
+                        self.spike_extreme = bar.high
 
         return fills
 

@@ -191,3 +191,88 @@ def test_storage_roundtrip(tmp_path: Path) -> None:
     assert summary["strategies"]["play1_cvd_mm"]["trades_count"] == 1
     assert summary["strategies"]["play1_cvd_mm"]["equity"] == pytest.approx(1000.18)
     assert len(summary["recent_trades"]) == 1
+
+
+def test_play1_v2_tighter_spread_and_30s_refresh() -> None:
+    tracker = _make_seeded_tracker(base_price=500.0)  # ATR = 0.20%
+    sim = CvdMakerSim()  # v2 默认: atr_mult=1.2, min=0.15%, max=0.60%, refresh=30s
+    t0 = 1_700_000_000_000 + 30 * 60_000
+
+    tracker.on_book_ticker(t0 + 1000, 499.9, 500.1)
+    sim.on_tick(t0 + 1000, tracker)
+    assert sim.bid_quote is not None and sim.ask_quote is not None
+    # 1.2 * 0.20% = 0.24% -> bid ≈ 498.8, ask ≈ 501.2
+    assert sim.bid_quote.price == pytest.approx(500.0 * (1.0 - 0.0024), rel=1e-3)
+    first_bid = sim.bid_quote.price
+
+    # 10 秒后价格微移但未到 30 秒刷新周期，挂单应保持原地不动（不再每 5s 追价跑远）
+    tracker.on_book_ticker(t0 + 11_000, 500.4, 500.6)
+    sim.on_tick(t0 + 11_000, tracker)
+    assert sim.bid_quote.price == first_bid
+
+    # 31 秒后触发正常重挂，跟随新中价
+    tracker.on_book_ticker(t0 + 32_000, 500.4, 500.6)
+    sim.on_tick(t0 + 32_000, tracker)
+    assert sim.bid_quote.price > first_bid
+
+
+def test_play2_v2_trend_filter_and_dynamic_atr_threshold() -> None:
+    # 构造 30 根 1m K 线，从 500 单边涨到 512 (+2.4%)，每根振幅 0.40%
+    tracker = MicrostructureTracker(max_trade_window_sec=120.0, bar_history=60)
+    klines = []
+    start_ms = 1_700_000_000_000
+    for i in range(30):
+        ts = start_ms + i * 60_000
+        o = 500.0 + i * 0.4
+        c = o + 0.4
+        h = c * 1.002
+        l = o * 0.998
+        klines.append([ts, o, h, l, c, 200.0, ts + 59999, 100_000.0, 100, 0, 50_000.0, 0])
+    tracker.seed_from_rest_klines(klines)
+
+    sniper = SpikeSniperSim()  # v2 默认: price_spike_pct=1.2%, atr_mult=3.5, trend_block_pct=1.5%
+    t0 = start_ms + 30 * 60_000
+
+    # 在 +2.4% 强上升趋势中出现 +1.8% 爆量拉升 -> 60m 趋势过滤应拦截逆势做空 (保持 IDLE)
+    tracker.on_agg_trade(t0 + 1000, 512.0, 10.0, is_buyer_maker=False)
+    tracker.on_agg_trade(t0 + 5000, 521.5, 800.0, is_buyer_maker=False)
+    tracker.on_book_ticker(t0 + 5000, 521.4, 521.6)
+    sniper.on_tick(t0 + 5000, tracker)
+    assert sniper.state == "IDLE"
+
+    # 下一分钟出现顺大势的急跌爆量插针 (-2.0%) -> 应该允许 ARMED_LONG
+    t1 = t0 + 60_000
+    tracker.on_agg_trade(t1 + 1000, 521.5, 10.0, is_buyer_maker=True)
+    tracker.on_agg_trade(t1 + 5000, 511.0, 800.0, is_buyer_maker=True)
+    tracker.on_book_ticker(t1 + 5000, 510.9, 511.1)
+    sniper.on_tick(t1 + 5000, tracker)
+    assert sniper.state == "ARMED_LONG"
+
+
+def test_play2_v2_pending_entry_cancels_on_flow_reversal() -> None:
+    tracker = _make_seeded_tracker(base_price=500.0, base_vol=100_000.0)
+    sniper = SpikeSniperSim()
+    t0 = 1_700_000_000_000 + 30 * 60_000
+
+    # 1. 震荡市中出现 +1.5% 爆量拉升 -> ARMED_SHORT
+    tracker.on_agg_trade(t0 + 1000, 500.0, 10.0, is_buyer_maker=False)
+    tracker.on_agg_trade(t0 + 5000, 507.5, 800.0, is_buyer_maker=False)
+    tracker.on_book_ticker(t0 + 5000, 507.4, 507.6)
+    sniper.on_tick(t0 + 5000, tracker)
+    assert sniper.state == "ARMED_SHORT"
+
+    # 2. 22 秒后卖盘反击 (flow20 = -1.0 <= -0.20) -> 挂 Maker 空单 PENDING_ENTRY
+    tracker.on_agg_trade(t0 + 27_000, 507.3, 40.0, is_buyer_maker=True)
+    tracker.on_book_ticker(t0 + 27_000, 507.2, 507.4)
+    sniper.on_tick(t0 + 27_000, tracker)
+    assert sniper.state == "PENDING_ENTRY"
+    assert sniper.entry_quote is not None and sniper.entry_quote.side == "SELL"
+
+    # 3. 尚未穿透挂单价前，主动买盘反扑把 flow20 翻正 -> 应立即撤单回 IDLE，避免逆向选择
+    tracker.on_agg_trade(t0 + 30_000, 507.35, 100.0, is_buyer_maker=False)
+    tracker.on_book_ticker(t0 + 30_000, 507.25, 507.38)
+    fills = sniper.on_tick(t0 + 30_000, tracker)
+    assert fills == []
+    assert sniper.state == "IDLE"
+    assert sniper.entry_quote is None
+
