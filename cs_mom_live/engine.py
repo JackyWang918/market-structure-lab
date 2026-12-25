@@ -65,11 +65,16 @@ def run_rebalance_cycle(cfg: RuntimeConfig, force: bool = False) -> dict:
     if not force and slot == last_slot:
         return {"skipped": True, "slot": slot}
 
-    print(f"[{_fmt_bj(now_utc)}] 开始执行 8h 截面动量轮动评估 (slot={slot}, Rank {cfg.rank_min}~{cfg.rank_max})...", flush=True)
-    candidates = fetch_ranked_candidates(cfg)
-    cand_map = {c.symbol: c for c in candidates}
+    print(
+        f"[{_fmt_bj(now_utc)}] 开始执行 8h 截面动量轮动评估 (slot={slot}, Rank {cfg.rank_min}~{cfg.rank_max}, "
+        f"出池缓冲 {cfg.pool_exit_rank_min}~{cfg.pool_exit_rank_max}, 预筛Top{cfg.prefilter_top_n})...",
+        flush=True,
+    )
     open_legs = load_open_legs(cfg.db_path)
     active_map = {sym: leg.side for sym, leg in open_legs.items()}
+    candidates = fetch_ranked_candidates(cfg, active_symbols=set(active_map))
+    cand_map = {c.symbol: c for c in candidates}
+    entry_pool_size = sum(1 for c in candidates if c.in_entry_pool)
 
     decision = select_rebalance_actions(
         candidates=candidates,
@@ -141,7 +146,7 @@ def run_rebalance_cycle(cfg: RuntimeConfig, force: bool = False) -> dict:
     record_rebalance_log(
         run_at=now_iso,
         slot_key=slot,
-        pool_size=len(candidates),
+        pool_size=entry_pool_size,
         opened_detail=", ".join(opened_strs),
         closed_detail=", ".join(closed_strs),
         opened_count=len(opened_strs),
@@ -155,12 +160,12 @@ def run_rebalance_cycle(cfg: RuntimeConfig, force: bool = False) -> dict:
     set_state("last_rebalance_slot", slot, path=cfg.db_path)
     total_pnl = realized + total_unreal
     print(
-        f"[{_fmt_bj(now_utc)}] 调仓完成 | 池={len(candidates)}币 | 开={len(opened_strs)} 平={len(closed_strs)} 持={len(decision.to_hold)} | "
+        f"[{_fmt_bj(now_utc)}] 调仓完成 | 池={entry_pool_size}币 | 开={len(opened_strs)} 平={len(closed_strs)} 持={len(decision.to_hold)} | "
         f"已实现={realized:+.2f}U | 浮动(含资费)={total_unreal:+.2f}U",
         flush=True,
     )
     notify_lines = [
-        f"时间：`{_fmt_bj(now_utc)}`（slot `{slot}`，Rank `{cfg.rank_min}~{cfg.rank_max}` 池 `{len(candidates)}` 币）",
+        f"时间：`{_fmt_bj(now_utc)}`（slot `{slot}`，Rank `{cfg.rank_min}~{cfg.rank_max}` 池 `{entry_pool_size}` 币）",
         f"动作：开 `{len(opened_strs)}` / 平 `{len(closed_strs)}` / 持 `{len(decision.to_hold)}`",
         f"盈亏：已实现 `{realized:+.2f} U` | 浮动(含资费) `{total_unreal:+.2f} U` | 合计 **`{total_pnl:+.2f} U`**",
     ]
@@ -241,7 +246,8 @@ def run_daemon(cfg: RuntimeConfig) -> None:
     """常驻本地模拟循环：若尚无持仓立即初始化建仓，随后每 60s 盯盘、每 8h 自动调仓。"""
     print(
         f"=== cs_mom_live 本地 DRY_RUN 模拟启动 ===\n"
-        f"配置: Rank {cfg.rank_min}~{cfg.rank_max} | 14d动量 | 多{cfg.k_legs}空{cfg.k_legs} | "
+        f"配置: Rank {cfg.rank_min}~{cfg.rank_max} (出池缓冲 {cfg.pool_exit_rank_min}~{cfg.pool_exit_rank_max}, 预筛Top{cfg.prefilter_top_n}) | "
+        f"14d动量 | 多{cfg.k_legs}空{cfg.k_legs} | "
         f"缓冲buf={cfg.rank_buffer} | 每腿={cfg.leg_notional_usd:.0f}U | 目标杠杆={cfg.target_leverage}x(自动钳位) | "
         f"灾备硬损=-{cfg.leg_stop_pct*100:.0f}% | 库={cfg.db_path}",
         flush=True,

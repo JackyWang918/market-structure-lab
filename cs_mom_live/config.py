@@ -41,6 +41,9 @@ DEFAULT_EXCLUDE_SYMBOLS: tuple[str, ...] = (
 # 策略核心参数（与 H3b 动态 Top 12 物理隔离：留 13~14 缓冲带，取 Rank 15~45）
 DEFAULT_RANK_MIN = 15
 DEFAULT_RANK_MAX = 45
+DEFAULT_POOL_EXIT_RANK_MIN = 13         # 已持仓出池上界缓冲（仍与 H3b Top 12 物理隔离）
+DEFAULT_POOL_EXIT_RANK_MAX = 50         # 已持仓出池下界缓冲（避免 45/46 边界抖动）
+DEFAULT_PREFILTER_TOP_N = 150           # 24h 成交额预筛数量（覆盖 30d 靠前但短时缩量币，避免排名整体漂移）
 DEFAULT_MIN_LISTING_DAYS = 30
 DEFAULT_LOOKBACK_DAYS = 14
 DEFAULT_K_LEGS = 5
@@ -62,6 +65,9 @@ class RuntimeConfig:
     mode: str = "DRY_RUN"
     rank_min: int = DEFAULT_RANK_MIN
     rank_max: int = DEFAULT_RANK_MAX
+    pool_exit_rank_min: int = DEFAULT_POOL_EXIT_RANK_MIN
+    pool_exit_rank_max: int = DEFAULT_POOL_EXIT_RANK_MAX
+    prefilter_top_n: int = DEFAULT_PREFILTER_TOP_N
     min_listing_days: int = DEFAULT_MIN_LISTING_DAYS
     lookback_days: int = DEFAULT_LOOKBACK_DAYS
     k_legs: int = DEFAULT_K_LEGS
@@ -97,10 +103,19 @@ def load_config(env_path: Path = ENV_PATH) -> RuntimeConfig:
         raw = get(name, "")
         return float(raw) if raw else default
 
+    rank_min = get_int("CS_MOM_RANK_MIN", DEFAULT_RANK_MIN)
+    rank_max = get_int("CS_MOM_RANK_MAX", DEFAULT_RANK_MAX)
+    pool_exit_rank_min = min(rank_min, get_int("CS_MOM_POOL_EXIT_RANK_MIN", DEFAULT_POOL_EXIT_RANK_MIN))
+    pool_exit_rank_max = max(rank_max, get_int("CS_MOM_POOL_EXIT_RANK_MAX", DEFAULT_POOL_EXIT_RANK_MAX))
+    prefilter_top_n = max(rank_max + 50, get_int("CS_MOM_PREFILTER_TOP_N", DEFAULT_PREFILTER_TOP_N))
+
     return RuntimeConfig(
         mode="DRY_RUN",
-        rank_min=get_int("CS_MOM_RANK_MIN", DEFAULT_RANK_MIN),
-        rank_max=get_int("CS_MOM_RANK_MAX", DEFAULT_RANK_MAX),
+        rank_min=rank_min,
+        rank_max=rank_max,
+        pool_exit_rank_min=pool_exit_rank_min,
+        pool_exit_rank_max=pool_exit_rank_max,
+        prefilter_top_n=prefilter_top_n,
         min_listing_days=get_int("CS_MOM_MIN_LISTING_DAYS", DEFAULT_MIN_LISTING_DAYS),
         lookback_days=get_int("CS_MOM_LOOKBACK_DAYS", DEFAULT_LOOKBACK_DAYS),
         k_legs=get_int("CS_MOM_K_LEGS", DEFAULT_K_LEGS),

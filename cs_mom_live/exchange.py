@@ -92,12 +92,47 @@ def resolve_effective_leverage(target_leverage: int, max_leverage_map: dict[str,
     return max(1, min(target, int(sym_max)))
 
 
-def fetch_ranked_candidates(cfg: RuntimeConfig) -> list[CoinCandidate]:
-    """扫描币安永续合约：计算 30d 成交额排名，截取 Rank [rank_min, rank_max] 并附带 14d 涨幅。"""
+def _select_pool_candidates(
+    raw_stats: list[tuple[str, float, float, float, float]],
+    *,
+    rank_min: int,
+    rank_max: int,
+    pool_exit_rank_min: int,
+    pool_exit_rank_max: int,
+    active_symbols: set[str] | None = None,
+) -> list[CoinCandidate]:
+    """按 30d 成交额排序，选取入池区间 [rank_min, rank_max] 及已持仓出池缓冲带内的标的。"""
+    held = active_symbols or set()
+    ordered = sorted(raw_stats, key=lambda x: x[1], reverse=True)
+    selected: list[CoinCandidate] = []
+    for rank_1, (sym, v30, mom, mp, fr) in enumerate(ordered, start=1):
+        in_entry = rank_min <= rank_1 <= rank_max
+        in_hold_buf = (sym in held) and (pool_exit_rank_min <= rank_1 <= pool_exit_rank_max)
+        if in_entry or in_hold_buf:
+            selected.append(
+                CoinCandidate(
+                    symbol=sym,
+                    vol_rank=rank_1,
+                    vol_30d_usd=v30,
+                    mom_14d=mom,
+                    mark_price=mp,
+                    last_funding_rate=fr,
+                    in_entry_pool=in_entry,
+                )
+            )
+    return selected
+
+
+def fetch_ranked_candidates(
+    cfg: RuntimeConfig,
+    active_symbols: set[str] | None = None,
+) -> list[CoinCandidate]:
+    """扫描币安永续合约：计算 30d 成交额排名，截取 Rank [rank_min, rank_max] 并附带已持仓出池缓冲与 14d 涨幅。"""
     session = requests.Session()
     now_ms = int(datetime.now(UTC).timestamp() * 1000)
     min_onboard_ms = now_ms - cfg.min_listing_days * 86_400_000
     excl = set(cfg.exclude_symbols)
+    held = active_symbols or set()
 
     info = _get_json(session, "/fapi/v1/exchangeInfo")
     eligible: set[str] = set()
@@ -124,8 +159,15 @@ def fetch_ranked_candidates(cfg: RuntimeConfig) -> list[CoinCandidate]:
                 pass
     vol24.sort(key=lambda x: x[1], reverse=True)
 
-    # 取 24h 成交额前 75 个做精确 30d 日线校验（足够覆盖 30d 排名 Top 45）
-    pre_syms = [s for s, _ in vol24[: max(75, cfg.rank_max + 25)]]
+    # 放宽 24h 成交额预筛（默认 Top 150），并强制包含当前已持仓的合格标的，避免老热点短时缩量引发 30d 排名漂移
+    prefilter_n = max(cfg.prefilter_top_n, cfg.rank_max + 50)
+    pre_syms = [s for s, _ in vol24[:prefilter_n]]
+    pre_set = set(pre_syms)
+    for sym in sorted(held):
+        if sym in eligible and sym not in pre_set:
+            pre_syms.append(sym)
+            pre_set.add(sym)
+
     prem_map = fetch_premium_index_map(session)
 
     raw_stats: list[tuple[str, float, float, float, float]] = []
@@ -154,19 +196,11 @@ def fetch_ranked_candidates(cfg: RuntimeConfig) -> list[CoinCandidate]:
         mom_14d = mp / ref_close - 1.0
         raw_stats.append((sym, vol_30d, mom_14d, mp, fr))
 
-    raw_stats.sort(key=lambda x: x[1], reverse=True)
-
-    selected: list[CoinCandidate] = []
-    for rank_1, (sym, v30, mom, mp, fr) in enumerate(raw_stats, start=1):
-        if cfg.rank_min <= rank_1 <= cfg.rank_max:
-            selected.append(
-                CoinCandidate(
-                    symbol=sym,
-                    vol_rank=rank_1,
-                    vol_30d_usd=v30,
-                    mom_14d=mom,
-                    mark_price=mp,
-                    last_funding_rate=fr,
-                )
-            )
-    return selected
+    return _select_pool_candidates(
+        raw_stats,
+        rank_min=cfg.rank_min,
+        rank_max=cfg.rank_max,
+        pool_exit_rank_min=cfg.pool_exit_rank_min,
+        pool_exit_rank_max=cfg.pool_exit_rank_max,
+        active_symbols=held,
+    )

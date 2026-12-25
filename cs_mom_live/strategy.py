@@ -13,6 +13,7 @@ class CoinCandidate:
     mom_14d: float         # 14 天收益率
     mark_price: float
     last_funding_rate: float
+    in_entry_pool: bool = True  # False 表示仅在出池缓冲带内（允许继续持有，禁止新开/反手）
 
 
 @dataclass(frozen=True)
@@ -33,7 +34,8 @@ def select_rebalance_actions(
     short_min_funding_8h: float = -0.001,
 ) -> RebalanceDecision:
     """按 14d 收益率截面排序 + 排名缓冲带 + 空头负资费屏蔽生成调仓指令。"""
-    if len(candidates) < 2 * k_legs:
+    entry_candidates = [c for c in candidates if c.in_entry_pool]
+    if len(entry_candidates) < 2 * k_legs:
         to_close = tuple((sym, side, "INSUFFICIENT_POOL") for sym, side in sorted(active_positions.items()))
         return RebalanceDecision((), (), to_close, (), (), ())
 
@@ -48,15 +50,15 @@ def select_rebalance_actions(
     prev_longs = [s for s, sd in active_positions.items() if sd == "LONG"]
     prev_shorts = [s for s, sd in active_positions.items() if sd == "SHORT"]
 
-    # 1. 多头：先保留仍在缓冲带内的老仓，再按最新 14d 涨幅从高到低补齐
-    new_longs: list[str] = [s for s in prev_longs if s in top_keep]
+    # 1. 多头：先保留仍在缓冲带内的老仓（含 30d 出池缓冲带内老仓），再按最新 14d 涨幅从入池标的中补齐
+    new_longs: list[str] = [s for s in prev_longs if s in top_keep][:k_legs]
     for c in desc:
         if len(new_longs) >= k_legs:
             break
-        if c.symbol not in new_longs:
+        if c.in_entry_pool and c.symbol not in new_longs:
             new_longs.append(c.symbol)
 
-    # 2. 空头：屏蔽极端负资费（<= short_min_funding_8h），先保留老仓再从弱到强补齐
+    # 2. 空头：屏蔽极端负资费（<= short_min_funding_8h），先保留老仓再从入池标的由弱到强补齐
     skipped_funding: list[str] = []
 
     def _short_ok(sym: str) -> bool:
@@ -71,11 +73,11 @@ def select_rebalance_actions(
 
     new_shorts: list[str] = [
         s for s in prev_shorts if s in bot_keep and s not in new_longs and _short_ok(s)
-    ]
+    ][:k_legs]
     for c in asc:
         if len(new_shorts) >= k_legs:
             break
-        if c.symbol not in new_shorts and c.symbol not in new_longs and _short_ok(c.symbol):
+        if c.in_entry_pool and c.symbol not in new_shorts and c.symbol not in new_longs and _short_ok(c.symbol):
             new_shorts.append(c.symbol)
 
     target_map: dict[str, str] = {s: "LONG" for s in new_longs}

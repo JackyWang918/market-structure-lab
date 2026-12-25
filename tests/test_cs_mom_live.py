@@ -127,3 +127,106 @@ def test_effective_leverage_clamps_to_exchange_cap() -> None:
     assert resolve_effective_leverage(10, caps, "UNKNOWNUSDT") == 10
 
 
+def test_pool_exit_rank_buffer_in_exchange_selection() -> None:
+    from cs_mom_live.exchange import _select_pool_candidates
+
+    # 构造 55 个币按 30d 成交额递减（R01USDT 为第 1 名，R55USDT 为第 55 名）
+    raw_stats = [
+        (f"R{rank:02d}USDT", float(1000 - rank), 0.0, 1.0, 0.0001)
+        for rank in range(1, 56)
+    ]
+    # 已持仓覆盖：R12（进入 H3b Top12 必须踢出）、R14（上界缓冲保留）、R48（下界缓冲保留）、R51（超出下界踢出）
+    active = {"R12USDT", "R14USDT", "R48USDT", "R51USDT"}
+    selected = _select_pool_candidates(
+        raw_stats,
+        rank_min=15,
+        rank_max=45,
+        pool_exit_rank_min=13,
+        pool_exit_rank_max=50,
+        active_symbols=active,
+    )
+    by_sym = {c.symbol: c for c in selected}
+
+    # 入池区间 15~45 共 31 个，全部 in_entry_pool=True
+    entry_syms = [c.symbol for c in selected if c.in_entry_pool]
+    assert len(entry_syms) == 31
+    assert "R15USDT" in entry_syms and "R45USDT" in entry_syms
+
+    # 缓冲带内已持仓被保留且标记 in_entry_pool=False
+    assert "R14USDT" in by_sym and by_sym["R14USDT"].in_entry_pool is False
+    assert "R48USDT" in by_sym and by_sym["R48USDT"].in_entry_pool is False
+
+    # 未持仓的缓冲带币（如 R13/R46）不进入候选；超界的已持仓（R12/R51）被剔除
+    assert "R13USDT" not in by_sym
+    assert "R46USDT" not in by_sym
+    assert "R12USDT" not in by_sym
+    assert "R51USDT" not in by_sym
+
+
+def test_pool_buffer_candidate_can_hold_but_never_open_or_flip() -> None:
+    cands = _make_candidates(20)
+    # 模拟 FIGHTUSDT 暂时滑到 Rank 14（仅出池缓冲），但 14d 动量 -35% 仍极弱
+    cands.append(
+        CoinCandidate(
+            symbol="FIGHTUSDT",
+            vol_rank=14,
+            vol_30d_usd=5e9,
+            mom_14d=-0.35,
+            mark_price=0.02,
+            last_funding_rate=0.0001,
+            in_entry_pool=False,
+        )
+    )
+    # 模拟一个不在持仓的缓冲带极强币，绝对不能新开多
+    cands.append(
+        CoinCandidate(
+            symbol="BUFNEWUSDT",
+            vol_rank=13,
+            vol_30d_usd=5.5e9,
+            mom_14d=0.90,
+            mark_price=1.0,
+            last_funding_rate=0.0001,
+            in_entry_pool=False,
+        )
+    )
+    # 模拟原空头在缓冲带内但动量反转为 +80%：应平空，且不能反手新开多
+    cands.append(
+        CoinCandidate(
+            symbol="BUFFLIPUSDT",
+            vol_rank=48,
+            vol_30d_usd=1e7,
+            mom_14d=0.80,
+            mark_price=1.0,
+            last_funding_rate=0.0001,
+            in_entry_pool=False,
+        )
+    )
+
+    active = {
+        "S00USDT": "LONG",
+        "S01USDT": "LONG",
+        "S02USDT": "LONG",
+        "S03USDT": "LONG",
+        "S04USDT": "LONG",
+        "FIGHTUSDT": "SHORT",
+        "BUFFLIPUSDT": "SHORT",
+        "S19USDT": "SHORT",
+        "S18USDT": "SHORT",
+        "S17USDT": "SHORT",
+    }
+    dec = select_rebalance_actions(cands, active, k_legs=5, rank_buffer=5)
+
+    # FIGHTUSDT 继续持有空单，不被误踢
+    assert "FIGHTUSDT" in dec.target_shorts
+    assert ("FIGHTUSDT", "SHORT") in dec.to_hold
+
+    # BUFNEWUSDT 不在入池区间，即使 14d 涨幅最高也不能新开多
+    assert "BUFNEWUSDT" not in dec.target_longs
+
+    # BUFFLIPUSDT 动量反转应平空，且因为不在入池区间禁止反手开多
+    assert "BUFFLIPUSDT" not in dec.target_shorts
+    assert "BUFFLIPUSDT" not in dec.target_longs
+    assert any(sym == "BUFFLIPUSDT" and reason == "RANK_DROP" for sym, _, reason in dec.to_close)
+
+
+
