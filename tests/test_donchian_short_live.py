@@ -1,0 +1,259 @@
+"""donchian_short_live 单元测试：覆盖破位信号、移动止损、防拥挤选币、持久化及整点调度。"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from donchian_short_live.engine import current_funding_slot, current_hour_key, is_hourly_scan_due
+from donchian_short_live.storage import (
+    OpenPosition,
+    close_position_and_record,
+    get_realized_summary,
+    load_open_positions,
+    record_scan_log,
+    upsert_open_position,
+)
+from donchian_short_live.strategy import (
+    Bar1h,
+    ShortSignal,
+    calc_short_unrealized_pnl,
+    compute_atr14,
+    compute_ema,
+    compute_initial_short_stop,
+    evaluate_short_signal,
+    is_short_stop_hit,
+    select_entries,
+    update_short_trailing_stop,
+)
+
+
+def _make_1h_bars(
+    n: int = 60,
+    *,
+    base_price: float = 100.0,
+    last_close: float = 94.0,
+    last_qvol: float = 2000.0,
+    last_tbr: float = 0.35,
+) -> list[Bar1h]:
+    bars: list[Bar1h] = []
+    t0 = 1_700_000_000_000
+    for i in range(n - 1):
+        bars.append(
+            Bar1h(
+                open_time_ms=t0 + i * 3_600_000,
+                close_time_ms=t0 + (i + 1) * 3_600_000 - 1,
+                open=base_price,
+                high=base_price + 1.0,
+                low=base_price - 1.0,
+                close=base_price,
+                quote_volume=1000.0,
+                taker_buy_quote_volume=500.0,
+            )
+        )
+    bars.append(
+        Bar1h(
+            open_time_ms=t0 + (n - 1) * 3_600_000,
+            close_time_ms=t0 + n * 3_600_000 - 1,
+            open=base_price,
+            high=base_price,
+            low=last_close - 0.5,
+            close=last_close,
+            quote_volume=last_qvol,
+            taker_buy_quote_volume=last_qvol * last_tbr,
+        )
+    )
+    return bars
+
+
+def _bearish_4h_closes(n: int = 80) -> list[float]:
+    return [120.0 - i * 0.3 for i in range(n)]
+
+
+def _bullish_4h_closes(n: int = 80) -> list[float]:
+    return [80.0 + i * 0.3 for i in range(n)]
+
+
+def test_ema_and_atr14_basic() -> None:
+    vals = [100.0] * 60
+    assert compute_ema(vals, 60) == pytest.approx(100.0)
+    assert compute_ema(vals[:30], 60) is None
+
+    bars = _make_1h_bars(30, base_price=100.0, last_close=100.0)
+    # 前 13 根 TR=2.0，最后一根 high=100, low=99.5, prev_close=100 -> TR=0.5
+    atr = compute_atr14(bars, period=14)
+    assert atr is not None
+    assert atr == pytest.approx((13 * 2.0 + 0.5) / 14.0)
+
+
+def test_evaluate_short_signal_all_conditions() -> None:
+    bars = _make_1h_bars(60, base_price=100.0, last_close=95.0, last_qvol=1800.0, last_tbr=0.40)
+    bear_4h = _bearish_4h_closes()
+
+    sig = evaluate_short_signal(
+        symbol="DOGEUSDT",
+        vol_rank=5,
+        closed_1h=bars,
+        closed_4h_closes=bear_4h,
+        donchian_len=48,
+        vol_mult=1.5,
+        tbr_max_short=0.44,
+    )
+    assert sig is not None
+    assert sig.symbol == "DOGEUSDT"
+    assert sig.donchian_low == pytest.approx(99.0)
+    assert sig.vol_ratio == pytest.approx(1.8)
+    assert sig.tbr == pytest.approx(0.40)
+
+    # 1. 4h 多头趋势必须拦截
+    assert evaluate_short_signal(
+        symbol="DOGEUSDT", vol_rank=5, closed_1h=bars, closed_4h_closes=_bullish_4h_closes()
+    ) is None
+
+    # 2. 未跌破 48h 最低价 (99.0) 必须拦截
+    no_break = _make_1h_bars(60, base_price=100.0, last_close=99.2, last_qvol=1800.0, last_tbr=0.40)
+    assert evaluate_short_signal(
+        symbol="DOGEUSDT", vol_rank=5, closed_1h=no_break, closed_4h_closes=bear_4h
+    ) is None
+
+    # 3. 放量不足 (< 1.5x) 必须拦截
+    low_vol = _make_1h_bars(60, base_price=100.0, last_close=95.0, last_qvol=1200.0, last_tbr=0.40)
+    assert evaluate_short_signal(
+        symbol="DOGEUSDT", vol_rank=5, closed_1h=low_vol, closed_4h_closes=bear_4h
+    ) is None
+
+    # 4. 主动卖盘不够 (TBR > 44%) 必须拦截
+    weak_sell = _make_1h_bars(60, base_price=100.0, last_close=95.0, last_qvol=1800.0, last_tbr=0.48)
+    assert evaluate_short_signal(
+        symbol="DOGEUSDT", vol_rank=5, closed_1h=weak_sell, closed_4h_closes=bear_4h
+    ) is None
+
+
+def test_trailing_stop_monotonic_and_hit() -> None:
+    init_sl = compute_initial_short_stop(entry_price=100.0, atr14=2.0, sl_atr=2.0)
+    assert init_sl == pytest.approx(104.0)
+
+    # 价格跌到 96 -> 候选止损 96 + 4.5*2 = 105 > 104，不能上移，维持 104
+    sl1, low1 = update_short_trailing_stop(
+        current_stop=init_sl, lowest_price=100.0, new_low=96.0, atr14=2.0, trail_atr=4.5
+    )
+    assert sl1 == pytest.approx(104.0)
+    assert low1 == pytest.approx(96.0)
+
+    # 价格深跌到 88 -> 候选止损 88 + 9 = 97 < 104，成功下移锁定利润
+    sl2, low2 = update_short_trailing_stop(
+        current_stop=sl1, lowest_price=low1, new_low=88.0, atr14=2.0, trail_atr=4.5
+    )
+    assert sl2 == pytest.approx(97.0)
+    assert low2 == pytest.approx(88.0)
+
+    # 价格反弹到 95 -> 最低价不变、止损绝不回松
+    sl3, low3 = update_short_trailing_stop(
+        current_stop=sl2, lowest_price=low2, new_low=95.0, atr14=2.0, trail_atr=4.5
+    )
+    assert sl3 == pytest.approx(97.0)
+    assert low3 == pytest.approx(88.0)
+
+    assert not is_short_stop_hit(96.9, sl3)
+    assert is_short_stop_hit(97.0, sl3)
+    assert calc_short_unrealized_pnl(100.0, 90.0, 2.0) == pytest.approx(20.0)
+
+
+def test_select_entries_crowding_and_slot_caps() -> None:
+    def _sig(sym: str, vr: float) -> ShortSignal:
+        return ShortSignal(sym, 1, 0, 10.0, 10.5, 0.3, vr, 0.35, 11.0, 10.0)
+
+    sigs = [_sig("AUSDT", 1.7), _sig("BUSDT", 3.2), _sig("CUSDT", 2.4), _sig("DUSDT", 2.9)]
+    # 已持仓 B，总槽位 3（剩 2 槽），单小时最多开 2 币 -> 按放量降序选 D、C
+    chosen = select_entries(sigs, active_symbols={"BUSDT"}, max_slots=3, same_bar_max_entries=2)
+    assert [s.symbol for s in chosen] == ["DUSDT", "CUSDT"]
+
+    # 单小时防拥挤限 1 币
+    chosen1 = select_entries(sigs, active_symbols=set(), max_slots=3, same_bar_max_entries=1)
+    assert [s.symbol for s in chosen1] == ["BUSDT"]
+
+
+def test_storage_roundtrip_and_pnl(tmp_path: Path) -> None:
+    db = tmp_path / "donchian.sqlite3"
+    pos = OpenPosition(
+        symbol="XRPUSDT",
+        entry_price=2.0,
+        stop_price=2.1,
+        initial_stop_price=2.1,
+        lowest_price=2.0,
+        atr14=0.05,
+        notional_usd=200.0,
+        qty=100.0,
+        leverage=5,
+        margin_usd=40.0,
+        opened_at="2026-12-25T01:00:00+00:00",
+        opened_bar_ms=1_700_000_000_000,
+        entry_vol_rank=2,
+        entry_vol_ratio=2.1,
+        entry_tbr=0.38,
+        funding_pnl_usd=0.15,
+        last_mark_price=1.9,
+        unrealized_pnl_usd=10.0,
+    )
+    upsert_open_position(pos, path=db)
+    loaded = load_open_positions(path=db)
+    assert "XRPUSDT" in loaded
+    assert loaded["XRPUSDT"].qty == pytest.approx(100.0)
+
+    # 平仓在 1.80 -> 毛利 +20.0 + 资费 0.15 - 手续费 (2.0+1.8)*100*0.0005=0.19 = +19.96
+    net = close_position_and_record(
+        loaded["XRPUSDT"],
+        exit_price=1.80,
+        closed_at="2026-12-25T10:00:00+00:00",
+        hold_hours=9.0,
+        taker_fee_rate=0.0005,
+        reason="TRAIL_STOP",
+        path=db,
+    )
+    assert net == pytest.approx(19.96)
+    assert load_open_positions(path=db) == {}
+
+    real = get_realized_summary(path=db)
+    assert real["count"] == 1.0
+    assert real["wins"] == 1.0
+    assert real["net"] == pytest.approx(19.96)
+
+    record_scan_log(
+        run_at="2026-12-25T10:00:35+00:00",
+        hour_key="2026-12-25T10:00Z",
+        pool_size=30,
+        vol_gate_allow=True,
+        vol_gate_source="deribit_dvol",
+        vol_gate_reason="ok",
+        dvol=55.0,
+        rv7=48.0,
+        signals_found=1,
+        opened_count=0,
+        closed_count=1,
+        open_count=0,
+        opened_detail="",
+        closed_detail="XRPUSDT(TRAIL_STOP,+19.96U)",
+        signal_detail="",
+        realized_pnl_usd=19.96,
+        unrealized_pnl_usd=0.0,
+        equity_usd=1019.96,
+        path=db,
+    )
+
+
+def test_schedule_helpers() -> None:
+    dt_early = datetime(2026, 12, 25, 9, 0, 20, tzinfo=UTC)
+    due, hk = is_hourly_scan_due(dt_early, "2026-12-25T08:00Z")
+    assert hk == "2026-12-25T09:00Z"
+    assert due is False
+
+    dt_ready = datetime(2026, 12, 25, 9, 0, 40, tzinfo=UTC)
+    due2, hk2 = is_hourly_scan_due(dt_ready, "2026-12-25T08:00Z")
+    assert due2 is True
+    assert hk2 == current_hour_key(dt_ready)
+
+    due3, _ = is_hourly_scan_due(dt_ready, "2026-12-25T09:00Z")
+    assert due3 is False
+    assert current_funding_slot(dt_ready) == "2026-12-25T08Z"

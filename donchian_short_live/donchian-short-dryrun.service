@@ -1,0 +1,18 @@
+[Unit]
+Description=1h Altcoin Breakdown Short + ETH DVOL Gate Dry-Run Observer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/srv/market-structure-lab
+Environment=DONCHIAN_LEN=20
+Environment=DONCHIAN_TRAIL_ATR=3.5
+ExecStart=/srv/market-structure-lab/.venv/bin/python -X utf8 -m donchian_short_live run
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

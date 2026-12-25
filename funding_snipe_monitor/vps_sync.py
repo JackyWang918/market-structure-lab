@@ -23,6 +23,10 @@ ZEC_SIM_MIRROR_DB = PROJECT_ROOT / "zec_micro_sim" / "data" / "vps_zec_micro_mir
 ZEC_SIM_REMOTE_DB = "/srv/market-structure-lab/zec_micro_sim/data/zec_micro_sim.sqlite3"
 ZEC_SIM_REMOTE_TMP = "/tmp/zec_micro_sim_snapshot.sqlite3"
 
+DONCHIAN_MIRROR_DB = PROJECT_ROOT / "donchian_short_live" / "data" / "vps_donchian_mirror.sqlite3"
+DONCHIAN_REMOTE_DB = "/srv/market-structure-lab/donchian_short_live/data/donchian_short_live.sqlite3"
+DONCHIAN_REMOTE_TMP = "/tmp/donchian_short_snapshot.sqlite3"
+
 
 def _atomic_replace(tmp_local: Path, out_path: Path) -> None:
     for suffix in ("-wal", "-shm"):
@@ -32,8 +36,8 @@ def _atomic_replace(tmp_local: Path, out_path: Path) -> None:
     shutil.move(str(tmp_local), str(out_path))
 
 
-def _sync_batch_with_paramiko(targets: list[tuple[str, str, Path]]) -> list[Path]:
-    """在单次 SSH/SFTP 连接内安全备份并拉取多个远端 SQLite 快照。"""
+def _sync_batch_with_paramiko(targets: list[tuple[str, str, Path, bool]]) -> list[Path | None]:
+    """在单次 SSH/SFTP 连接内安全备份并拉取多个远端 SQLite 快照（optional=True 时远端文件不存在则跳过）。"""
     import paramiko  # type: ignore
 
     env = dotenv_values(ENV_PATH) if ENV_PATH.is_file() else {}
@@ -46,12 +50,18 @@ def _sync_batch_with_paramiko(targets: list[tuple[str, str, Path]]) -> list[Path
 
     client = paramiko.SSHClient()
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    synced: list[Path] = []
+    synced: list[Path | None] = []
     try:
         client.connect(hostname=host, port=port, username=user, password=pw, timeout=15)
         sftp = client.open_sftp()
         try:
-            for remote_db, remote_tmp, out_path in targets:
+            for remote_db, remote_tmp, out_path, optional in targets:
+                if optional:
+                    try:
+                        sftp.stat(remote_db)
+                    except OSError:
+                        synced.append(None)
+                        continue
                 out_path.parent.mkdir(parents=True, exist_ok=True)
                 tmp_local = out_path.with_suffix(".sqlite3.tmp")
                 backup_cmd = (
@@ -79,31 +89,35 @@ def _sync_batch_with_paramiko(targets: list[tuple[str, str, Path]]) -> list[Path
 
 
 def _sync_with_paramiko(out_path: Path) -> Path:
-    return _sync_batch_with_paramiko([(REMOTE_DB, REMOTE_TMP, out_path)])[0]
+    res = _sync_batch_with_paramiko([(REMOTE_DB, REMOTE_TMP, out_path, False)])[0]
+    assert res is not None
+    return res
 
 
 def sync_all_vps_snapshots(
     funding_out: Path = VPS_MIRROR_DB,
     cs_mom_out: Path = CS_MOM_MIRROR_DB,
     zec_sim_out: Path = ZEC_SIM_MIRROR_DB,
-) -> tuple[Path, Path, Path]:
-    """一次连接同时拉取新加坡「资费反空实盘」「截面动量模拟」「ZEC微观结构模拟」三份只读快照。"""
+    donchian_out: Path = DONCHIAN_MIRROR_DB,
+) -> tuple[Path, Path, Path, Path | None]:
+    """一次连接同时拉取新加坡「资费反空实盘」「截面动量模拟」「ZEC微观结构模拟」「破位纯空模拟(可选)」只读快照。"""
     try:
         import paramiko  # noqa: F401
         res = _sync_batch_with_paramiko(
             [
-                (REMOTE_DB, REMOTE_TMP, funding_out),
-                (CS_MOM_REMOTE_DB, CS_MOM_REMOTE_TMP, cs_mom_out),
-                (ZEC_SIM_REMOTE_DB, ZEC_SIM_REMOTE_TMP, zec_sim_out),
+                (REMOTE_DB, REMOTE_TMP, funding_out, False),
+                (CS_MOM_REMOTE_DB, CS_MOM_REMOTE_TMP, cs_mom_out, False),
+                (ZEC_SIM_REMOTE_DB, ZEC_SIM_REMOTE_TMP, zec_sim_out, False),
+                (DONCHIAN_REMOTE_DB, DONCHIAN_REMOTE_TMP, donchian_out, True),
             ]
         )
-        return res[0], res[1], res[2]
+        return res[0], res[1], res[2], res[3]  # type: ignore[return-value]
     except ImportError:
         proc = subprocess.run(
             [
                 "uv", "run", "--with", "paramiko", "python", "-m",
                 "funding_snipe_monitor.vps_sync", "--all",
-                str(funding_out), str(cs_mom_out), str(zec_sim_out),
+                str(funding_out), str(cs_mom_out), str(zec_sim_out), str(donchian_out),
             ],
             cwd=str(PROJECT_ROOT),
             capture_output=True,
@@ -113,7 +127,7 @@ def sync_all_vps_snapshots(
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()[-240:]
             raise RuntimeError(f"同步新加坡快照失败: {detail}")
-        return funding_out, cs_mom_out, zec_sim_out
+        return funding_out, cs_mom_out, zec_sim_out, (donchian_out if donchian_out.is_file() else None)
 
 
 def sync_vps_snapshot(out_path: Path = VPS_MIRROR_DB) -> Path:
@@ -140,17 +154,20 @@ if __name__ == "__main__":
         f_out = Path(sys.argv[2]) if len(sys.argv) > 2 else VPS_MIRROR_DB
         c_out = Path(sys.argv[3]) if len(sys.argv) > 3 else CS_MOM_MIRROR_DB
         z_out = Path(sys.argv[4]) if len(sys.argv) > 4 else ZEC_SIM_MIRROR_DB
-        p1, p2, p3 = _sync_batch_with_paramiko(
+        d_out = Path(sys.argv[5]) if len(sys.argv) > 5 else DONCHIAN_MIRROR_DB
+        p1, p2, p3, p4 = _sync_batch_with_paramiko(
             [
-                (REMOTE_DB, REMOTE_TMP, f_out),
-                (CS_MOM_REMOTE_DB, CS_MOM_REMOTE_TMP, c_out),
-                (ZEC_SIM_REMOTE_DB, ZEC_SIM_REMOTE_TMP, z_out),
+                (REMOTE_DB, REMOTE_TMP, f_out, False),
+                (CS_MOM_REMOTE_DB, CS_MOM_REMOTE_TMP, c_out, False),
+                (ZEC_SIM_REMOTE_DB, ZEC_SIM_REMOTE_TMP, z_out, False),
+                (DONCHIAN_REMOTE_DB, DONCHIAN_REMOTE_TMP, d_out, True),
             ]
         )
+        d_msg = f", {p4.name} ({p4.stat().st_size}B)" if p4 else ", donchian(skipped)"
         print(
-            f"OK: {p1.name} ({p1.stat().st_size}B), "
-            f"{p2.name} ({p2.stat().st_size}B), "
-            f"{p3.name} ({p3.stat().st_size}B)"
+            f"OK: {p1.name} ({p1.stat().st_size}B), "  # type: ignore[union-attr]
+            f"{p2.name} ({p2.stat().st_size}B), "  # type: ignore[union-attr]
+            f"{p3.name} ({p3.stat().st_size}B){d_msg}"  # type: ignore[union-attr]
         )
     else:
         target = Path(sys.argv[1]) if len(sys.argv) > 1 else VPS_MIRROR_DB

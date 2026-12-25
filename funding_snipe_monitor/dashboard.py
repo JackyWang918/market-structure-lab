@@ -32,11 +32,14 @@ from funding_snipe_monitor.storage import (
     list_watchlist,
     read_monitor_summary,
 )
+from donchian_short_live.config import DB_PATH as DONCHIAN_LOCAL_DB, load_config as load_donchian_config
+from donchian_short_live.storage import get_realized_summary as donchian_realized_summary, open_db as open_donchian_db
 from funding_snipe_monitor import vps_sync as _vps_sync_mod
-if not hasattr(_vps_sync_mod, "ZEC_SIM_MIRROR_DB"):
+if not hasattr(_vps_sync_mod, "DONCHIAN_MIRROR_DB"):
     importlib.reload(_vps_sync_mod)
 VPS_MIRROR_DB = _vps_sync_mod.VPS_MIRROR_DB
 ZEC_SIM_MIRROR_DB = _vps_sync_mod.ZEC_SIM_MIRROR_DB
+DONCHIAN_MIRROR_DB = _vps_sync_mod.DONCHIAN_MIRROR_DB
 sync_all_vps_snapshots = _vps_sync_mod.sync_all_vps_snapshots
 
 STATUS_LABELS = {
@@ -811,40 +814,192 @@ def _render_zec_sim_body(db_path: Path) -> None:
             )
 
 
+def _render_donchian_short_body(mirror_db: Path, local_db: Path) -> None:
+    db_path = mirror_db if mirror_db.is_file() else local_db
+    source_tag = "🇸🇬 新加坡镜像" if db_path == mirror_db else "💻 本地模拟库"
+    if not db_path.is_file():
+        st.info(
+            "尚未检测到「1h 山寨破位纯空」模拟库。可在本地运行 "
+            "`uv run python -m donchian_short_live once --force`，或部署至新加坡后点击右上角「🔄 同步新加坡数据」。"
+        )
+        return
+
+    d_cfg = load_donchian_config()
+    real = donchian_realized_summary(db_path)
+    with closing(open_donchian_db(db_path)) as conn:
+        open_rows = [dict(r) for r in conn.execute("SELECT * FROM open_positions ORDER BY opened_at, symbol").fetchall()]
+        closed_rows = [dict(r) for r in conn.execute("SELECT * FROM closed_trades ORDER BY id DESC LIMIT 100").fetchall()]
+        scan_rows = [dict(r) for r in conn.execute("SELECT * FROM scan_logs ORDER BY id DESC LIMIT 120").fetchall()]
+
+    tot_unreal = sum(float(p["unrealized_pnl_usd"]) for p in open_rows)
+    tot_open_fr = sum(float(p["funding_pnl_usd"]) for p in open_rows)
+    tot_notional = sum(float(p["notional_usd"]) for p in open_rows)
+    tot_margin = sum(float(p["margin_usd"]) for p in open_rows)
+    est_open_fee = tot_notional * d_cfg.taker_fee_rate
+    net_total = real["net"] + tot_unreal + tot_open_fr - est_open_fee
+    equity = d_cfg.initial_capital_usd + net_total
+    ret_pct = net_total / d_cfg.initial_capital_usd * 100.0 if d_cfg.initial_capital_usd > 0 else 0.0
+    wr = (real["wins"] / real["count"] * 100.0) if real["count"] > 0 else 0.0
+    last_scan = scan_rows[0] if scan_rows else None
+
+    if last_scan:
+        gate_badge = "🟢 放行" if last_scan["vol_gate_allow"] else "🛑 拦截"
+        dv_txt = f"DVOL {last_scan['dvol']:.1f}" if last_scan["dvol"] is not None else "DVOL —"
+        rv_txt = f"RV7 {last_scan['rv7']:.1f}" if last_scan["rv7"] is not None else "RV7 —"
+        st.caption(
+            f"数据源：{source_tag}（`{db_path.name}`）｜最近扫描：`{_fmt_iso_bj(last_scan['run_at'])}`（`{last_scan['hour_key']}`）"
+            f"｜宏观门控：{gate_badge}（{dv_txt} / {rv_txt}，{last_scan['vol_gate_reason']}）"
+        )
+
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("模拟账户净值", f"{equity:.2f} U", f"{net_total:+.2f} U ({ret_pct:+.2f}%)")
+    c2.metric("当前空单槽位", f"{len(open_rows)} / {d_cfg.max_slots}", f"名义 {tot_notional:.0f} U · 保证金 {tot_margin:.0f} U")
+    c3.metric("已实现净利", f"{real['net']:+.2f} U", f"平仓 {int(real['count'])} 笔 · PF {real['pf']:.2f}")
+    c4.metric("当前持仓浮盈", f"{tot_unreal:+.2f} U", f"胜率 {wr:.1f}% · 资费 {tot_open_fr:+.2f} U")
+    c5.metric("累计手续费", f"-{real['fee']:.2f} U", f"毛利 {real['gross']:+.2f} U")
+
+    t1, t2, t3 = st.tabs(["📉 当前空单持仓", "📈 净值曲线与平仓流水", "📋 1h 扫描日志与策略规则"])
+    with t1:
+        if not open_rows:
+            st.caption("当前空仓观察中（等待 ETH DVOL 双排雷放行且 Top 30 山寨出现 20h 放量砸盘破位）。")
+        else:
+            p_rows = []
+            for p in open_rows:
+                notl = float(p["notional_usd"])
+                unreal = float(p["unrealized_pnl_usd"])
+                pct = unreal / notl * 100.0 if notl > 0 else 0.0
+                trailed = float(p["stop_price"]) < float(p["entry_price"])
+                p_rows.append(
+                    {
+                        "币种": p["symbol"],
+                        "30d排名": int(p["entry_vol_rank"]),
+                        "名义(U)": round(notl, 0),
+                        "入场放量": f"{float(p['entry_vol_ratio']):.2f}x",
+                        "主动买占比": f"{float(p['entry_tbr'])*100:.1f}%",
+                        "开仓价": f"{float(p['entry_price']):.6g}",
+                        "最新价": f"{float(p['last_mark_price']):.6g}",
+                        "期间最低价": f"{float(p['lowest_price']):.6g}",
+                        "当前止损": f"{float(p['stop_price']):.6g} ({'移动' if trailed else '初始'})",
+                        "浮盈(U)": round(unreal, 2),
+                        "浮盈(%)": f"{pct:+.2f}%",
+                        "资费(U)": round(float(p["funding_pnl_usd"]), 3),
+                        "开仓时间": _fmt_iso_bj(p["opened_at"]),
+                    }
+                )
+            st.dataframe(p_rows, use_container_width=True, hide_index=True)
+
+    with t2:
+        if scan_rows:
+            ordered = list(reversed(scan_rows))
+            xs = [datetime.fromisoformat(r["run_at"]).astimezone(DISPLAY_ZONE).replace(tzinfo=None) for r in ordered]
+            ys = [float(r["equity_usd"]) for r in ordered]
+            fig = go.Figure()
+            fig.add_trace(
+                go.Scatter(
+                    x=xs,
+                    y=ys,
+                    mode="lines+markers",
+                    name="模拟净值 (USDT)",
+                    line=dict(color="#FF6B6B", width=2.4),
+                    marker=dict(size=5),
+                    hovertemplate="%{x|%m-%d %H:%M}<br>净值: %{y:.2f} U<extra></extra>",
+                )
+            )
+            fig.add_hline(y=d_cfg.initial_capital_usd, line_dash="dot", line_color="#708596")
+            fig.update_layout(height=280, margin=dict(l=16, r=16, t=20, b=20), yaxis_title="账户净值 (USDT)", hovermode="x unified")
+            st.plotly_chart(fig, use_container_width=True)
+
+        st.subheader("已平仓模拟记录")
+        if not closed_rows:
+            st.caption("暂无已平仓记录。")
+        else:
+            c_rows = [
+                {
+                    "平仓时间": _fmt_iso_bj(t["closed_at"]),
+                    "币种": t["symbol"],
+                    "开仓价": f"{float(t['entry_price']):.6g}",
+                    "平仓价": f"{float(t['exit_price']):.6g}",
+                    "持仓(h)": round(float(t["hold_hours"]), 1),
+                    "毛利(U)": round(float(t["gross_pnl_usd"]), 2),
+                    "资费(U)": round(float(t["funding_pnl_usd"]), 3),
+                    "手续费(U)": round(-float(t["fee_usd"]), 3),
+                    "净盈亏(U)": round(float(t["net_pnl_usd"]), 2),
+                    "净%": f"{float(t['net_pnl_pct'])*100:+.2f}%",
+                    "平仓原因": t["reason"],
+                }
+                for t in closed_rows
+            ]
+            st.dataframe(c_rows, use_container_width=True, hide_index=True)
+
+    with t3:
+        col_l, col_r = st.columns([3, 2])
+        with col_l:
+            st.subheader("最近 1h 扫描日志")
+            for g in scan_rows[:24]:
+                g_tag = "🟢放行" if g["vol_gate_allow"] else "🛑拦截"
+                dv_s = f"DVOL={g['dvol']:.1f}" if g["dvol"] is not None else "DVOL=—"
+                rv_s = f"RV7={g['rv7']:.1f}" if g["rv7"] is not None else "RV7=—"
+                st.markdown(
+                    f"- **`{_fmt_iso_bj(g['run_at'])}`** (`{g['hour_key']}`) | {g_tag}({dv_s},{rv_s}) | "
+                    f"信号 `{g['signals_found']}` / 开 `{g['opened_count']}` / 平 `{g['closed_count']}` / 持 `{g['open_count']}` | "
+                    f"净值 **`{float(g['equity_usd']):.2f} U`**"
+                )
+                if g["opened_detail"]:
+                    st.caption(f"  + 新开空: {g['opened_detail']}")
+                if g["closed_detail"]:
+                    st.caption(f"  - 平仓: {g['closed_detail']}")
+                elif g["signal_detail"]:
+                    st.caption(f"  · 候补信号: {g['signal_detail']}")
+        with col_r:
+            st.subheader("⚙️ 1h 破位纯空规则")
+            st.markdown(
+                f"""
+                - **币池隔离**：30d 成交额 Top `{d_cfg.top_n}`（上市 ≥ `{d_cfg.min_listing_days}` 天），硬剔除 `ETH/BTC/SOL/ZEC`
+                - **宏观双排雷**：`ETH DVOL < 60d P{d_cfg.dvol_max_pct*100:.0f}` 且 `DVOL ≥ RV7`（异常自动降级本地 `RV7 < P{d_cfg.rv7_fallback_max_pct*100:.0f}`）
+                - **纯空入场**：`4h close < EMA{d_cfg.ema_4h_span}` + 1h 跌破前 `{d_cfg.donchian_len}h` 最低价 + 成交额 `≥ {d_cfg.vol_mult:.1f}x` 24h 均量 + `TBR ≤ {d_cfg.tbr_max_short*100:.0f}%`
+                - **仓位与防拥挤**：本金 `{d_cfg.initial_capital_usd:.0f} U`，最多 `{d_cfg.max_slots}` 槽 × `{d_cfg.slot_notional_usd:.0f} U`（`{d_cfg.target_leverage}x`），同小时最多开 `{d_cfg.same_bar_max_entries}` 币
+                - **右尾移动止损**：初始止损 `+{d_cfg.sl_atr:.1f}×ATR14`，移动追踪 `最低价 +{d_cfg.trail_atr:.1f}×ATR14`（模拟止损额外滑点 `{d_cfg.stop_slippage*100:.2f}%`），最长持仓 `{d_cfg.max_hold_hours}h`
+                """
+            )
+
+
 def main() -> None:
-    st.set_page_config(page_title="策略监控面板 · 资费反空 & 截面动量 & ZEC微观结构", page_icon="📡", layout="wide")
+    st.set_page_config(page_title="策略监控面板 · 资费反空 & 截面动量 & ZEC微观结构 & 破位纯空", page_icon="📡", layout="wide")
     st.markdown(
         "<style>[data-testid='stAppViewContainer'] * { opacity: 1 !important; transition: none !important; }</style>",
         unsafe_allow_html=True,
     )
     cfg = load_config()
 
-    col_title, col_view, col_btn = st.columns([3.8, 4.4, 1.8])
+    col_title, col_view, col_btn = st.columns([3.4, 5.0, 1.6])
     with col_view:
         st.write("")
         view_choice = st.radio(
             "数据源",
-            ["🇸🇬 资费反空·实盘", "📊 截面动量·SG模拟", "⚡ ZEC微观结构·SG模拟"],
+            ["🇸🇬 资费反空·实盘", "📊 截面动量·SG模拟", "⚡ ZEC微观结构·SG模拟", "📉 破位纯空·模拟"],
             horizontal=True,
             label_visibility="collapsed",
         )
     is_cs_mom = view_choice.startswith("📊")
     is_zec_sim = view_choice.startswith("⚡")
+    is_donchian = view_choice.startswith("📉")
 
     with col_title:
         if is_cs_mom:
             st.title("📊 截面动量 · 新加坡模拟")
         elif is_zec_sim:
             st.title("⚡ ZEC 微观结构 · 新加坡模拟")
+        elif is_donchian:
+            st.title("📉 1h 山寨破位纯空 · 模拟观察")
         else:
             st.title("📡 「资费反空」新加坡实盘监控面板")
 
     with col_btn:
         st.write("")
         if st.button("🔄 同步新加坡数据", use_container_width=True, type="primary"):
-            with st.spinner("正在一次同步新加坡三份快照（资费反空 + 截面动量 + ZEC微观结构）..."):
+            with st.spinner("正在一次同步新加坡快照（资费反空 + 截面动量 + ZEC微观结构 + 破位纯空）..."):
                 try:
-                    sync_all_vps_snapshots(VPS_MIRROR_DB, VPS_CS_MOM_MIRROR_DB, ZEC_SIM_MIRROR_DB)
+                    sync_all_vps_snapshots(VPS_MIRROR_DB, VPS_CS_MOM_MIRROR_DB, ZEC_SIM_MIRROR_DB, DONCHIAN_MIRROR_DB)
                     st.rerun()
                 except Exception as exc:
                     st.error(f"同步失败: {exc}")
@@ -853,6 +1008,8 @@ def main() -> None:
         _render_cs_mom_body(VPS_CS_MOM_MIRROR_DB)
     elif is_zec_sim:
         _render_zec_sim_body(ZEC_SIM_MIRROR_DB)
+    elif is_donchian:
+        _render_donchian_short_body(DONCHIAN_MIRROR_DB, DONCHIAN_LOCAL_DB)
     else:
         _render_live_body(cfg, VPS_MIRROR_DB)
 
