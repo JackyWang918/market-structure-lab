@@ -116,6 +116,7 @@ async def run_live_simulation(
     # Track pairs that already got both symbols' close for a given 5m bar open_time_ms
     closed_bar_seen: dict[str, int] = {}
     pair_bar_processed: dict[str, int] = {}
+    last_flat_eval_ms: dict[str, int] = {}
 
     def persist_snapshots(ts_ms: int) -> None:
         sa_snap = ledger_a.status_dict(ts_ms, tracker)
@@ -193,9 +194,27 @@ async def run_live_simulation(
             sb_snap["trades_count"],
         )
 
+    def _is_pair_active(pair_key: str) -> bool:
+        return (
+            pair_key in ledger_a.positions
+            or pair_key in ledger_a.pending_makers
+            or pair_key in ledger_a.pending_hedges
+            or pair_key in ledger_b.positions
+        )
+
     def evaluate_pairs(pairs_subset: list[tuple[str, str, str]], ts_ms: int, is_bar_close: bool) -> None:
         nonlocal last_log_mono, last_snap_mono
+        throttle_ms = sim_cfg.flat_eval_throttle_ms
+        evaluated_any = False
         for sym_a, sym_b, sec in pairs_subset:
+            pk = f"{sym_a}/{sym_b}"
+            if not is_bar_close and throttle_ms > 0 and not _is_pair_active(pk):
+                prev_ms = last_flat_eval_ms.get(pk, 0)
+                if (ts_ms - prev_ms) < throttle_ms:
+                    continue
+                last_flat_eval_ms[pk] = ts_ms
+
+            evaluated_any = True
             sig = tracker.compute_pair_signal(
                 sym_a, sym_b, sec, ts_ms,
                 window_bars=sim_cfg.window_bars,
@@ -232,6 +251,8 @@ async def run_live_simulation(
                     tr["funding_pnl"], tr["fees"], tr["reason"],
                 )
 
+        if not evaluated_any:
+            return
         now_mono = time.monotonic()
         if last_snap_mono == 0.0 or (now_mono - last_snap_mono) >= snapshot_interval_sec:
             persist_snapshots(ts_ms)

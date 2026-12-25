@@ -71,3 +71,4 @@ class PairsSimConfig:
     beta_min: float = 0.3
     beta_max: float = 3.0
     funding_poll_sec: float = 300.0
+    flat_eval_throttle_ms: int = 250  # Throttle flat-pair tick evals to 250ms (0 throttle when pending/open)

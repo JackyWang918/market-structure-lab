@@ -34,12 +34,14 @@ from funding_snipe_monitor.storage import (
 )
 from donchian_short_live.config import DB_PATH as DONCHIAN_LOCAL_DB, load_config as load_donchian_config
 from donchian_short_live.storage import get_realized_summary as donchian_realized_summary, open_db as open_donchian_db
+from pairs_micro_sim.config import DB_PATH as PAIRS_LOCAL_DB, PairsSimConfig
 from funding_snipe_monitor import vps_sync as _vps_sync_mod
-if not hasattr(_vps_sync_mod, "DONCHIAN_MIRROR_DB"):
+if not hasattr(_vps_sync_mod, "PAIRS_SIM_MIRROR_DB"):
     importlib.reload(_vps_sync_mod)
 VPS_MIRROR_DB = _vps_sync_mod.VPS_MIRROR_DB
 ZEC_SIM_MIRROR_DB = _vps_sync_mod.ZEC_SIM_MIRROR_DB
 DONCHIAN_MIRROR_DB = _vps_sync_mod.DONCHIAN_MIRROR_DB
+PAIRS_SIM_MIRROR_DB = _vps_sync_mod.PAIRS_SIM_MIRROR_DB
 sync_all_vps_snapshots = _vps_sync_mod.sync_all_vps_snapshots
 
 STATUS_LABELS = {
@@ -963,26 +965,272 @@ def _render_donchian_short_body(mirror_db: Path, local_db: Path) -> None:
             )
 
 
+def _render_pairs_sim_body(mirror_db: Path, local_db: Path) -> None:
+    db_path = mirror_db if mirror_db.is_file() else local_db
+    source_tag = "🇸🇬 新加坡镜像" if db_path == mirror_db else "💻 本地模拟库"
+    if not db_path.is_file():
+        st.info(
+            "尚未检测到「12对配对·SG模拟」数据库。请点击右上角「🔄 同步新加坡数据」拉取新加坡镜像，"
+            "或在本地运行 `uv run python -m pairs_micro_sim run`。"
+        )
+        return
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        snaps = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM equity_snapshots ORDER BY ts_ms ASC"
+            ).fetchall()
+        ]
+        trades = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM trades ORDER BY id DESC LIMIT 200"
+            ).fetchall()
+        ]
+        maker_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT phase, outcome, COUNT(*) AS cnt, AVG(wait_sec) AS avg_wait "
+                "FROM maker_attempts GROUP BY phase, outcome ORDER BY phase, cnt DESC"
+            ).fetchall()
+        ]
+        rt_row = conn.execute(
+            "SELECT value_json, updated_at FROM runtime_state WHERE key='live_status'"
+        ).fetchone()
+
+    live = json.loads(rt_row["value_json"]) if rt_row else {}
+    rt_updated = rt_row["updated_at"] if rt_row else None
+
+    la_snaps = [s for s in snaps if s["ledger"] == "ledger_a_maker_hedge"]
+    lb_snaps = [s for s in snaps if s["ledger"] == "ledger_b_kline_taker"]
+    la_last = la_snaps[-1] if la_snaps else (live.get("ledger_a") or {})
+    lb_last = lb_snaps[-1] if lb_snaps else (live.get("ledger_b") or {})
+
+    p_cfg = PairsSimConfig()
+    init_cap = p_cfg.initial_capital
+    eq_a = float(la_last.get("equity", init_cap))
+    eq_b = float(lb_last.get("equity", init_cap))
+    alpha_ab = eq_a - eq_b
+
+    m_fills = int(la_last.get("maker_fills", 0))
+    m_atts = int(la_last.get("maker_attempts", 0))
+    fill_rate = (m_fills / m_atts * 100.0) if m_atts > 0 else 0.0
+    avg_lr = float(la_last.get("avg_leg_risk_bps", 0.0))
+
+    st.caption(
+        f"数据源：{source_tag}（`{db_path.name}`）｜标的就绪：`{live.get('ready_symbols', '—')}/{live.get('total_symbols', 19)}`（`{live.get('total_pairs', 12)} 对`）"
+        f"｜累计推送：盘口 `{int(live.get('book_msgs', 0)):,}` · 5m收盘 `{int(live.get('kline_closes', 0)):,}`"
+        f"｜最近快照：`{_fmt_iso_bj(rt_updated) if rt_updated else '—'}`"
+    )
+
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric(
+        "账本 A · 盘口 Maker+对冲",
+        f"{eq_a:.2f} U",
+        f"{eq_a - init_cap:+.2f} U ({(eq_a - init_cap)/init_cap*100:+.2f}%)",
+    )
+    c2.metric(
+        "账本 B · 5m收盘双Taker",
+        f"{eq_b:.2f} U",
+        f"{eq_b - init_cap:+.2f} U ({(eq_b - init_cap)/init_cap*100:+.2f}%)",
+    )
+    c3.metric(
+        "A vs B 超额 (Maker Alpha)",
+        f"{alpha_ab:+.2f} U",
+        f"A持仓 {int(la_last.get('open_pairs', 0))} · 挂单 {int(la_last.get('pending_makers', 0))} ｜ B持仓 {int(lb_last.get('open_pairs', 0))}",
+    )
+    c4.metric(
+        "Maker 挂单成交率",
+        f"{fill_rate:.1f}%" if m_atts > 0 else "—",
+        f"成交 {m_fills} / 挂单 {m_atts}",
+    )
+    c5.metric(
+        "平均腿险滑点 (400ms)",
+        f"{avg_lr:+.2f} bps",
+        f"A费 -{float(la_last.get('total_fees', 0.0)):.2f} U · B费 -{float(lb_last.get('total_fees', 0.0)):.2f} U",
+    )
+
+    t1, t2, t3 = st.tabs(["📈 A/B 净值曲线与指标对比", "📡 12对实时偏离榜 & Maker 统计", "🧾 已平仓配对流水"])
+
+    with t1:
+        if la_snaps or lb_snaps:
+            fig = go.Figure()
+            if la_snaps:
+                fig.add_trace(
+                    go.Scatter(
+                        x=[datetime.fromtimestamp(s["ts_ms"] / 1000, tz=UTC).astimezone(DISPLAY_ZONE).replace(tzinfo=None) for s in la_snaps],
+                        y=[float(s["equity"]) for s in la_snaps],
+                        mode="lines",
+                        name="账本 A · 盘口 Maker+400ms对冲",
+                        line=dict(color="#2ECC71", width=2.4),
+                    )
+                )
+            if lb_snaps:
+                fig.add_trace(
+                    go.Scatter(
+                        x=[datetime.fromtimestamp(s["ts_ms"] / 1000, tz=UTC).astimezone(DISPLAY_ZONE).replace(tzinfo=None) for s in lb_snaps],
+                        y=[float(s["equity"]) for s in lb_snaps],
+                        mode="lines",
+                        name="账本 B · 5m收盘双Taker基准",
+                        line=dict(color="#F39C12", width=2.0, dash="dot"),
+                    )
+                )
+            fig.add_hline(y=init_cap, line_dash="dash", line_color="#708596")
+            fig.update_layout(
+                height=310,
+                margin=dict(l=16, r=16, t=24, b=24),
+                yaxis_title="账户净值 (USDT)",
+                hovermode="x unified",
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+            )
+            st.plotly_chart(fig, use_container_width=True)
+
+        st.subheader("A/B 双账本核心指标对照")
+        comp_rows = []
+        for label, key, last in [
+            ("账本 A · 盘口 Maker+400ms对冲", "ledger_a_maker_hedge", la_last),
+            ("账本 B · 5m收盘双Taker基准", "ledger_b_kline_taker", lb_last),
+        ]:
+            if not last:
+                continue
+            sub_t = [t for t in trades if t["ledger"] == key]
+            wins = sum(1 for t in sub_t if float(t["net_pnl"]) > 0)
+            wr_txt = f"{wins / len(sub_t) * 100:.1f}% ({wins}/{len(sub_t)})" if sub_t else "—"
+            eq = float(last["equity"])
+            comp_rows.append(
+                {
+                    "账本": label,
+                    "当前净值(U)": round(eq, 2),
+                    "净收益(U)": round(eq - init_cap, 2),
+                    "收益率": f"{(eq - init_cap)/init_cap*100:+.2f}%",
+                    "当前浮盈(U)": round(float(last.get("unrealized_pnl", 0.0)), 2),
+                    "累计手续费(U)": round(-float(last.get("total_fees", 0.0)), 2),
+                    "累计资费(U)": round(float(last.get("total_funding", 0.0)), 3),
+                    "平仓笔数": int(last.get("trades_count", 0)),
+                    "平仓胜率": wr_txt,
+                    "最大回撤": f"{float(last.get('max_dd_pct', 0.0)):.2f}%",
+                    "在仓对数": int(last.get("open_pairs", 0)),
+                }
+            )
+        if comp_rows:
+            st.dataframe(comp_rows, use_container_width=True, hide_index=True)
+
+    with t2:
+        col_l, col_r = st.columns([3, 2])
+        with col_l:
+            st.subheader("当前最偏离配对（Top Z-Score）")
+            top_z = live.get("top_z_pairs") or []
+            if not top_z:
+                st.caption("暂无实时偏离榜数据（等待 5m 预热与快照写入）。")
+            else:
+                z_rows = [
+                    {
+                        "配对": x["pair"],
+                        "板块": x["sector"],
+                        "实时 Z": f"{float(x['z_live']):+.2f}",
+                        "5m收盘 Z": f"{float(x['z_close']):+.2f}",
+                        "动态 β": f"{float(x['beta']):.3f}",
+                        "预期回归空间": f"{float(x['exp_move_pct']):.2f}%",
+                        "优先 Maker 腿": x["maker_leg"],
+                        "状态": "🔥 达门槛"
+                        if (abs(float(x["z_live"])) >= p_cfg.entry_z and float(x["exp_move_pct"]) >= p_cfg.min_expected_move * 100.0)
+                        else "👀 观察",
+                    }
+                    for x in top_z
+                ]
+                st.dataframe(z_rows, use_container_width=True, hide_index=True)
+
+            st.subheader("Maker 挂单结果分布")
+            if not maker_rows:
+                st.caption("尚未产生 Maker 挂单记录（等待任意配对触及 Z≥3.5 且预期空间≥0.60%）。")
+            else:
+                m_table = [
+                    {
+                        "阶段": r["phase"],
+                        "结果": r["outcome"],
+                        "次数": int(r["cnt"]),
+                        "平均等待(s)": round(float(r["avg_wait"]), 1),
+                    }
+                    for r in maker_rows
+                ]
+                st.dataframe(m_table, use_container_width=True, hide_index=True)
+
+        with col_r:
+            st.subheader("⚙️ 12 对全池配对规则")
+            st.markdown(
+                f"""
+                - **无偏 12 对全池**：Tier 1（`XRP/XLM`、`ARB/OP`、`SUI/APT`、`DOGE/1000SHIB`、`DOGE/1000PEPE`）+ Tier 2（`ETH/LDO`、`AAVE/UNI`、`ETH/SOL`、`BTC/ETH`、`SOL/SUI`、`AVAX/NEAR`、`WIF/1000BONK`）
+                - **信号与对冲**：`5m 12h`（`{p_cfg.window_bars}` 根）滚动 `vol_parity`（`β = σ_A/σ_B`），`Z ≥ {p_cfg.entry_z:.1f}` 且 `MinMove ≥ {p_cfg.min_expected_move*100:.2f}%`
+                - **资金与风控**：每账本 `{p_cfg.initial_capital:.0f} U`，单笔总名义 `{p_cfg.gross_notional:.0f} U`，最多 `{p_cfg.max_concurrent_pairs}` 对并发；无 `Z_STOP`，硬止损 **`-{p_cfg.hard_stop_pct*100:.1f}%`**（冷却 `{p_cfg.cooldown_sec/60:.0f}m`），最长持仓 **`{p_cfg.max_hold_sec/3600:.0f}h`**
+                - **盘口执行与性能**：高波腿 Post-Only Maker（对手价穿透成交，`{p_cfg.maker_timeout_sec:.0f}s` 超时或 Z 衰减撤单）→ 成交后 **`{p_cfg.hedge_delay_ms}ms`** 延迟对冲并记录腿险；空仓节流 `{p_cfg.flat_eval_throttle_ms}ms`（挂单/持仓 0 节流）
+                """
+            )
+
+    with t3:
+        filt = st.radio(
+            "按账本筛选",
+            ["全部", "账本 A: 盘口 Maker+对冲", "账本 B: 5m收盘双Taker"],
+            horizontal=True,
+            label_visibility="collapsed",
+            key="pairs_ledger_filter",
+        )
+        filtered = trades
+        if filt.startswith("账本 A"):
+            filtered = [t for t in trades if t["ledger"] == "ledger_a_maker_hedge"]
+        elif filt.startswith("账本 B"):
+            filtered = [t for t in trades if t["ledger"] == "ledger_b_kline_taker"]
+
+        if not filtered:
+            st.caption("暂无已平仓配对记录。")
+        else:
+            l_map = {
+                "ledger_a_maker_hedge": "A·Maker+对冲",
+                "ledger_b_kline_taker": "B·5m双Taker",
+            }
+            t_rows = [
+                {
+                    "平仓时间": _fmt_iso_bj(t["exit_iso"]),
+                    "账本": l_map.get(t["ledger"], t["ledger"]),
+                    "配对": t["pair"],
+                    "方向": "🟢多价差" if int(t["direction"]) > 0 else "🔴空价差",
+                    "持仓(h)": round(float(t["hold_sec"]) / 3600.0, 2),
+                    "入/出 Z": f"{float(t['entry_z']):+.2f}→{float(t['exit_z']):+.2f}",
+                    "价格盈亏(U)": round(float(t["price_pnl"]), 3),
+                    "资费(U)": round(float(t["funding_pnl"]), 3),
+                    "手续费(U)": round(-float(t["fees"]), 3),
+                    "净盈亏(U)": round(float(t["net_pnl"]), 3),
+                    "腿险(bp)": round(float(t["leg_risk_bps"]), 2),
+                    "进/出模式": f"{t['entry_mode']}→{t['exit_mode']}",
+                    "原因": t["reason"],
+                }
+                for t in filtered
+            ]
+            st.dataframe(t_rows, use_container_width=True, hide_index=True)
+
+
 def main() -> None:
-    st.set_page_config(page_title="策略监控面板 · 资费反空 & 截面动量 & ZEC微观结构 & 破位纯空", page_icon="📡", layout="wide")
+    st.set_page_config(page_title="策略监控面板 · 资费反空 & 截面动量 & ZEC微观结构 & 破位纯空 & 12对配对", page_icon="📡", layout="wide")
     st.markdown(
         "<style>[data-testid='stAppViewContainer'] * { opacity: 1 !important; transition: none !important; }</style>",
         unsafe_allow_html=True,
     )
     cfg = load_config()
 
-    col_title, col_view, col_btn = st.columns([3.4, 5.0, 1.6])
+    col_title, col_view, col_btn = st.columns([3.0, 5.6, 1.4])
     with col_view:
         st.write("")
         view_choice = st.radio(
             "数据源",
-            ["🇸🇬 资费反空·实盘", "📊 截面动量·SG模拟", "⚡ ZEC微观结构·SG模拟", "📉 破位纯空·模拟"],
+            ["🇸🇬 资费反空·实盘", "📊 截面动量·SG模拟", "⚡ ZEC微观结构·SG模拟", "📉 破位纯空·模拟", "🔗 12对配对·SG模拟"],
             horizontal=True,
             label_visibility="collapsed",
         )
     is_cs_mom = view_choice.startswith("📊")
     is_zec_sim = view_choice.startswith("⚡")
     is_donchian = view_choice.startswith("📉")
+    is_pairs_sim = view_choice.startswith("🔗")
 
     with col_title:
         if is_cs_mom:
@@ -991,15 +1239,23 @@ def main() -> None:
             st.title("⚡ ZEC 微观结构 · 新加坡模拟")
         elif is_donchian:
             st.title("📉 1h 山寨破位纯空 · 模拟观察")
+        elif is_pairs_sim:
+            st.title("🔗 12 对配对 · 新加坡模拟")
         else:
             st.title("📡 「资费反空」新加坡实盘监控面板")
 
     with col_btn:
         st.write("")
         if st.button("🔄 同步新加坡数据", use_container_width=True, type="primary"):
-            with st.spinner("正在一次同步新加坡快照（资费反空 + 截面动量 + ZEC微观结构 + 破位纯空）..."):
+            with st.spinner("正在一次同步新加坡快照（资费反空 + 截面动量 + ZEC微观结构 + 破位纯空 + 12对配对）..."):
                 try:
-                    sync_all_vps_snapshots(VPS_MIRROR_DB, VPS_CS_MOM_MIRROR_DB, ZEC_SIM_MIRROR_DB, DONCHIAN_MIRROR_DB)
+                    sync_all_vps_snapshots(
+                        VPS_MIRROR_DB,
+                        VPS_CS_MOM_MIRROR_DB,
+                        ZEC_SIM_MIRROR_DB,
+                        DONCHIAN_MIRROR_DB,
+                        PAIRS_SIM_MIRROR_DB,
+                    )
                     st.rerun()
                 except Exception as exc:
                     st.error(f"同步失败: {exc}")
@@ -1010,6 +1266,8 @@ def main() -> None:
         _render_zec_sim_body(ZEC_SIM_MIRROR_DB)
     elif is_donchian:
         _render_donchian_short_body(DONCHIAN_MIRROR_DB, DONCHIAN_LOCAL_DB)
+    elif is_pairs_sim:
+        _render_pairs_sim_body(PAIRS_SIM_MIRROR_DB, PAIRS_LOCAL_DB)
     else:
         _render_live_body(cfg, VPS_MIRROR_DB)
 
