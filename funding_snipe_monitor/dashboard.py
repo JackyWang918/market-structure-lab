@@ -21,10 +21,20 @@ if str(PROJECT_ROOT) not in sys.path:
 import plotly.graph_objects as go
 import streamlit as st
 
-from cs_mom_live.config import load_config as load_cs_mom_config
+# Streamlit 热重载仅重新执行本文件，不会自动刷新已导入的配置子模块；
+# 每次重载显式刷新各策略 config，确保改完槽位/本金等默认参数后点击 Rerun 即可立即生效。
+_cs_mom_cfg_mod = importlib.reload(importlib.import_module("cs_mom_live.config"))
+_fs_cfg_mod = importlib.reload(importlib.import_module("funding_snipe_monitor.config"))
+_donchian_cfg_mod = importlib.reload(importlib.import_module("donchian_short_live.config"))
+_eth_pulse_cfg_mod = importlib.reload(importlib.import_module("eth_pulse_live.config"))
+_h3b_mr_cfg_mod = importlib.reload(importlib.import_module("h3b_mr_live.config"))
+_pairs_cfg_mod = importlib.reload(importlib.import_module("pairs_micro_sim.config"))
+
+load_cs_mom_config = _cs_mom_cfg_mod.load_config
 from cs_mom_live.storage import get_realized_summary as cs_mom_realized_summary, open_db as open_cs_mom_db
 from cs_mom_live.vps_sync import VPS_CS_MOM_MIRROR_DB
-from funding_snipe_monitor.config import DISPLAY_ZONE, load_config
+DISPLAY_ZONE = _fs_cfg_mod.DISPLAY_ZONE
+load_config = _fs_cfg_mod.load_config
 from funding_snipe_monitor.storage import (
     list_all_trades,
     list_equity_curve,
@@ -32,18 +42,16 @@ from funding_snipe_monitor.storage import (
     list_watchlist,
     read_monitor_summary,
 )
-from donchian_short_live.config import DB_PATH as DONCHIAN_LOCAL_DB, load_config as load_donchian_config
+DONCHIAN_LOCAL_DB = _donchian_cfg_mod.DB_PATH
+load_donchian_config = _donchian_cfg_mod.load_config
 from donchian_short_live.storage import get_realized_summary as donchian_realized_summary, open_db as open_donchian_db
-from eth_pulse_live.config import DB_PATH as ETH_PULSE_LOCAL_DB, load_config as load_eth_pulse_config
-from h3b_mr_live.config import DB_PATH as H3B_MR_LOCAL_DB, load_config as load_h3b_mr_config
-from pairs_micro_sim.config import DB_PATH as PAIRS_LOCAL_DB, PairsSimConfig
-from funding_snipe_monitor import vps_sync as _vps_sync_mod
-if (
-    not hasattr(_vps_sync_mod, "PAIRS_SIM_MIRROR_DB")
-    or not hasattr(_vps_sync_mod, "ETH_PULSE_MIRROR_DB")
-    or not hasattr(_vps_sync_mod, "H3B_MR_MIRROR_DB")
-):
-    importlib.reload(_vps_sync_mod)
+ETH_PULSE_LOCAL_DB = _eth_pulse_cfg_mod.DB_PATH
+load_eth_pulse_config = _eth_pulse_cfg_mod.load_config
+H3B_MR_LOCAL_DB = _h3b_mr_cfg_mod.DB_PATH
+load_h3b_mr_config = _h3b_mr_cfg_mod.load_config
+PAIRS_LOCAL_DB = _pairs_cfg_mod.DB_PATH
+PairsSimConfig = _pairs_cfg_mod.PairsSimConfig
+_vps_sync_mod = importlib.reload(importlib.import_module("funding_snipe_monitor.vps_sync"))
 VPS_MIRROR_DB = _vps_sync_mod.VPS_MIRROR_DB
 ZEC_SIM_MIRROR_DB = _vps_sync_mod.ZEC_SIM_MIRROR_DB
 DONCHIAN_MIRROR_DB = _vps_sync_mod.DONCHIAN_MIRROR_DB
