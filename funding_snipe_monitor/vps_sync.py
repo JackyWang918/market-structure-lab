@@ -31,6 +31,14 @@ PAIRS_SIM_MIRROR_DB = PROJECT_ROOT / "pairs_micro_sim" / "data" / "vps_pairs_mic
 PAIRS_SIM_REMOTE_DB = "/srv/market-structure-lab/pairs_micro_sim/data/pairs_micro_sim.sqlite3"
 PAIRS_SIM_REMOTE_TMP = "/tmp/pairs_micro_sim_snapshot.sqlite3"
 
+ETH_PULSE_MIRROR_DB = PROJECT_ROOT / "eth_pulse_live" / "data" / "vps_eth_pulse_mirror.sqlite3"
+ETH_PULSE_REMOTE_DB = "/srv/market-structure-lab/eth_pulse_live/data/eth_pulse_live.sqlite3"
+ETH_PULSE_REMOTE_TMP = "/tmp/eth_pulse_live_snapshot.sqlite3"
+
+H3B_MR_MIRROR_DB = PROJECT_ROOT / "h3b_mr_live" / "data" / "vps_h3b_mr_mirror.sqlite3"
+H3B_MR_REMOTE_DB = "/srv/market-structure-lab/h3b_mr_live/data/h3b_mr_live.sqlite3"
+H3B_MR_REMOTE_TMP = "/tmp/h3b_mr_live_snapshot.sqlite3"
+
 
 def _atomic_replace(tmp_local: Path, out_path: Path) -> None:
     for suffix in ("-wal", "-shm"):
@@ -104,8 +112,10 @@ def sync_all_vps_snapshots(
     zec_sim_out: Path = ZEC_SIM_MIRROR_DB,
     donchian_out: Path = DONCHIAN_MIRROR_DB,
     pairs_sim_out: Path = PAIRS_SIM_MIRROR_DB,
-) -> tuple[Path, Path, Path, Path | None, Path | None]:
-    """一次连接同时拉取新加坡「资费反空实盘」「截面动量模拟」「ZEC微观结构模拟」「破位纯空模拟」「12对配对模拟」只读快照。"""
+    eth_pulse_out: Path = ETH_PULSE_MIRROR_DB,
+    h3b_mr_out: Path = H3B_MR_MIRROR_DB,
+) -> tuple[Path, Path, Path, Path | None, Path | None, Path | None, Path | None]:
+    """一次连接同时拉取新加坡 3 个实盘（资费反空 / ETH 1m脉冲 / H3b 4h均值回归）+ 4 个模拟盘只读快照。"""
     try:
         import paramiko  # noqa: F401
         res = _sync_batch_with_paramiko(
@@ -115,20 +125,23 @@ def sync_all_vps_snapshots(
                 (ZEC_SIM_REMOTE_DB, ZEC_SIM_REMOTE_TMP, zec_sim_out, False),
                 (DONCHIAN_REMOTE_DB, DONCHIAN_REMOTE_TMP, donchian_out, True),
                 (PAIRS_SIM_REMOTE_DB, PAIRS_SIM_REMOTE_TMP, pairs_sim_out, True),
+                (ETH_PULSE_REMOTE_DB, ETH_PULSE_REMOTE_TMP, eth_pulse_out, True),
+                (H3B_MR_REMOTE_DB, H3B_MR_REMOTE_TMP, h3b_mr_out, True),
             ]
         )
-        return res[0], res[1], res[2], res[3], res[4]  # type: ignore[return-value]
+        return res[0], res[1], res[2], res[3], res[4], res[5], res[6]  # type: ignore[return-value]
     except ImportError:
         proc = subprocess.run(
             [
                 "uv", "run", "--with", "paramiko", "python", "-m",
                 "funding_snipe_monitor.vps_sync", "--all",
-                str(funding_out), str(cs_mom_out), str(zec_sim_out), str(donchian_out), str(pairs_sim_out),
+                str(funding_out), str(cs_mom_out), str(zec_sim_out), str(donchian_out),
+                str(pairs_sim_out), str(eth_pulse_out), str(h3b_mr_out),
             ],
             cwd=str(PROJECT_ROOT),
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=90,
         )
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()[-240:]
@@ -139,6 +152,8 @@ def sync_all_vps_snapshots(
             zec_sim_out,
             (donchian_out if donchian_out.is_file() else None),
             (pairs_sim_out if pairs_sim_out.is_file() else None),
+            (eth_pulse_out if eth_pulse_out.is_file() else None),
+            (h3b_mr_out if h3b_mr_out.is_file() else None),
         )
 
 
@@ -168,21 +183,27 @@ if __name__ == "__main__":
         z_out = Path(sys.argv[4]) if len(sys.argv) > 4 else ZEC_SIM_MIRROR_DB
         d_out = Path(sys.argv[5]) if len(sys.argv) > 5 else DONCHIAN_MIRROR_DB
         p_out = Path(sys.argv[6]) if len(sys.argv) > 6 else PAIRS_SIM_MIRROR_DB
-        p1, p2, p3, p4, p5 = _sync_batch_with_paramiko(
+        e_out = Path(sys.argv[7]) if len(sys.argv) > 7 else ETH_PULSE_MIRROR_DB
+        h_out = Path(sys.argv[8]) if len(sys.argv) > 8 else H3B_MR_MIRROR_DB
+        p1, p2, p3, p4, p5, p6, p7 = _sync_batch_with_paramiko(
             [
                 (REMOTE_DB, REMOTE_TMP, f_out, False),
                 (CS_MOM_REMOTE_DB, CS_MOM_REMOTE_TMP, c_out, False),
                 (ZEC_SIM_REMOTE_DB, ZEC_SIM_REMOTE_TMP, z_out, False),
                 (DONCHIAN_REMOTE_DB, DONCHIAN_REMOTE_TMP, d_out, True),
                 (PAIRS_SIM_REMOTE_DB, PAIRS_SIM_REMOTE_TMP, p_out, True),
+                (ETH_PULSE_REMOTE_DB, ETH_PULSE_REMOTE_TMP, e_out, True),
+                (H3B_MR_REMOTE_DB, H3B_MR_REMOTE_TMP, h_out, True),
             ]
         )
         d_msg = f", {p4.name} ({p4.stat().st_size}B)" if p4 else ", donchian(skipped)"
         p_msg = f", {p5.name} ({p5.stat().st_size}B)" if p5 else ", pairs_sim(skipped)"
+        e_msg = f", {p6.name} ({p6.stat().st_size}B)" if p6 else ", eth_pulse(skipped)"
+        h_msg = f", {p7.name} ({p7.stat().st_size}B)" if p7 else ", h3b_mr(skipped)"
         print(
             f"OK: {p1.name} ({p1.stat().st_size}B), "  # type: ignore[union-attr]
             f"{p2.name} ({p2.stat().st_size}B), "  # type: ignore[union-attr]
-            f"{p3.name} ({p3.stat().st_size}B){d_msg}{p_msg}"  # type: ignore[union-attr]
+            f"{p3.name} ({p3.stat().st_size}B){d_msg}{p_msg}{e_msg}{h_msg}"  # type: ignore[union-attr]
         )
     else:
         target = Path(sys.argv[1]) if len(sys.argv) > 1 else VPS_MIRROR_DB

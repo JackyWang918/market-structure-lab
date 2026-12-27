@@ -358,3 +358,142 @@ def test_pos_dryrun_never_places_live_orders_in_live_mode(tmp_path: Path) -> Non
     assert tr["status"] == "CLOSED"
     assert tr["open_order_id"] is None
     assert tr["close_order_id"] is None
+
+
+def test_dashboard_eth_pulse_and_h3b_live_summaries(tmp_path: Path) -> None:
+    from eth_pulse_live.storage import open_db as open_eth_db, record_order, save_hourly_run, set_state
+    from funding_snipe_monitor.dashboard import (
+        load_eth_pulse_live_summary,
+        load_h3b_mr_live_summary,
+    )
+    from h3b_mr_live.storage import ManagedPosition, Storage as H3bStorage
+
+    # 1) ETH 1m 脉冲实盘摘要（含开平配对、剔除 DRY_RUN 单）
+    eth_db = tmp_path / "eth_pulse.sqlite3"
+    open_eth_db(eth_db).close()
+    record_order(
+        {
+            "cutoff_utc": "2026-12-20T01:00:00+00:00",
+            "mode": "DRY_RUN",
+            "client_order_id": "dry-1",
+            "action": "平多",
+            "side": "SELL",
+            "quantity": "1.0",
+            "price": 2000.0,
+            "fee": 1.0,
+            "realized_pnl": 999.0,
+            "reason": "模拟单不应计入实盘",
+            "status": "FILLED",
+            "created_at": "2026-12-20T01:00:12+00:00",
+        },
+        eth_db,
+    )
+    record_order(
+        {
+            "cutoff_utc": "2026-12-21T01:00:00+00:00",
+            "mode": "LIVE",
+            "client_order_id": "ep-open-1",
+            "exchange_order_id": "1001",
+            "action": "开多",
+            "side": "BUY",
+            "quantity": "1.0",
+            "price": 1500.0,
+            "fee": 0.75,
+            "realized_pnl": None,
+            "reason": "两根强反弹",
+            "status": "FILLED",
+            "created_at": "2026-12-21T01:00:12+00:00",
+        },
+        eth_db,
+    )
+    record_order(
+        {
+            "cutoff_utc": "2026-12-21T05:00:00+00:00",
+            "mode": "LIVE",
+            "client_order_id": "ep-close-1",
+            "exchange_order_id": "1002",
+            "action": "平多",
+            "side": "SELL",
+            "quantity": "1.0",
+            "price": 1550.0,
+            "fee": 0.775,
+            "realized_pnl": 48.475,
+            "reason": "趋势止盈",
+            "status": "FILLED",
+            "created_at": "2026-12-21T05:00:12+00:00",
+        },
+        eth_db,
+    )
+    save_hourly_run(
+        {
+            "cutoff_utc": "2026-12-21T06:00:00+00:00",
+            "mode": "LIVE",
+            "evaluated_at": "2026-12-21T06:00:12+00:00",
+            "close_price": 1560.0,
+            "daily_direction": "整体向上",
+            "max_1m_body_pct": 0.25,
+            "max_1m_range_pct": 0.40,
+            "has_pulse": False,
+            "action": "HOLD_FLAT",
+            "filter_note": "无信号",
+            "decision": {},
+        },
+        eth_db,
+    )
+    set_state("active_position_LIVE", None, eth_db)
+
+    ep = load_eth_pulse_live_summary(eth_db)
+    assert ep is not None
+    assert ep["closed_count"] == 1
+    assert ep["wins"] == 1
+    assert abs(ep["realized_pnl_usd"] - 48.475) < 1e-6
+    assert abs(ep["total_fee_usd"] - 1.525) < 1e-6
+    assert len(ep["round_trips"]) == 1
+    assert ep["round_trips"][0]["open_reason"] == "两根强反弹"
+    assert abs(ep["round_trips"][0]["hold_hours"] - 4.0) < 1e-4
+
+    # 2) H3b 4h 均值回归实盘摘要（含在持参考浮盈 + 已平仓净利）
+    h3b_db = tmp_path / "h3b_mr.sqlite3"
+    st = H3bStorage(h3b_db)
+    open_pos = ManagedPosition(
+        symbol="SOLUSDT",
+        side="SHORT",
+        quantity="10",
+        entry_price=100.0,
+        notional_usd=1000.0,
+        sl_pct=0.05,
+        sl_price=105.0,
+        tp_price=92.0,
+        opened_at_ms=1_800_000_000_000,
+        deadline_ms=1_800_259_200_000,
+        tp_order_id="tp1",
+        sl_order_id="sl1",
+        mode="LIVE",
+    )
+    st.save_open_position(open_pos)
+    st.log_eval(1_800_014_400_000, "SOLUSDT", 96.0, 102.0, 95.0, 1.2, 2.0, "HOLD", "持仓观察")
+    closed_pos = ManagedPosition(
+        symbol="BTCUSDT",
+        side="LONG",
+        quantity="0.01",
+        entry_price=50000.0,
+        notional_usd=500.0,
+        sl_pct=0.03,
+        sl_price=48500.0,
+        tp_price=52000.0,
+        opened_at_ms=1_799_000_000_000,
+        deadline_ms=1_799_259_200_000,
+        mode="LIVE",
+    )
+    st.save_open_position(closed_pos)
+    st.close_position_record(closed_pos, exit_price=51500.0, pnl_usd=14.65, reason="tp", closed_at_ms=1_799_050_000_000)
+    st.set_kv("active_pool", {"symbols": ["BTCUSDT", "SOLUSDT"], "updated_at": "2026-12-21T00:00:00+00:00"})
+
+    h3 = load_h3b_mr_live_summary(h3b_db)
+    assert h3 is not None
+    assert h3["open_count"] == 1
+    assert h3["closed_count"] == 1
+    assert abs(h3["realized_pnl_usd"] - 14.65) < 1e-6
+    # SOLUSDT 空单 10 个 @ 100，最新参考价 96 -> 浮盈 +40 U
+    assert abs(h3["est_unreal_pnl_usd"] - 40.0) < 1e-6
+    assert h3["active_pool"]["symbols"] == ["BTCUSDT", "SOLUSDT"]
