@@ -249,7 +249,7 @@ def step2_fetch_klines(db: sqlite3.Connection) -> None:
     for sym, t_ms in ev_rows:
         t_min = ((t_ms + 30_000) // 60_000) * 60_000
         s0 = t_min - 35 * 60_000
-        s1 = t_min + 20 * 60_000
+        s1 = t_min + 35 * 60_000
         d0 = datetime.fromtimestamp(s0 / 1000, tz=UTC).date()
         d1 = datetime.fromtimestamp(s1 / 1000, tz=UTC).date()
         day_tasks[(sym, d0.isoformat())].append((s0, s1))
