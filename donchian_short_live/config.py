@@ -55,11 +55,11 @@ DEFAULT_SL_ATR = 2.0                    # 初始硬止损：入场价 + 2.0 * AT
 DEFAULT_TRAIL_ATR = 3.5                 # 移动止损：最低价 + 3.5 * ATR14
 DEFAULT_MAX_HOLD_HOURS = 72             # 最长持仓 72 小时强制平仓
 
-DEFAULT_INITIAL_CAPITAL_USD = 1000.0
-DEFAULT_SLOT_NOTIONAL_USD = 200.0       # 单槽 200 U（本金 20%）
-DEFAULT_MAX_SLOTS = 3                   # 最多同时持 3 槽空单（最大敞口 600 U = 60%）
-DEFAULT_SAME_BAR_MAX_ENTRIES = 2        # 防拥挤：单小时最多新开 2 币
-DEFAULT_TARGET_LEVERAGE = 5             # 展示保证金口径（5x 逐仓，单槽占 40 U）
+DEFAULT_INITIAL_CAPITAL_USD = 5000.0
+DEFAULT_SLOT_NOTIONAL_USD = 200.0       # 单槽 200 U（本金 4%）
+DEFAULT_MAX_SLOTS = 20                  # 最多同时持 20 槽空单（最大敞口 4000 U = 80%）
+DEFAULT_SAME_BAR_MAX_ENTRIES = 20       # 同小时最多新开 20 币（不额外限流，直到满 20 槽）
+DEFAULT_TARGET_LEVERAGE = 5             # 展示保证金口径（5x 逐仓，单槽占 40 U，满仓占 800 U）
 
 DEFAULT_TAKER_FEE_RATE = 0.0005         # 单边 0.05%（双边 0.10%）
 DEFAULT_STOP_SLIPPAGE = 0.0010          # 止损/移动止损模拟额外滑点 0.10%

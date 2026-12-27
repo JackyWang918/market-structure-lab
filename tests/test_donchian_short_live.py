@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from donchian_short_live.config import load_config
 from donchian_short_live.engine import current_funding_slot, current_hour_key, is_hourly_scan_due
 from donchian_short_live.storage import (
     OpenPosition,
@@ -257,3 +258,18 @@ def test_schedule_helpers() -> None:
     due3, _ = is_hourly_scan_due(dt_ready, "2026-12-25T09:00Z")
     assert due3 is False
     assert current_funding_slot(dt_ready) == "2026-12-25T08Z"
+
+
+def test_default_config_expanded_slots_and_capital(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in (
+        "DONCHIAN_INITIAL_CAPITAL_USD",
+        "DONCHIAN_SLOT_NOTIONAL_USD",
+        "DONCHIAN_MAX_SLOTS",
+        "DONCHIAN_SAME_BAR_MAX_ENTRIES",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    cfg = load_config(env_path=tmp_path / "missing.env")
+    assert cfg.initial_capital_usd == pytest.approx(5000.0)
+    assert cfg.slot_notional_usd == pytest.approx(200.0)
+    assert cfg.max_slots == 20
+    assert cfg.same_bar_max_entries == 20

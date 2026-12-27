@@ -894,7 +894,13 @@ def _render_donchian_short_body(mirror_db: Path, local_db: Path) -> None:
         if scan_rows:
             ordered = list(reversed(scan_rows))
             xs = [datetime.fromisoformat(r["run_at"]).astimezone(DISPLAY_ZONE).replace(tzinfo=None) for r in ordered]
-            ys = [float(r["equity_usd"]) for r in ordered]
+            ys = [
+                d_cfg.initial_capital_usd
+                + float(r["realized_pnl_usd"])
+                + float(r["unrealized_pnl_usd"])
+                - int(r["open_count"]) * d_cfg.slot_notional_usd * d_cfg.taker_fee_rate
+                for r in ordered
+            ]
             fig = go.Figure()
             fig.add_trace(
                 go.Scatter(
