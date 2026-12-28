@@ -276,3 +276,105 @@ def test_play2_v2_pending_entry_cancels_on_flow_reversal() -> None:
     assert sniper.state == "IDLE"
     assert sniper.entry_quote is None
 
+
+def test_play1_stop_cooldown_and_daily_circuit_breaker() -> None:
+    tracker = _make_seeded_tracker(base_price=500.0)
+    cfg = CvdMakerConfig(
+        order_notional=100.0,
+        min_half_spread=0.005,
+        atr_mult=2.5,
+        stop_loss_pct=0.05,
+        stop_cooldown_sec=3600.0,
+        daily_max_stops=2,
+        daily_loss_limit_usd=60.0,
+    )
+    sim = CvdMakerSim(cfg)
+    # 选取一个 UTC 当天 01:00:00 的时间戳，留足当天测试空间
+    day0_ms = (1_700_000_000_000 // 86_400_000 + 1) * 86_400_000
+    t0 = day0_ms + 3600_000
+
+    # 第 1 次建仓并触发 5% 硬止损
+    tracker.on_book_ticker(t0, 499.9, 500.1)
+    sim.on_tick(t0, tracker)
+    bid1 = sim.bid_quote.price
+    tracker.on_book_ticker(t0 + 1000, bid1 - 0.5, bid1 - 0.1)
+    sim.on_tick(t0 + 1000, tracker)
+    assert sim.account.inv_units == 1
+
+    tracker.on_book_ticker(t0 + 2000, bid1 * 0.94, bid1 * 0.94 + 0.2)
+    stop1 = sim.on_tick(t0 + 2000, tracker)
+    assert len(stop1) == 1 and stop1[0]["action"] == "STOP_LONG"
+    st1 = sim.status_dict(t0 + 2000, tracker)
+    assert st1["stops_today"] == 1
+    assert st1["daily_halted"] is False
+    assert st1["cooldown_remaining_sec"] == 3600
+
+    # 冷却期内（30 分钟后）不应挂出任何新单
+    tracker.on_book_ticker(t0 + 1800_000, 470.0, 470.2)
+    sim.on_tick(t0 + 1800_000, tracker)
+    assert sim.bid_quote is None and sim.ask_quote is None
+
+    # 冷却期结束后（61 分钟后）恢复正常挂单
+    t_resume = t0 + 3660_000
+    tracker.on_book_ticker(t_resume, 470.0, 470.2)
+    sim.on_tick(t_resume, tracker)
+    assert sim.bid_quote is not None and sim.ask_quote is not None
+
+    # 第 2 次建仓并再次触发 5% 硬止损 -> 触发单日熔断 (daily_max_stops_2)
+    bid2 = sim.bid_quote.price
+    tracker.on_book_ticker(t_resume + 1000, bid2 - 0.5, bid2 - 0.1)
+    sim.on_tick(t_resume + 1000, tracker)
+    assert sim.account.inv_units == 1
+
+    tracker.on_book_ticker(t_resume + 2000, bid2 * 0.94, bid2 * 0.94 + 0.2)
+    stop2 = sim.on_tick(t_resume + 2000, tracker)
+    assert len(stop2) == 1 and stop2[0]["action"] == "STOP_LONG"
+    st2 = sim.status_dict(t_resume + 2000, tracker)
+    assert st2["stops_today"] == 2
+    assert st2["daily_halted"] is True
+    assert st2["daily_halt_reason"] == "daily_max_stops_2"
+
+    # 即使冷却期过去 3 小时（仍在同一 UTC 日），依然保持熔断不挂单
+    t_still_halted = t_resume + 3 * 3600_000
+    tracker.on_book_ticker(t_still_halted, 440.0, 440.2)
+    sim.on_tick(t_still_halted, tracker)
+    assert sim.bid_quote is None and sim.ask_quote is None
+
+    # 跨到次日 UTC 00:01 -> 自动解除熔断并恢复挂单
+    t_next_day = day0_ms + 86_400_000 + 60_000
+    tracker.on_book_ticker(t_next_day, 440.0, 440.2)
+    sim.on_tick(t_next_day, tracker)
+    st_next = sim.status_dict(t_next_day, tracker)
+    assert st_next["daily_halted"] is False
+    assert st_next["stops_today"] == 0
+    assert sim.bid_quote is not None and sim.ask_quote is not None
+
+
+def test_play1_daily_loss_limit_circuit_breaker() -> None:
+    tracker = _make_seeded_tracker(base_price=500.0)
+    cfg = CvdMakerConfig(
+        order_notional=100.0,
+        min_half_spread=0.005,
+        atr_mult=2.5,
+        stop_loss_pct=0.05,
+        stop_cooldown_sec=60.0,
+        daily_max_stops=5,
+        daily_loss_limit_usd=5.0,  # 单次 100U 5% 硬止损即超 5U 触发单日亏损熔断
+    )
+    sim = CvdMakerSim(cfg)
+    day0_ms = (1_700_000_000_000 // 86_400_000 + 1) * 86_400_000
+    t0 = day0_ms + 3600_000
+
+    tracker.on_book_ticker(t0, 499.9, 500.1)
+    sim.on_tick(t0, tracker)
+    bid1 = sim.bid_quote.price
+    tracker.on_book_ticker(t0 + 1000, bid1 - 0.5, bid1 - 0.1)
+    sim.on_tick(t0 + 1000, tracker)
+
+    tracker.on_book_ticker(t0 + 2000, bid1 * 0.94, bid1 * 0.94 + 0.2)
+    sim.on_tick(t0 + 2000, tracker)
+    st = sim.status_dict(t0 + 2000, tracker)
+    assert st["daily_halted"] is True
+    assert st["daily_halt_reason"] == "daily_loss_limit_5U"
+
+

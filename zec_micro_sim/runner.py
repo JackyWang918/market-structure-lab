@@ -107,9 +107,14 @@ async def run_live_simulation(
     def log_heartbeat(ts_ms: int) -> None:
         s1 = play1.status_dict(ts_ms, tracker)
         s2 = play2.status_dict(ts_ms, tracker)
+        p1_guard = (
+            f"HALT({s1['daily_halt_reason']})"
+            if s1.get("daily_halted")
+            else (f"CD({s1['cooldown_remaining_sec']}s)" if s1.get("cooldown_remaining_sec", 0) > 0 else "OK")
+        )
         LOGGER.info(
             "[%s] mid=%.2f (%.2f/%.2f) | f60=%+.2f f20=%+.2f | atr=%.3f%% vol=%.2fx | "
-            "msgs(b=%d,t=%d) | P1(CVD_MM): eq=%.2f inv=%+d trd=%d bid=%s ask=%s blk=%d | "
+            "msgs(b=%d,t=%d) | P1(CVD_MM): eq=%.2f inv=%+d trd=%d bid=%s ask=%s blk=%d guard=%s | "
             "P2(SNIPER): eq=%.2f st=%s inv=%+d trd=%d",
             SYMBOL,
             tracker.mid,
@@ -127,6 +132,7 @@ async def run_live_simulation(
             s1["bid_quote"],
             s1["ask_quote"],
             s1["cvd_block"],
+            p1_guard,
             s2["equity"],
             s2["sniper_state"],
             s2["inv_units"],

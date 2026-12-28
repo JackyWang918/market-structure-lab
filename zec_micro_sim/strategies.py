@@ -215,7 +215,7 @@ class PaperAccount:
 
 
 class CvdMakerSim:
-    """玩法 1：CVD 订单流避雷针 + 动态 ATR 做市 + 轻仓成本保护 + 5% 硬止损。"""
+    """玩法 1：CVD 订单流避雷针 + 动态 ATR 做市 + 轻仓成本保护 + 5% 硬止损 + 冷却/单日熔断。"""
 
     NAME = "play1_cvd_mm"
 
@@ -226,10 +226,44 @@ class CvdMakerSim:
         self.ask_quote: ActiveQuote | None = None
         self._last_refresh_ms: int = 0
         self._last_block_state: int = 0  # +1 停空, -1 停多, 0 双边正常
+        self._cooldown_until_ms: int = 0
+        self._current_day_id: int = -1
+        self._day_start_equity: float = self.cfg.initial_capital
+        self._stops_today: int = 0
+        self._daily_halted: bool = False
+        self._daily_halt_reason: str = ""
+
+    def _sync_utc_day(self, ts_ms: int, mark_price: float) -> None:
+        """跨 UTC 自然日时重置单日止损计数与熔断状态。"""
+        day_id = ts_ms // 86_400_000
+        if day_id != self._current_day_id:
+            self._current_day_id = day_id
+            self._day_start_equity = self.account.equity(mark_price)
+            self._stops_today = 0
+            self._daily_halted = False
+            self._daily_halt_reason = ""
+
+    def _on_hard_stop_triggered(self, ts_ms: int, mark_price: float) -> None:
+        """记录硬止损并更新冷却期与单日熔断状态。"""
+        self._stops_today += 1
+        if self.cfg.stop_cooldown_sec > 0:
+            self._cooldown_until_ms = max(
+                self._cooldown_until_ms,
+                ts_ms + int(self.cfg.stop_cooldown_sec * 1000),
+            )
+        day_pnl = self.account.equity(mark_price) - self._day_start_equity
+        if self.cfg.daily_max_stops > 0 and self._stops_today >= self.cfg.daily_max_stops:
+            self._daily_halted = True
+            self._daily_halt_reason = f"daily_max_stops_{self._stops_today}"
+        elif self.cfg.daily_loss_limit_usd > 0 and day_pnl <= -self.cfg.daily_loss_limit_usd:
+            self._daily_halted = True
+            self._daily_halt_reason = f"daily_loss_limit_{self.cfg.daily_loss_limit_usd:.0f}U"
 
     def on_tick(self, ts_ms: int, tracker: MicrostructureTracker) -> list[dict[str, Any]]:
         if self.account.liquidated or tracker.best_bid <= 0 or tracker.best_ask <= 0:
             return []
+
+        self._sync_utc_day(ts_ms, tracker.mid)
 
         fills: list[dict[str, Any]] = []
         flow = tracker.flow_ratio(self.cfg.cvd_window_sec, ts_ms)
@@ -252,6 +286,7 @@ class CvdMakerSim:
                     self.bid_quote = None
                     self.ask_quote = None
                     self._last_refresh_ms = 0
+                    self._on_hard_stop_triggered(ts_ms, tracker.mid)
                     return fills
             else:
                 stop_px = self.account.avg_entry * (1.0 + self.cfg.stop_loss_pct)
@@ -269,7 +304,21 @@ class CvdMakerSim:
                     self.bid_quote = None
                     self.ask_quote = None
                     self._last_refresh_ms = 0
+                    self._on_hard_stop_triggered(ts_ms, tracker.mid)
                     return fills
+
+        # 1.5 空仓时检查单日亏损熔断，或处于冷却/熔断期时禁止新挂单
+        if self.account.inv_units == 0:
+            if not self._daily_halted and self.cfg.daily_loss_limit_usd > 0:
+                day_pnl = self.account.equity(tracker.mid) - self._day_start_equity
+                if day_pnl <= -self.cfg.daily_loss_limit_usd:
+                    self._daily_halted = True
+                    self._daily_halt_reason = f"daily_loss_limit_{self.cfg.daily_loss_limit_usd:.0f}U"
+            if self._daily_halted or ts_ms < self._cooldown_until_ms:
+                self.bid_quote = None
+                self.ask_quote = None
+                self.account.update_drawdown(tracker.mid)
+                return fills
 
         # 2. 检查当前挂单是否被盘口严格穿透成交
         #    Maker 买单：best_ask <= bid_price 必成交
@@ -370,6 +419,11 @@ class CvdMakerSim:
         snap["bid_quote"] = round(self.bid_quote.price, 4) if self.bid_quote else None
         snap["ask_quote"] = round(self.ask_quote.price, 4) if self.ask_quote else None
         snap["cvd_block"] = self._last_block_state
+        snap["stops_today"] = self._stops_today
+        snap["cooldown_remaining_sec"] = max(0, int((self._cooldown_until_ms - ts_ms) / 1000))
+        snap["daily_halted"] = self._daily_halted
+        snap["daily_halt_reason"] = self._daily_halt_reason
+        snap["day_pnl"] = round(self.account.equity(tracker.mid) - self._day_start_equity, 4)
         return snap
 
 

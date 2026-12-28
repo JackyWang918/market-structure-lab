@@ -38,6 +38,9 @@ class CvdMakerConfig:
     cvd_block_threshold: float = 0.35 # |FlowRatio| > 0.35 时暂停逆势开仓
     quote_refresh_sec: float = 30.0   # 每 30 秒重算挂单价（让挂单停留盘口吃震荡成交）
     stop_loss_pct: float = 0.05       # 5% 硬止损（相对持仓均价）
+    stop_cooldown_sec: float = 7200.0 # 触发硬止损后强制冷却 2 小时，避免单边市反复接飞刀
+    daily_max_stops: int = 2          # 单日（UTC）最多触发 2 次硬止损，达到即熔断至次日 UTC 00:00
+    daily_loss_limit_usd: float = 60.0 # 单日（UTC）净值回撤达 60 U 即熔断至次日 UTC 00:00
     maker_fee: float = MAKER_FEE
     taker_fee: float = TAKER_FEE
     stop_slippage: float = STOP_SLIPPAGE
