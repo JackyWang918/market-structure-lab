@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from decimal import Decimal
 from time import sleep
@@ -39,6 +40,24 @@ from .strategy import (
     select_entries,
     update_short_trailing_stop,
 )
+
+
+def _persist_runtime_meta(cfg: RuntimeConfig) -> None:
+    meta = {
+        "mode": cfg.mode,
+        "initial_capital_usd": cfg.initial_capital_usd,
+        "slot_notional_usd": cfg.slot_notional_usd,
+        "max_slots": cfg.max_slots,
+        "same_bar_max_entries": cfg.same_bar_max_entries,
+        "target_leverage": cfg.target_leverage,
+        "margin_type": cfg.margin_type,
+        "top_n": cfg.top_n,
+        "donchian_len": cfg.donchian_len,
+        "trail_atr": cfg.trail_atr,
+        "sl_atr": cfg.sl_atr,
+        "exclude_count": len(cfg.exclude_symbols),
+    }
+    set_state("runtime_meta", json.dumps(meta, ensure_ascii=False), path=cfg.db_path)
 
 
 def _fmt_bj(dt: datetime) -> str:
@@ -532,6 +551,7 @@ def run_hourly_cycle(cfg: RuntimeConfig, *, force: bool = False, send_notify: bo
         path=cfg.db_path,
     )
     set_state("last_scan_hour", hk, path=cfg.db_path)
+    _persist_runtime_meta(cfg)
 
     gate_tag = "🟢放行" if gate.allow_entry else "🛑拦截"
     print(
@@ -667,6 +687,7 @@ def run_daemon(cfg: RuntimeConfig) -> None:
         flush=True,
     )
 
+    _persist_runtime_meta(cfg)
     try:
         run_hourly_cycle(cfg, force=False)
     except Exception as exc:

@@ -834,44 +834,68 @@ def _render_zec_sim_body(db_path: Path) -> None:
 
 def _render_donchian_short_body(mirror_db: Path, local_db: Path) -> None:
     db_path = mirror_db if mirror_db.is_file() else local_db
-    source_tag = "🇸🇬 新加坡镜像" if db_path == mirror_db else "💻 本地模拟库"
+    source_tag = "🇸🇬 新加坡镜像" if db_path == mirror_db else "💻 本地库"
     if not db_path.is_file():
         st.info(
-            "尚未检测到「1h 山寨破位纯空」模拟库。可在本地运行 "
-            "`uv run python -m donchian_short_live once --force`，或部署至新加坡后点击右上角「🔄 同步新加坡数据」。"
+            "尚未检测到「1h 山寨破位纯空」数据库。请点击右上角「🔄 同步新加坡数据」拉取新加坡镜像。"
         )
         return
 
     d_cfg = load_donchian_config()
     real = donchian_realized_summary(db_path)
+    runtime_meta: dict = {}
     with closing(open_donchian_db(db_path)) as conn:
         open_rows = [dict(r) for r in conn.execute("SELECT * FROM open_positions ORDER BY opened_at, symbol").fetchall()]
         closed_rows = [dict(r) for r in conn.execute("SELECT * FROM closed_trades ORDER BY id DESC LIMIT 100").fetchall()]
         scan_rows = [dict(r) for r in conn.execute("SELECT * FROM scan_logs ORDER BY id DESC LIMIT 120").fetchall()]
+        meta_row = conn.execute("SELECT value FROM state WHERE key = 'runtime_meta'").fetchone()
+        if meta_row and meta_row["value"]:
+            try:
+                runtime_meta = json.loads(meta_row["value"])
+            except Exception:
+                runtime_meta = {}
+
+    run_mode = str(runtime_meta.get("mode", "LIVE")).upper()
+    is_live = run_mode == "LIVE"
+    mode_label = "实盘" if is_live else "模拟"
+    init_cap = float(runtime_meta.get("initial_capital_usd", 375.23 if is_live else d_cfg.initial_capital_usd))
+    max_slots = int(runtime_meta.get("max_slots", 10 if is_live else d_cfg.max_slots))
+    slot_notional = float(runtime_meta.get("slot_notional_usd", 100.0 if is_live else d_cfg.slot_notional_usd))
+    target_lev = int(runtime_meta.get("target_leverage", 10 if is_live else d_cfg.target_leverage))
+    margin_type = str(runtime_meta.get("margin_type", "CROSSED" if is_live else d_cfg.margin_type))
+    same_bar_max = int(runtime_meta.get("same_bar_max_entries", max_slots))
+    top_n = int(runtime_meta.get("top_n", d_cfg.top_n))
+    donchian_len = int(runtime_meta.get("donchian_len", d_cfg.donchian_len))
+    sl_atr = float(runtime_meta.get("sl_atr", d_cfg.sl_atr))
+    trail_atr = float(runtime_meta.get("trail_atr", d_cfg.trail_atr))
 
     tot_unreal = sum(float(p["unrealized_pnl_usd"]) for p in open_rows)
     tot_open_fr = sum(float(p["funding_pnl_usd"]) for p in open_rows)
     tot_notional = sum(float(p["notional_usd"]) for p in open_rows)
     tot_margin = sum(float(p["margin_usd"]) for p in open_rows)
     est_open_fee = tot_notional * d_cfg.taker_fee_rate
-    net_total = real["net"] + tot_unreal + tot_open_fr - est_open_fee
-    equity = d_cfg.initial_capital_usd + net_total
-    ret_pct = net_total / d_cfg.initial_capital_usd * 100.0 if d_cfg.initial_capital_usd > 0 else 0.0
-    wr = (real["wins"] / real["count"] * 100.0) if real["count"] > 0 else 0.0
     last_scan = scan_rows[0] if scan_rows else None
+    if is_live and last_scan and float(last_scan["equity_usd"]) > 0:
+        equity = float(last_scan["equity_usd"])
+        net_total = equity - init_cap
+    else:
+        net_total = real["net"] + tot_unreal + tot_open_fr - est_open_fee
+        equity = init_cap + net_total
+    ret_pct = net_total / init_cap * 100.0 if init_cap > 0 else 0.0
+    wr = (real["wins"] / real["count"] * 100.0) if real["count"] > 0 else 0.0
 
     if last_scan:
         gate_badge = "🟢 放行" if last_scan["vol_gate_allow"] else "🛑 拦截"
         dv_txt = f"DVOL {last_scan['dvol']:.1f}" if last_scan["dvol"] is not None else "DVOL —"
         rv_txt = f"RV7 {last_scan['rv7']:.1f}" if last_scan["rv7"] is not None else "RV7 —"
         st.caption(
-            f"数据源：{source_tag}（`{db_path.name}`）｜最近扫描：`{_fmt_iso_bj(last_scan['run_at'])}`（`{last_scan['hour_key']}`）"
+            f"数据源：{source_tag}（`{db_path.name}` · `{run_mode}`）｜最近扫描：`{_fmt_iso_bj(last_scan['run_at'])}`（`{last_scan['hour_key']}`）"
             f"｜宏观门控：{gate_badge}（{dv_txt} / {rv_txt}，{last_scan['vol_gate_reason']}）"
         )
 
     c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("模拟账户净值", f"{equity:.2f} U", f"{net_total:+.2f} U ({ret_pct:+.2f}%)")
-    c2.metric("当前空单槽位", f"{len(open_rows)} / {d_cfg.max_slots}", f"名义 {tot_notional:.0f} U · 保证金 {tot_margin:.0f} U")
+    c1.metric(f"{mode_label}账户净值", f"{equity:.2f} U", f"{net_total:+.2f} U ({ret_pct:+.2f}%)")
+    c2.metric("当前空单槽位", f"{len(open_rows)} / {max_slots}", f"名义 {tot_notional:.0f} U · 保证金 {tot_margin:.0f} U")
     c3.metric("已实现净利", f"{real['net']:+.2f} U", f"平仓 {int(real['count'])} 笔 · PF {real['pf']:.2f}")
     c4.metric("当前持仓浮盈", f"{tot_unreal:+.2f} U", f"胜率 {wr:.1f}% · 资费 {tot_open_fr:+.2f} U")
     c5.metric("累计手续费", f"-{real['fee']:.2f} U", f"毛利 {real['gross']:+.2f} U")
@@ -879,7 +903,7 @@ def _render_donchian_short_body(mirror_db: Path, local_db: Path) -> None:
     t1, t2, t3 = st.tabs(["📉 当前空单持仓", "📈 净值曲线与平仓流水", "📋 1h 扫描日志与策略规则"])
     with t1:
         if not open_rows:
-            st.caption("当前空仓观察中（等待 ETH DVOL 双排雷放行且 Top 30 山寨出现 20h 放量砸盘破位）。")
+            st.caption(f"当前空仓观察中（等待 ETH DVOL 双排雷放行且 Top {top_n} 出现 {donchian_len}h 放量砸盘破位）。")
         else:
             p_rows = []
             for p in open_rows:
@@ -887,53 +911,50 @@ def _render_donchian_short_body(mirror_db: Path, local_db: Path) -> None:
                 unreal = float(p["unrealized_pnl_usd"])
                 pct = unreal / notl * 100.0 if notl > 0 else 0.0
                 trailed = float(p["stop_price"]) < float(p["entry_price"])
-                p_rows.append(
-                    {
-                        "币种": p["symbol"],
-                        "30d排名": int(p["entry_vol_rank"]),
-                        "名义(U)": round(notl, 0),
-                        "入场放量": f"{float(p['entry_vol_ratio']):.2f}x",
-                        "主动买占比": f"{float(p['entry_tbr'])*100:.1f}%",
-                        "开仓价": f"{float(p['entry_price']):.6g}",
-                        "最新价": f"{float(p['last_mark_price']):.6g}",
-                        "期间最低价": f"{float(p['lowest_price']):.6g}",
-                        "当前止损": f"{float(p['stop_price']):.6g} ({'移动' if trailed else '初始'})",
-                        "浮盈(U)": round(unreal, 2),
-                        "浮盈(%)": f"{pct:+.2f}%",
-                        "资费(U)": round(float(p["funding_pnl_usd"]), 3),
-                        "开仓时间": _fmt_iso_bj(p["opened_at"]),
-                    }
-                )
+                sl_oid = str(p.get("sl_order_id") or "")
+                row_item = {
+                    "币种": p["symbol"],
+                    "30d排名": int(p["entry_vol_rank"]),
+                    "名义(U)": round(notl, 1),
+                    "杠杆": f"{int(p['leverage'])}x",
+                    "入场放量": f"{float(p['entry_vol_ratio']):.2f}x",
+                    "主动买占比": f"{float(p['entry_tbr'])*100:.1f}%",
+                    "开仓价": f"{float(p['entry_price']):.6g}",
+                    "最新价": f"{float(p['last_mark_price']):.6g}",
+                    "期间最低价": f"{float(p['lowest_price']):.6g}",
+                    "当前止损": f"{float(p['stop_price']):.6g} ({'移动' if trailed else '初始'})",
+                    "浮盈(U)": round(unreal, 2),
+                    "浮盈(%)": f"{pct:+.2f}%",
+                    "资费(U)": round(float(p["funding_pnl_usd"]), 3),
+                    "开仓时间": _fmt_iso_bj(p["opened_at"]),
+                }
+                if is_live:
+                    row_item["服务端止损"] = "✅ 已挂条件单" if sl_oid else "⚠️ 待补挂"
+                p_rows.append(row_item)
             st.dataframe(p_rows, use_container_width=True, hide_index=True)
 
     with t2:
         if scan_rows:
             ordered = list(reversed(scan_rows))
             xs = [datetime.fromisoformat(r["run_at"]).astimezone(DISPLAY_ZONE).replace(tzinfo=None) for r in ordered]
-            ys = [
-                d_cfg.initial_capital_usd
-                + float(r["realized_pnl_usd"])
-                + float(r["unrealized_pnl_usd"])
-                - int(r["open_count"]) * d_cfg.slot_notional_usd * d_cfg.taker_fee_rate
-                for r in ordered
-            ]
+            ys = [float(r["equity_usd"]) for r in ordered]
             fig = go.Figure()
             fig.add_trace(
                 go.Scatter(
                     x=xs,
                     y=ys,
                     mode="lines+markers",
-                    name="模拟净值 (USDT)",
+                    name=f"{mode_label}净值 (USDT)",
                     line=dict(color="#FF6B6B", width=2.4),
                     marker=dict(size=5),
                     hovertemplate="%{x|%m-%d %H:%M}<br>净值: %{y:.2f} U<extra></extra>",
                 )
             )
-            fig.add_hline(y=d_cfg.initial_capital_usd, line_dash="dot", line_color="#708596")
+            fig.add_hline(y=init_cap, line_dash="dot", line_color="#708596")
             fig.update_layout(height=280, margin=dict(l=16, r=16, t=20, b=20), yaxis_title="账户净值 (USDT)", hovermode="x unified")
             st.plotly_chart(fig, use_container_width=True)
 
-        st.subheader("已平仓模拟记录")
+        st.subheader(f"已平仓{mode_label}记录")
         if not closed_rows:
             st.caption("暂无已平仓记录。")
         else:
@@ -976,13 +997,15 @@ def _render_donchian_short_body(mirror_db: Path, local_db: Path) -> None:
                     st.caption(f"  · 候补信号: {g['signal_detail']}")
         with col_r:
             st.subheader("⚙️ 1h 破位纯空规则")
+            pool_desc = "完整 Top" if is_live else "剔除主线4币 Top"
             st.markdown(
                 f"""
-                - **币池隔离**：30d 成交额 Top `{d_cfg.top_n}`（上市 ≥ `{d_cfg.min_listing_days}` 天），硬剔除 `ETH/BTC/SOL/ZEC`
+                - **运行模式**：`{run_mode}`（独立子账户，`{target_lev}x {margin_type}`）
+                - **币池范围**：30d 成交额 {pool_desc} `{top_n}`（上市 ≥ `{d_cfg.min_listing_days}` 天，仅排除稳定币/商品合约）
                 - **宏观双排雷**：`ETH DVOL < 60d P{d_cfg.dvol_max_pct*100:.0f}` 且 `DVOL ≥ RV7`（异常自动降级本地 `RV7 < P{d_cfg.rv7_fallback_max_pct*100:.0f}`）
-                - **纯空入场**：`4h close < EMA{d_cfg.ema_4h_span}` + 1h 跌破前 `{d_cfg.donchian_len}h` 最低价 + 成交额 `≥ {d_cfg.vol_mult:.1f}x` 24h 均量 + `TBR ≤ {d_cfg.tbr_max_short*100:.0f}%`
-                - **仓位与防拥挤**：本金 `{d_cfg.initial_capital_usd:.0f} U`，最多 `{d_cfg.max_slots}` 槽 × `{d_cfg.slot_notional_usd:.0f} U`（`{d_cfg.target_leverage}x`），同小时最多开 `{d_cfg.same_bar_max_entries}` 币
-                - **右尾移动止损**：初始止损 `+{d_cfg.sl_atr:.1f}×ATR14`，移动追踪 `最低价 +{d_cfg.trail_atr:.1f}×ATR14`（模拟止损额外滑点 `{d_cfg.stop_slippage*100:.2f}%`），最长持仓 `{d_cfg.max_hold_hours}h`
+                - **纯空入场**：`4h close < EMA{d_cfg.ema_4h_span}` + 1h 跌破前 `{donchian_len}h` 最低价 + 成交额 `≥ {d_cfg.vol_mult:.1f}x` 24h 均量 + `TBR ≤ {d_cfg.tbr_max_short*100:.0f}%`
+                - **仓位与风控**：基准本金 `{init_cap:.2f} U`，最多 `{max_slots}` 槽 × `{slot_notional:.0f} U`（同小时最多 `{same_bar_max}` 币）
+                - **右尾移动止损**：初始止损 `+{sl_atr:.1f}×ATR14`（服务端 Algo `STOP_MARKET`），移动追踪 `最低价 +{trail_atr:.1f}×ATR14`，最长持仓 `{d_cfg.max_hold_hours}h`
                 """
             )
 
@@ -2203,7 +2226,7 @@ def main() -> None:
         st.write("")
         mode_choice = st.radio(
             "监控模式",
-            ["🔴 实盘监控 (3策略)", "🧪 模拟盘监控 (4策略)"],
+            ["🔴 实盘监控 (4策略)", "🧪 模拟盘监控 (3策略)"],
             horizontal=True,
             label_visibility="collapsed",
             key="dashboard_mode_choice",
@@ -2213,7 +2236,7 @@ def main() -> None:
     with col_btn:
         st.write("")
         if st.button("🔄 同步新加坡数据", use_container_width=True, type="primary"):
-            with st.spinner("正在一次同步新加坡全部 7 个策略快照（3实盘 + 4模拟）..."):
+            with st.spinner("正在一次同步新加坡全部 7 个策略快照（4实盘 + 3模拟）..."):
                 try:
                     sync_all_vps_snapshots(
                         VPS_MIRROR_DB,
@@ -2231,7 +2254,7 @@ def main() -> None:
     if is_live_mode:
         live_choice = st.radio(
             "实盘策略",
-            ["📋 实盘分策略总览", "⚡ ETH 1m脉冲", "🔄 H3b 4h均值回归", "📡 极端资费反空"],
+            ["📋 实盘分策略总览", "⚡ ETH 1m脉冲", "🔄 H3b 4h均值回归", "📡 极端资费反空", "📉 1h破位纯空"],
             horizontal=True,
             label_visibility="collapsed",
             key="dashboard_live_strategy",
@@ -2243,8 +2266,10 @@ def main() -> None:
                 st.title("🔴 实盘 · ETH 1m 脉冲")
             elif live_choice.startswith("🔄"):
                 st.title("🔴 实盘 · H3b 4h 均值回归")
-            else:
+            elif live_choice.startswith("📡"):
                 st.title("🔴 实盘 · 极端资费反空")
+            else:
+                st.title("🔴 实盘 · 1h 破位纯空")
 
         if live_choice.startswith("📋"):
             _render_live_overview_body(cfg, ETH_PULSE_MIRROR_DB, H3B_MR_MIRROR_DB, VPS_MIRROR_DB)
@@ -2252,12 +2277,14 @@ def main() -> None:
             _render_eth_pulse_live_body(ETH_PULSE_MIRROR_DB, ETH_PULSE_LOCAL_DB)
         elif live_choice.startswith("🔄"):
             _render_h3b_mr_live_body(H3B_MR_MIRROR_DB, H3B_MR_LOCAL_DB)
-        else:
+        elif live_choice.startswith("📡"):
             _render_live_body(cfg, VPS_MIRROR_DB)
+        else:
+            _render_donchian_short_body(DONCHIAN_MIRROR_DB, DONCHIAN_LOCAL_DB)
     else:
         sim_choice = st.radio(
             "模拟策略",
-            ["📊 截面动量", "⚡ ZEC微观结构", "📉 1h破位纯空", "🔗 12对配对"],
+            ["📊 截面动量", "⚡ ZEC微观结构", "🔗 12对配对"],
             horizontal=True,
             label_visibility="collapsed",
             key="dashboard_sim_strategy",
@@ -2267,8 +2294,6 @@ def main() -> None:
                 st.title("🧪 模拟盘 · 截面动量")
             elif sim_choice.startswith("⚡"):
                 st.title("🧪 模拟盘 · ZEC 微观结构")
-            elif sim_choice.startswith("📉"):
-                st.title("🧪 模拟盘 · 1h 山寨破位纯空")
             else:
                 st.title("🧪 模拟盘 · 12 对配对")
 
@@ -2276,8 +2301,6 @@ def main() -> None:
             _render_cs_mom_body(VPS_CS_MOM_MIRROR_DB)
         elif sim_choice.startswith("⚡"):
             _render_zec_sim_body(ZEC_SIM_MIRROR_DB)
-        elif sim_choice.startswith("📉"):
-            _render_donchian_short_body(DONCHIAN_MIRROR_DB, DONCHIAN_LOCAL_DB)
         else:
             _render_pairs_sim_body(PAIRS_SIM_MIRROR_DB, PAIRS_LOCAL_DB)
 
