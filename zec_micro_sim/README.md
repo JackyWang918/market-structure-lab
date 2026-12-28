@@ -16,13 +16,27 @@ uv run python -m zec_micro_sim status --recent 20
 
 # 单元测试
 uv run pytest -q tests/test_zec_micro_sim.py
+
+# Play1 实盘（ISOLATED 10x，单份 50U，默认读取 .env 中 ZEC_MICRO_MODE）
+uv run python -m zec_micro_sim live --mode DRY_RUN --log-interval 30
+uv run python -m zec_micro_sim live --mode LIVE --log-interval 60
+
+# 查看 Play1 实盘状态与微观结构诊断（GTX 拒单率、成交率、撤单/成交比等）
+uv run python -m zec_micro_sim live-status --recent 20
 ```
 
 ## 服务器部署（systemd）
 
 ```bash
+# 模拟盘服务
 cp /srv/market-structure-lab/zec_micro_sim/zec-micro-sim.service /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable --now zec-micro-sim.service
 journalctl -u zec-micro-sim.service -n 30 --no-pager
+
+# Play1 实盘服务（需先在 .env 中设置 ZEC_MICRO_MODE=LIVE）
+cp /srv/market-structure-lab/zec_micro_sim/zec-micro-live.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now zec-micro-live.service
+journalctl -u zec-micro-live.service -n 30 --no-pager
 ```

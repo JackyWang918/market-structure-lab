@@ -23,11 +23,12 @@ BINANCE_URL = "https://fapi.binance.com"
 DISPLAY_ZONE = ZoneInfo("Asia/Shanghai")
 
 # 默认标的池（静态模式或动态选池拉取失败时的兜底列表）
-DEFAULT_SYMBOLS: tuple[str, ...] = ("BTCUSDT", "SOLUSDT", "ZECUSDT")
+DEFAULT_SYMBOLS: tuple[str, ...] = ("BTCUSDT", "SOLUSDT")
 
-# 动态币池默认排除列表（强制剔除 ETHUSDT 留给脉冲主线，以及稳定币/商品/指数合约）
+# 动态币池默认排除列表（强制剔除 ETHUSDT 留给脉冲主线、ZECUSDT 留给 ZEC 微观结构实盘，以及稳定币/商品/指数合约）
 DEFAULT_EXCLUDE_SYMBOLS: tuple[str, ...] = (
     "ETHUSDT",
+    "ZECUSDT",
     "USDCUSDT",
     "USDEUSDT",
     "FDUSDUSDT",

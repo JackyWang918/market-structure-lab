@@ -21,9 +21,10 @@ RUNTIME_DIR = DATA_DIR / "runtime"
 BINANCE_URL = "https://fapi.binance.com"
 DISPLAY_ZONE = ZoneInfo("Asia/Shanghai")
 
-# 强制排除主线币种（ETHUSDT）以及稳定币/商品/指数合约
+# 强制排除主线币种（ETHUSDT / ZECUSDT）以及稳定币/商品/指数合约
 DEFAULT_EXCLUDE_SYMBOLS: tuple[str, ...] = (
     "ETHUSDT",
+    "ZECUSDT",
     "USDCUSDT",
     "USDEUSDT",
     "FDUSDUSDT",

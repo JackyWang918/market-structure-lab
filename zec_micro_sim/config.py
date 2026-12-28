@@ -3,16 +3,23 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 
+from dotenv import dotenv_values
+
 MODULE_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = MODULE_DIR.parent
+ENV_PATH = PROJECT_ROOT / ".env"
 DATA_DIR = MODULE_DIR / "data"
 DB_PATH = DATA_DIR / "zec_micro_sim.sqlite3"
+LIVE_DB_PATH = DATA_DIR / "zec_micro_live.sqlite3"
 
 SYMBOL = "ZECUSDT"
 FAPI_BASE = "https://fapi.binance.com"
 WS_PUBLIC_URL = "wss://fstream.binance.com/public/stream?streams=zecusdt@bookTicker"
 WS_MARKET_URL = "wss://fstream.binance.com/market/stream?streams=zecusdt@aggTrade"
+WS_USER_STREAM_BASE = "wss://fstream.binance.com/ws"
 
 INITIAL_CAPITAL = 1000.0
 MAKER_FEE = 0.0002       # 0.02% Maker 手续费
@@ -68,3 +75,93 @@ class SpikeSniperConfig:
     maker_fee: float = MAKER_FEE
     taker_fee: float = TAKER_FEE
     stop_slippage: float = STOP_SLIPPAGE
+
+
+@dataclass(frozen=True)
+class LivePlay1Config:
+    """玩法 1 (play1_cvd_mm) 主账户小资金逐仓实盘配置。"""
+
+    mode: str = "DRY_RUN"             # "DRY_RUN" | "LIVE"
+    symbol: str = SYMBOL
+    margin_type: str = "ISOLATED"     # 逐仓：物理隔离主账户全仓保证金池
+    leverage: int = 10                # 10x 逐仓（满仓 500U 仅锁 50U 保证金，强平距离 ~9% > 5% 硬止损）
+    order_notional: float = 50.0      # 单份名义金额 50 U
+    max_units: int = 10               # 最大库存 10 份（满仓 500 U 名义）
+    atr_mult: float = 1.2
+    min_half_spread: float = 0.0015   # 0.15% 最小半价差
+    max_half_spread: float = 0.0060   # 0.60% 最大半价差
+    skew_ratio: float = 0.25
+    protect_max_units: int = 5        # 前 5 份轻仓成本价保护
+    profit_floor: float = 0.0012      # 成本价 ± 0.12%
+    cvd_window_sec: float = 60.0
+    cvd_block_threshold: float = 0.35
+    quote_refresh_sec: float = 30.0
+    stop_loss_pct: float = 0.05       # 5% 硬止损（交易所端 Algo STOP_MARKET + 本地双保险）
+    stop_cooldown_sec: float = 7200.0 # 硬止损后冷却 2 小时
+    daily_max_stops: int = 2          # UTC 单日最多 2 次硬止损
+    daily_loss_limit_usd: float = 30.0 # 50U 单份等比缩放：UTC 单日亏 30U 熔断至次日 00:00
+    reconcile_interval_sec: float = 30.0
+    stop_modify_min_pct: float = 0.002
+    min_avail_usdt: float = 20.0      # 可用余额低于 20U 时暂停新开/加仓（只允许减仓）
+    binance_api_key: str = ""
+    binance_api_secret: str = ""
+    wecom_webhook_url: str = ""
+    proxy: str = ""
+    db_path: Path = LIVE_DB_PATH
+
+    @property
+    def is_live(self) -> bool:
+        return self.mode.upper() == "LIVE"
+
+
+def _read_env(path: Path = ENV_PATH) -> dict[str, str]:
+    values = dotenv_values(path, interpolate=False, encoding="utf-8-sig") if path.is_file() else {}
+    return {k: (v or "").strip() for k, v in values.items() if k}
+
+
+def load_live_config(
+    mode_override: str | None = None,
+    env_path: Path = ENV_PATH,
+) -> LivePlay1Config:
+    file_env = _read_env(env_path)
+
+    def get(name: str, default: str = "") -> str:
+        return os.getenv(name, "").strip() or file_env.get(name, default).strip()
+
+    def get_float(name: str, default: float) -> float:
+        raw = get(name, "")
+        try:
+            return float(raw) if raw else default
+        except ValueError:
+            return default
+
+    def get_int(name: str, default: int) -> int:
+        raw = get(name, "")
+        try:
+            return int(raw) if raw else default
+        except ValueError:
+            return default
+
+    raw_mode = (mode_override or get("ZEC_MICRO_MODE", "DRY_RUN")).upper()
+    mode = "LIVE" if raw_mode == "LIVE" else "DRY_RUN"
+    raw_db = get("ZEC_MICRO_LIVE_DB_PATH", "")
+    db_path = Path(raw_db) if raw_db else LIVE_DB_PATH
+
+    return LivePlay1Config(
+        mode=mode,
+        symbol=get("ZEC_MICRO_SYMBOL", SYMBOL).upper() or SYMBOL,
+        margin_type=get("ZEC_MICRO_MARGIN_TYPE", "ISOLATED").upper() or "ISOLATED",
+        leverage=max(1, get_int("ZEC_MICRO_LEVERAGE", 10)),
+        order_notional=max(10.0, get_float("ZEC_MICRO_ORDER_NOTIONAL", 50.0)),
+        max_units=max(1, get_int("ZEC_MICRO_MAX_UNITS", 10)),
+        stop_loss_pct=max(0.01, get_float("ZEC_MICRO_STOP_LOSS_PCT", 0.05)),
+        stop_cooldown_sec=max(0.0, get_float("ZEC_MICRO_STOP_COOLDOWN_SEC", 7200.0)),
+        daily_max_stops=max(1, get_int("ZEC_MICRO_DAILY_MAX_STOPS", 2)),
+        daily_loss_limit_usd=max(5.0, get_float("ZEC_MICRO_DAILY_LOSS_LIMIT_USD", 30.0)),
+        min_avail_usdt=max(0.0, get_float("ZEC_MICRO_MIN_AVAIL_USDT", 20.0)),
+        binance_api_key=get("ZEC_MICRO_BINANCE_API_KEY") or get("BINANCE_API_KEY"),
+        binance_api_secret=get("ZEC_MICRO_BINANCE_API_SECRET") or get("BINANCE_API_SECRET"),
+        wecom_webhook_url=get("ZEC_MICRO_WECOM_WEBHOOK_URL") or get("WECOM_WEBHOOK_URL"),
+        proxy=get("HTTPS_PROXY") or get("HTTP_PROXY"),
+        db_path=db_path,
+    )
