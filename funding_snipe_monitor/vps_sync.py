@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import json
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 
 from dotenv import dotenv_values
 
@@ -49,7 +53,7 @@ def _atomic_replace(tmp_local: Path, out_path: Path) -> None:
 
 
 def _sync_batch_with_paramiko(targets: list[tuple[str, str, Path, bool]]) -> list[Path | None]:
-    """在单次 SSH/SFTP 连接内安全备份并拉取多个远端 SQLite 快照（optional=True 时远端文件不存在则跳过）。"""
+    """在单次 SSH/SFTP 连接内一次性备份并压缩打包全部远端 SQLite 快照，单次下载后本地原子替换。"""
     import paramiko  # type: ignore
 
     env = dotenv_values(ENV_PATH) if ENV_PATH.is_file() else {}
@@ -60,42 +64,95 @@ def _sync_batch_with_paramiko(targets: list[tuple[str, str, Path, bool]]) -> lis
     if not (host and user and pw):
         raise RuntimeError("本地 .env 缺少新加坡服务器连接配置（VULYR_IP / VULYR_UN / VULYR_PW）。")
 
+    spec = [
+        {"idx": i, "remote_db": remote_db, "optional": optional}
+        for i, (remote_db, _remote_tmp, _out_path, optional) in enumerate(targets)
+    ]
+    spec_b64 = base64.b64encode(json.dumps(spec).encode("utf-8")).decode("ascii")
+
+    remote_script = (
+        "import base64, json, os, shutil, sqlite3, sys, tarfile, tempfile\n"
+        f"items = json.loads(base64.b64decode('{spec_b64}').decode('utf-8'))\n"
+        "workdir = tempfile.mkdtemp(prefix='msl_sync_')\n"
+        "bundle = f'/tmp/msl_vps_sync_{os.getpid()}.tar.gz'\n"
+        "try:\n"
+        "    with tarfile.open(bundle, 'w:gz', compresslevel=6) as tf:\n"
+        "        for it in items:\n"
+        "            src_path = it['remote_db']\n"
+        "            if not os.path.isfile(src_path):\n"
+        "                if it['optional']:\n"
+        "                    continue\n"
+        "                raise FileNotFoundError(f'missing required db: {src_path}')\n"
+        "            snap_path = os.path.join(workdir, f\"{it['idx']}.sqlite3\")\n"
+        "            src = sqlite3.connect(src_path, timeout=10)\n"
+        "            dst = sqlite3.connect(snap_path)\n"
+        "            try:\n"
+        "                src.backup(dst)\n"
+        "            finally:\n"
+        "                dst.close()\n"
+        "                src.close()\n"
+        "            tf.add(snap_path, arcname=f\"{it['idx']}.sqlite3\")\n"
+        "            os.remove(snap_path)\n"
+        "    print(bundle)\n"
+        "except Exception:\n"
+        "    if os.path.exists(bundle):\n"
+        "        os.remove(bundle)\n"
+        "    raise\n"
+        "finally:\n"
+        "    shutil.rmtree(workdir, ignore_errors=True)\n"
+    )
+    script_b64 = base64.b64encode(remote_script.encode("utf-8")).decode("ascii")
+    remote_cmd = (
+        "cd /srv/market-structure-lab && "
+        f".venv/bin/python -c \"import base64; exec(base64.b64decode('{script_b64}').decode('utf-8'))\""
+    )
+
     client = paramiko.SSHClient()
     client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    synced: list[Path | None] = []
+    remote_bundle = ""
+    synced: list[Path | None] = [None] * len(targets)
     try:
         client.connect(hostname=host, port=port, username=user, password=pw, timeout=15)
-        sftp = client.open_sftp()
-        try:
-            for remote_db, remote_tmp, out_path, optional in targets:
-                if optional:
-                    try:
-                        sftp.stat(remote_db)
-                    except OSError:
-                        synced.append(None)
-                        continue
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp_local = out_path.with_suffix(".sqlite3.tmp")
-                backup_cmd = (
-                    "cd /srv/market-structure-lab && .venv/bin/python -c "
-                    f"\"import sqlite3; "
-                    f"src=sqlite3.connect('{remote_db}', timeout=10); "
-                    f"dst=sqlite3.connect('{remote_tmp}'); "
-                    f"src.backup(dst); dst.close(); src.close()\""
-                )
-                _, out, err = client.exec_command(backup_cmd, timeout=15)
-                rc = out.channel.recv_exit_status()
-                if rc != 0:
-                    err_msg = err.read().decode("utf-8", "ignore").strip()
-                    raise RuntimeError(f"远端快照生成失败 ({remote_db}, rc={rc}): {err_msg}")
+        _, out, err = client.exec_command(remote_cmd, timeout=45)
+        rc = out.channel.recv_exit_status()
+        stdout_text = out.read().decode("utf-8", "ignore").strip()
+        if rc != 0 or not stdout_text:
+            err_msg = err.read().decode("utf-8", "ignore").strip()
+            raise RuntimeError(f"远端批量快照打包失败 (rc={rc}): {err_msg or stdout_text}")
+        remote_bundle = stdout_text.splitlines()[-1].strip()
 
-                sftp.get(remote_tmp, str(tmp_local))
-                client.exec_command(f"rm -f {remote_tmp}", timeout=8)
-                _atomic_replace(tmp_local, out_path)
-                synced.append(out_path)
-        finally:
-            sftp.close()
+        with tempfile.TemporaryDirectory(prefix="msl_sync_local_") as local_tmp_dir:
+            local_bundle = Path(local_tmp_dir) / "bundle.tar.gz"
+            sftp = client.open_sftp()
+            try:
+                sftp.get(remote_bundle, str(local_bundle))
+            finally:
+                sftp.close()
+
+            with tarfile.open(local_bundle, "r:gz") as tf:
+                members = {m.name: m for m in tf.getmembers() if m.isfile()}
+                for i, (_remote_db, _remote_tmp, out_path, optional) in enumerate(targets):
+                    member_name = f"{i}.sqlite3"
+                    member = members.get(member_name)
+                    if member is None:
+                        if optional:
+                            synced[i] = None
+                            continue
+                        raise RuntimeError(f"压缩快照缺少必选库: {out_path.name}")
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_local = out_path.with_suffix(".sqlite3.tmp")
+                    src_f = tf.extractfile(member)
+                    assert src_f is not None
+                    with src_f, open(tmp_local, "wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f)
+                    _atomic_replace(tmp_local, out_path)
+                    synced[i] = out_path
     finally:
+        if remote_bundle:
+            try:
+                client.exec_command(f"rm -f {remote_bundle}", timeout=8)
+            except Exception:
+                pass
         client.close()
     return synced
 
@@ -141,7 +198,7 @@ def sync_all_vps_snapshots(
             cwd=str(PROJECT_ROOT),
             capture_output=True,
             text=True,
-            timeout=90,
+            timeout=120,
         )
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()[-240:]
