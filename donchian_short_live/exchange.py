@@ -1,10 +1,16 @@
-"""Binance USDⓈ-M 公开行情抓取与 ETH 宏观 DVOL 双排雷门控（零 API Key 需求）。"""
+"""Binance USDⓈ-M 公开行情抓取、ETH 宏观 DVOL 双排雷门控与 LIVE 实盘下单客户端。"""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP
+import hashlib
+import hmac
 import json
+import time
 from time import sleep
+from urllib.parse import urlencode
 
 import requests
 
@@ -271,3 +277,308 @@ def fetch_top_universe_symbols(cfg: RuntimeConfig, force_refresh: bool = False) 
         set_state("pool_cache_ts", str(now_ts), path=cfg.db_path)
         set_state("pool_cache_json", json.dumps(result), path=cfg.db_path)
     return result
+
+
+# =============================================================================
+# LIVE 实盘交易客户端（Binance USDⓈ-M Futures，支持单向/双向持仓与 Algo 条件止损）
+# =============================================================================
+
+
+class ExchangeApiError(RuntimeError):
+    def __init__(self, message: str, code: int | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class SymbolFilter:
+    step_size: Decimal
+    tick_size: Decimal
+    min_notional: float
+    min_qty: Decimal
+
+
+def _fmt_decimal(d: Decimal) -> str:
+    s = f"{d.normalize():f}"
+    return s if "." not in s else s.rstrip("0").rstrip(".")
+
+
+def round_qty_down(qty: float, step_size: Decimal) -> Decimal:
+    if qty <= 0 or step_size <= 0:
+        return Decimal("0")
+    return (Decimal(str(qty)) / step_size).to_integral_value(rounding=ROUND_DOWN) * step_size
+
+
+def round_price_tick(price: float, tick_size: Decimal) -> Decimal:
+    if price <= 0 or tick_size <= 0:
+        return Decimal("0")
+    return (Decimal(str(price)) / tick_size).to_integral_value(rounding=ROUND_HALF_UP) * tick_size
+
+
+class DonchianFuturesClient:
+    """币安 USDⓈ-M 永续实盘下单客户端（仅 LIVE 模式使用）。"""
+
+    def __init__(
+        self,
+        api_key: str,
+        api_secret: str,
+        *,
+        base_url: str = BINANCE_URL,
+        proxy: str = "",
+    ) -> None:
+        self.api_key = api_key
+        self.api_secret = api_secret
+        self.base_url = base_url.rstrip("/")
+        self.session = _make_session(proxy)
+        if api_key:
+            self.session.headers.update({"X-MBX-APIKEY": api_key})
+        self._hedge_mode: bool | None = None
+        self._filters_cache: dict[str, SymbolFilter] = {}
+        self._max_lev_cache: dict[str, int] = {}
+
+    def _public_get(self, path: str, **params: str | int):
+        url = f"{self.base_url}{path}"
+        for attempt in range(3):
+            try:
+                resp = self.session.get(url, params=params, timeout=REQUEST_TIMEOUT)
+                data = resp.json()
+                if resp.status_code >= 400:
+                    raise ExchangeApiError(
+                        f"GET {path} 失败: {data}",
+                        code=data.get("code") if isinstance(data, dict) else resp.status_code,
+                    )
+                return data
+            except requests.RequestException as exc:
+                if attempt == 2:
+                    raise ExchangeApiError(f"GET {path} 网络异常: {exc}") from exc
+                sleep(1.5 * (attempt + 1))
+        raise ExchangeApiError(f"GET {path} 未知异常")
+
+    def _signed(self, path: str, method: str = "GET", **params: str | int):
+        if not self.api_key or not self.api_secret:
+            raise ExchangeApiError("未配置 DONCHIAN/HONEY BINANCE API KEY / SECRET")
+        method_upper = method.upper()
+        attempts = 3 if method_upper == "GET" else 1
+        last_exc: Exception | None = None
+
+        for attempt in range(attempts):
+            payload = {k: str(v) for k, v in params.items() if v is not None}
+            payload["timestamp"] = str(int(time.time() * 1000))
+            payload["recvWindow"] = "5000"
+            qs = urlencode(payload)
+            sig = hmac.new(self.api_secret.encode("utf-8"), qs.encode("utf-8"), hashlib.sha256).hexdigest()
+            url = f"{self.base_url}{path}?{qs}&signature={sig}"
+            try:
+                resp = self.session.request(method_upper, url, timeout=REQUEST_TIMEOUT)
+                if resp.status_code >= 500 and method_upper == "GET" and attempt < attempts - 1:
+                    sleep(1.0 * (attempt + 1))
+                    continue
+                data = resp.json()
+            except (requests.RequestException, ValueError) as exc:
+                last_exc = exc
+                if attempt < attempts - 1:
+                    sleep(1.0 * (attempt + 1))
+                    continue
+                raise ExchangeApiError(f"{method_upper} {path} 网络异常: {exc}") from exc
+            if resp.status_code >= 400 or (isinstance(data, dict) and data.get("code", 0) < 0):
+                code = data.get("code") if isinstance(data, dict) else resp.status_code
+                raise ExchangeApiError(f"{method_upper} {path} 错误({code}): {data}", code=code)
+            return data
+        raise ExchangeApiError(f"{method_upper} {path} 网络异常: {last_exc}")
+
+    def get_symbol_filter(self, symbol: str) -> SymbolFilter:
+        if symbol in self._filters_cache:
+            return self._filters_cache[symbol]
+        info = self._public_get("/fapi/v1/exchangeInfo")
+        for item in info.get("symbols", []):
+            sym = item.get("symbol")
+            step = Decimal("0.001")
+            tick = Decimal("0.01")
+            min_qty = Decimal("0")
+            min_notional = 5.0
+            for f in item.get("filters", []):
+                ft = f.get("filterType")
+                if ft == "LOT_SIZE":
+                    step = Decimal(f["stepSize"])
+                    min_qty = Decimal(f.get("minQty", "0"))
+                elif ft == "PRICE_FILTER":
+                    tick = Decimal(f["tickSize"])
+                elif ft == "MIN_NOTIONAL":
+                    min_notional = float(f["notional"])
+            self._filters_cache[sym] = SymbolFilter(
+                step_size=step,
+                tick_size=tick,
+                min_notional=min_notional,
+                min_qty=min_qty,
+            )
+        if symbol not in self._filters_cache:
+            raise ExchangeApiError(f"exchangeInfo 未找到合约 {symbol}")
+        return self._filters_cache[symbol]
+
+    def get_max_leverage(self, symbol: str, default_max: int = 20) -> int:
+        if not self._max_lev_cache:
+            try:
+                rows = self._signed("/fapi/v1/leverageBracket")
+                if isinstance(rows, list):
+                    for item in rows:
+                        sym = str(item.get("symbol", ""))
+                        brackets = item.get("brackets") or []
+                        if sym and brackets:
+                            self._max_lev_cache[sym] = int(brackets[0].get("initialLeverage", default_max))
+            except ExchangeApiError:
+                return default_max
+        return self._max_lev_cache.get(symbol, default_max)
+
+    def read_hedge_mode(self) -> bool:
+        if self._hedge_mode is None:
+            res = self._signed("/fapi/v1/positionSide/dual")
+            self._hedge_mode = bool(res.get("dualSidePosition", False))
+        return self._hedge_mode
+
+    def get_account_summary(self) -> dict[str, float]:
+        """读取账户 USDT 钱包余额、可用余额与总权益（totalMarginBalance）。"""
+        acc = self._signed("/fapi/v2/account")
+        return {
+            "wallet_balance": float(acc.get("totalWalletBalance", 0.0)),
+            "available_balance": float(acc.get("availableBalance", 0.0)),
+            "margin_balance": float(acc.get("totalMarginBalance", 0.0)),
+            "unrealized_pnl": float(acc.get("totalUnrealizedProfit", 0.0)),
+        }
+
+    def ensure_symbol_settings(self, symbol: str, margin_type: str, target_leverage: int) -> int:
+        """设置全仓/逐仓模式并按平台最大杠杆钳位设置杠杆，返回实际生效杠杆。"""
+        try:
+            self._signed("/fapi/v1/marginType", method="POST", symbol=symbol, marginType=margin_type)
+        except ExchangeApiError as exc:
+            if exc.code != -4046:  # No need to change margin type
+                raise
+        max_lev = self.get_max_leverage(symbol, default_max=target_leverage)
+        eff_lev = max(1, min(target_leverage, max_lev))
+        self._signed("/fapi/v1/leverage", method="POST", symbol=symbol, leverage=str(eff_lev))
+        return eff_lev
+
+    def get_all_short_positions(self) -> dict[str, dict]:
+        """单次请求获取账户所有非零持仓，返回 {symbol: {side, qty, entry_price, mark_price, unrealized_pnl}}。"""
+        rows = self._signed("/fapi/v2/positionRisk")
+        out: dict[str, dict] = {}
+        for r in rows:
+            amt = Decimal(str(r.get("positionAmt", "0")))
+            if amt == 0:
+                continue
+            sym = str(r.get("symbol", ""))
+            out[sym] = {
+                "side": "LONG" if amt > 0 else "SHORT",
+                "qty": abs(amt),
+                "entry_price": float(r.get("entryPrice", 0.0)),
+                "mark_price": float(r.get("markPrice", 0.0)),
+                "unrealized_pnl": float(r.get("unRealizedProfit", 0.0)),
+            }
+        return out
+
+    def place_market_short(self, *, symbol: str, quantity: Decimal, client_order_id: str) -> dict:
+        hedge = self.read_hedge_mode()
+        params = {
+            "symbol": symbol,
+            "side": "SELL",
+            "type": "MARKET",
+            "quantity": _fmt_decimal(quantity),
+            "positionSide": "SHORT" if hedge else "BOTH",
+            "newClientOrderId": client_order_id,
+            "newOrderRespType": "RESULT",
+        }
+        resp = self._signed("/fapi/v1/order", method="POST", **params)
+        avg_px = float(resp.get("avgPrice") or 0.0)
+        if avg_px <= 0:
+            tick = self._public_get("/fapi/v1/ticker/price", symbol=symbol)
+            avg_px = float(tick["price"])
+        return {
+            "order_id": str(resp.get("orderId")),
+            "avg_price": avg_px,
+            "executed_qty": Decimal(str(resp.get("executedQty") or quantity)),
+        }
+
+    def close_market_short(self, *, symbol: str, quantity: Decimal, client_order_id: str) -> dict:
+        hedge = self.read_hedge_mode()
+        params = {
+            "symbol": symbol,
+            "side": "BUY",
+            "type": "MARKET",
+            "quantity": _fmt_decimal(quantity),
+            "positionSide": "SHORT" if hedge else "BOTH",
+            "newClientOrderId": client_order_id,
+            "newOrderRespType": "RESULT",
+        }
+        if not hedge:
+            params["reduceOnly"] = "true"
+        resp = self._signed("/fapi/v1/order", method="POST", **params)
+        avg_px = float(resp.get("avgPrice") or 0.0)
+        if avg_px <= 0:
+            tick = self._public_get("/fapi/v1/ticker/price", symbol=symbol)
+            avg_px = float(tick["price"])
+        return {
+            "order_id": str(resp.get("orderId")),
+            "avg_price": avg_px,
+            "executed_qty": Decimal(str(resp.get("executedQty") or quantity)),
+        }
+
+    def place_short_sl_stop_market(
+        self,
+        *,
+        symbol: str,
+        quantity: Decimal,
+        stop_price: float,
+        client_order_id: str,
+    ) -> dict:
+        """通过币安条件单 Algo Order API 挂空头 MARK_PRICE 硬止损/移动止损单。"""
+        filt = self.get_symbol_filter(symbol)
+        px_dec = round_price_tick(stop_price, filt.tick_size)
+        hedge = self.read_hedge_mode()
+        params = {
+            "symbol": symbol,
+            "side": "BUY",
+            "algoType": "CONDITIONAL",
+            "type": "STOP_MARKET",
+            "triggerPrice": _fmt_decimal(px_dec),
+            "quantity": _fmt_decimal(quantity),
+            "positionSide": "SHORT" if hedge else "BOTH",
+            "workingType": "MARK_PRICE",
+            "priceProtect": "TRUE",
+            "clientAlgoId": client_order_id,
+        }
+        if not hedge:
+            params["reduceOnly"] = "true"
+        resp = self._signed("/fapi/v1/algoOrder", method="POST", **params)
+        return {"order_id": str(resp.get("algoId")), "stop_price": float(px_dec)}
+
+    def cancel_algo_order(self, order_id: str | None) -> bool:
+        if not order_id:
+            return False
+        try:
+            self._signed("/fapi/v1/algoOrder", method="DELETE", algoId=str(order_id))
+            return True
+        except ExchangeApiError as exc:
+            if exc.code in (-2011, -2013):
+                return False
+            raise
+
+    def fetch_recent_buy_close_price(self, symbol: str, start_time_ms: int) -> float | None:
+        """查询某空单开仓后最近的买入平仓成交均价（用于服务端止损成交后精确记账）。"""
+        try:
+            trades = self._signed(
+                "/fapi/v1/userTrades",
+                symbol=symbol,
+                startTime=str(start_time_ms),
+                limit="20",
+            )
+        except ExchangeApiError:
+            return None
+        if not isinstance(trades, list):
+            return None
+        buy_trades = [t for t in trades if str(t.get("side", "")).upper() == "BUY"]
+        if not buy_trades:
+            return None
+        tot_qty = sum(float(t.get("qty", 0.0)) for t in buy_trades)
+        if tot_qty <= 0:
+            return None
+        tot_quote = sum(float(t.get("price", 0.0)) * float(t.get("qty", 0.0)) for t in buy_trades)
+        return tot_quote / tot_qty

@@ -7,7 +7,7 @@ from contextlib import closing
 from datetime import datetime
 
 from .config import DISPLAY_ZONE, load_config
-from .engine import poll_once, run_daemon, run_hourly_cycle
+from .engine import _make_live_client, poll_once, run_daemon, run_hourly_cycle
 from .storage import get_realized_summary, load_open_positions, open_db
 
 
@@ -40,8 +40,8 @@ def cmd_status(refresh: bool = True) -> None:
 
     print("=" * 98)
     print(
-        f"1h 山寨破位纯空（donchian_short_live · DRY_RUN）状态总览 | Top {cfg.top_n} (剔4币) | "
-        f"{cfg.donchian_len}h 破位 | {cfg.max_slots}槽×{cfg.slot_notional_usd:.0f}U | ETH DVOL双排雷"
+        f"1h 山寨破位纯空（donchian_short_live · {cfg.mode}）状态总览 | Top {cfg.top_n} | "
+        f"{cfg.donchian_len}h 破位 | {cfg.max_slots}槽×{cfg.slot_notional_usd:.0f}U ({cfg.target_leverage}x {cfg.margin_type}) | ETH DVOL双排雷"
     )
     print("=" * 98)
     print(
@@ -99,15 +99,29 @@ def cmd_status(refresh: bool = True) -> None:
                 print(f"    -平:  {g['closed_detail']}")
 
 
+def cmd_check() -> None:
+    cfg = load_config()
+    client = _make_live_client(cfg)
+    acc = client.get_account_summary()
+    hedge = client.read_hedge_mode()
+    positions = client.get_all_short_positions()
+    print(
+        f"OK | mode={cfg.mode} | hedge_mode={hedge} | "
+        f"wallet={acc['wallet_balance']:.2f}U | avail={acc['available_balance']:.2f}U | "
+        f"equity={acc['margin_balance']:.2f}U | open_positions={len(positions)}"
+    )
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="1h 山寨破位纯空（Donchian Short + DVOL双排雷）轻量模拟观察服务")
+    parser = argparse.ArgumentParser(description="1h 山寨破位纯空（Donchian Short + DVOL双排雷）服务")
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_once = sub.add_parser("once", help="立即执行一次 1h 门控检查与破位扫描")
     p_once.add_argument("--force", action="store_true", help="忽略当前小时去重强制执行")
     p_once.add_argument("--no-notify", action="store_true", help="本次不发送企业微信推送")
-    sub.add_parser("run", help="启动常驻 DRY_RUN 轻量模拟观察循环")
+    sub.add_parser("run", help="启动常驻运行循环（按 DONCHIAN_MODE 决定 DRY_RUN/LIVE）")
     p_st = sub.add_parser("status", help="查看当前空单持仓、历史流水、门控状态与净值")
     p_st.add_argument("--no-refresh", action="store_true", help="不拉实时价格，直接读本地库")
+    sub.add_parser("check", help="校验实盘子账户 API 连通性、余额与持仓模式（只读不下单）")
 
     args = parser.parse_args()
     cfg = load_config()
@@ -117,6 +131,8 @@ def main() -> None:
         run_daemon(cfg)
     elif args.cmd == "status":
         cmd_status(refresh=not args.no_refresh)
+    elif args.cmd == "check":
+        cmd_check()
 
 
 if __name__ == "__main__":

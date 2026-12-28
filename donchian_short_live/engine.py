@@ -1,18 +1,23 @@
-"""1h 山寨破位纯空轻量模拟观察引擎（整点 +35s 扫描信号 + 每 60s 盯盘追踪移动止损与资费）。"""
+"""1h 山寨破位纯空引擎（支持 DRY_RUN 模拟与 LIVE 实盘：整点 +35s 扫描信号 + 每 60s 对账与移动止损）。"""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from decimal import Decimal
 from time import sleep
+import time
 
 from .config import CLOSE_DELAY, DISPLAY_ZONE, POLL_INTERVAL_SECONDS, RuntimeConfig
 from .exchange import (
+    DonchianFuturesClient,
+    ExchangeApiError,
     _make_session,
     evaluate_eth_macro_vol_gate,
     fetch_closed_1h_bars,
     fetch_closed_4h_closes,
     fetch_premium_index_map,
     fetch_top_universe_symbols,
+    round_qty_down,
 )
 from .notify import send_wecom
 from .storage import (
@@ -65,6 +70,160 @@ def _calc_hold_hours(opened_at_iso: str, now_utc: datetime) -> float:
         return 0.0
 
 
+def _make_live_client(cfg: RuntimeConfig) -> DonchianFuturesClient:
+    if not cfg.binance_api_key or not cfg.binance_api_secret:
+        raise RuntimeError("LIVE 模式缺少 DONCHIAN_BINANCE_API_KEY / HONEY_BINANCE_API_KEY 配置")
+    return DonchianFuturesClient(cfg.binance_api_key, cfg.binance_api_secret, proxy=cfg.proxy)
+
+
+def _cid(prefix: str, symbol: str) -> str:
+    clean_sym = "".join(ch for ch in symbol if ch.isalnum())[:12]
+    return f"dc_{prefix}_{clean_sym}_{int(time.time() * 1000) % 10_000_000}"
+
+
+def _reconcile_live_positions(
+    cfg: RuntimeConfig,
+    client: DonchianFuturesClient,
+    open_positions: dict[str, OpenPosition],
+    prem_map: dict[str, tuple[float, float]],
+    now_utc: datetime,
+    now_iso: str,
+    *,
+    settle_funding: bool = False,
+    send_notify: bool = True,
+) -> list[str]:
+    """实盘持仓对账：检测服务端止损成交、执行 72h 超时市价平仓、推进移动止损条件单。"""
+    if not open_positions:
+        return []
+
+    ex_positions = client.get_all_short_positions()
+    closed_strs: list[str] = []
+
+    for sym, pos in list(open_positions.items()):
+        hold_h = _calc_hold_hours(pos.opened_at, now_utc)
+        mp, fr = prem_map.get(sym, (pos.last_mark_price or pos.entry_price, 0.0))
+        ex_pos = ex_positions.get(sym)
+
+        # 1. 交易所已无空头持仓 -> 服务端硬止损/移动止损已成交（或人工已平）
+        if ex_pos is None or ex_pos["side"] != "SHORT":
+            exit_px = client.fetch_recent_buy_close_price(sym, pos.opened_bar_ms)
+            if exit_px is None or exit_px <= 0:
+                exit_px = pos.stop_price if pos.stop_price > 0 else mp
+            if pos.sl_order_id:
+                try:
+                    client.cancel_algo_order(pos.sl_order_id)
+                except ExchangeApiError:
+                    pass
+            is_trailed = pos.stop_price < pos.entry_price
+            reason = "TRAIL_STOP" if is_trailed else "HARD_STOP"
+            net = close_position_and_record(
+                pos,
+                exit_price=exit_px,
+                closed_at=now_iso,
+                hold_hours=hold_h,
+                taker_fee_rate=cfg.taker_fee_rate,
+                reason=reason,
+                path=cfg.db_path,
+            )
+            closed_strs.append(f"{sym}({reason},{net:+.2f}U)")
+            print(
+                f"[{_fmt_bj(now_utc)}] [实盘平空·{reason}] {sym:12s} @ {exit_px:.6g} "
+                f"(SL={pos.stop_price:.6g}) | net={net:+.2f} U",
+                flush=True,
+            )
+            if send_notify:
+                send_wecom(
+                    cfg.wecom_webhook_url,
+                    f"实盘止损已成交：{sym} ({reason})",
+                    [
+                        f"时间：`{_fmt_bj(now_utc)}`（持仓 `{hold_h:.1f}h`）",
+                        f"空单：`{sym}` 入场 `{pos.entry_price:.6g}` → 平仓 `{exit_px:.6g}`（SL `{pos.stop_price:.6g}`）",
+                        f"本笔预估净盈亏：**`{net:+.2f} U`**",
+                    ],
+                    mode=cfg.mode,
+                )
+            open_positions.pop(sym, None)
+            continue
+
+        # 2. 仍在仓 -> 更新标的价格与资费
+        if ex_pos["mark_price"] > 0:
+            mp = ex_pos["mark_price"]
+        if settle_funding:
+            pos.funding_pnl_usd += (mp * float(ex_pos["qty"])) * fr
+
+        # 3. 检查 72h 超时强平
+        if hold_h >= cfg.max_hold_hours:
+            if pos.sl_order_id:
+                try:
+                    client.cancel_algo_order(pos.sl_order_id)
+                except ExchangeApiError:
+                    pass
+            try:
+                close_res = client.close_market_short(
+                    symbol=sym,
+                    quantity=ex_pos["qty"],
+                    client_order_id=_cid("to", sym),
+                )
+                exit_px = close_res["avg_price"]
+                net = close_position_and_record(
+                    pos,
+                    exit_price=exit_px,
+                    closed_at=now_iso,
+                    hold_hours=hold_h,
+                    taker_fee_rate=cfg.taker_fee_rate,
+                    reason="TIMEOUT_72H",
+                    path=cfg.db_path,
+                )
+                closed_strs.append(f"{sym}(TIMEOUT,{net:+.2f}U)")
+                print(f"[{_fmt_bj(now_utc)}] [实盘平空·超时72h] {sym:12s} @ {exit_px:.6g} | net={net:+.2f} U", flush=True)
+                open_positions.pop(sym, None)
+                continue
+            except ExchangeApiError as exc:
+                print(f"[{_fmt_bj(now_utc)}] [实盘超时平仓失败] {sym}: {exc}", flush=True)
+
+        # 4. 推进移动止损（先挂新单再撤旧单，确保任何时刻都不裸奔）
+        new_stop, new_low = update_short_trailing_stop(
+            current_stop=pos.stop_price,
+            lowest_price=pos.lowest_price,
+            new_low=mp,
+            atr14=pos.atr14,
+            trail_atr=cfg.trail_atr,
+        )
+        pos.lowest_price = new_low
+        need_new_sl = (not pos.sl_order_id) or (new_stop < pos.stop_price * (1.0 - cfg.trail_modify_min_pct))
+        if need_new_sl:
+            target_sl = new_stop if new_stop < pos.stop_price else pos.stop_price
+            if target_sl > mp * 1.001:
+                try:
+                    sl_res = client.place_short_sl_stop_market(
+                        symbol=sym,
+                        quantity=ex_pos["qty"],
+                        stop_price=target_sl,
+                        client_order_id=_cid("sl", sym),
+                    )
+                    old_sl_id = pos.sl_order_id
+                    pos.sl_order_id = sl_res["order_id"]
+                    pos.stop_price = sl_res["stop_price"]
+                    if old_sl_id and old_sl_id != pos.sl_order_id:
+                        try:
+                            client.cancel_algo_order(old_sl_id)
+                        except ExchangeApiError:
+                            pass
+                    print(
+                        f"[{_fmt_bj(now_utc)}] [实盘改挂移动止损] {sym:12s} SL -> {pos.stop_price:.6g} "
+                        f"(low={pos.lowest_price:.6g}, algoId={pos.sl_order_id})",
+                        flush=True,
+                    )
+                except ExchangeApiError as exc:
+                    print(f"[{_fmt_bj(now_utc)}] [实盘挂/改止损失败] {sym}: {exc}", flush=True)
+
+        pos.last_mark_price = mp
+        pos.unrealized_pnl_usd = float(ex_pos["unrealized_pnl"])
+        upsert_open_position(pos, path=cfg.db_path)
+
+    return closed_strs
+
+
 def run_hourly_cycle(cfg: RuntimeConfig, *, force: bool = False, send_notify: bool = True) -> dict:
     """执行一次整点 1h 扫描：先校验现有持仓（止损/移动止损/72h超时），再按 ETH DVOL 门控筛新空单。"""
     now_utc = datetime.now(UTC)
@@ -80,68 +239,82 @@ def run_hourly_cycle(cfg: RuntimeConfig, *, force: bool = False, send_notify: bo
     prem_map = fetch_premium_index_map(cfg.proxy)
     open_positions = load_open_positions(cfg.db_path)
     closed_strs: list[str] = []
+    live_client = _make_live_client(cfg) if cfg.mode == "LIVE" else None
 
-    # 1. 先检查已有持仓在刚收盘 1h K 线上的止损 / 移动止损 / 72h 超时（先损后更新移动止损，与回测严格一致）
-    for sym, pos in list(open_positions.items()):
-        hold_h = _calc_hold_hours(pos.opened_at, now_utc)
-        mp = prem_map.get(sym, (pos.last_mark_price or pos.entry_price, 0.0))[0]
-        try:
-            bars_1h = fetch_closed_1h_bars(session, sym, limit=4, now_ms=now_ms)
-            sleep(0.03)
-        except Exception:
-            bars_1h = []
-
-        last_bar = bars_1h[-1] if bars_1h else None
-        bar_high = max(last_bar.high, mp) if last_bar else mp
-        bar_low = min(last_bar.low, mp) if last_bar else mp
-        is_trailed = pos.stop_price < pos.entry_price
-
-        if is_short_stop_hit(bar_high, pos.stop_price):
-            exit_px = pos.stop_price * (1.0 + cfg.stop_slippage)
-            reason = "TRAIL_STOP" if is_trailed else "HARD_STOP"
-            net = close_position_and_record(
-                pos,
-                exit_price=exit_px,
-                closed_at=now_iso,
-                hold_hours=hold_h,
-                taker_fee_rate=cfg.taker_fee_rate,
-                reason=reason,
-                path=cfg.db_path,
+    # 1. 先检查已有持仓：LIVE 模式对账交易所持仓与条件单；DRY_RUN 模式按 1h K 线模拟止损/移动止损/超时
+    if live_client is not None:
+        closed_strs.extend(
+            _reconcile_live_positions(
+                cfg,
+                live_client,
+                open_positions,
+                prem_map,
+                now_utc,
+                now_iso,
+                settle_funding=False,
+                send_notify=send_notify,
             )
-            closed_strs.append(f"{sym}({reason},{net:+.2f}U)")
-            print(f"  [平空·{reason}] {sym:12s} @ {exit_px:.6g} (SL={pos.stop_price:.6g}) | net={net:+.2f} U", flush=True)
-            open_positions.pop(sym, None)
-            continue
-
-        # 未触发止损 -> 先更新最低价与移动止损
-        new_stop, new_low = update_short_trailing_stop(
-            current_stop=pos.stop_price,
-            lowest_price=pos.lowest_price,
-            new_low=bar_low,
-            atr14=pos.atr14,
-            trail_atr=cfg.trail_atr,
         )
-        pos.stop_price = new_stop
-        pos.lowest_price = new_low
+    else:
+        for sym, pos in list(open_positions.items()):
+            hold_h = _calc_hold_hours(pos.opened_at, now_utc)
+            mp = prem_map.get(sym, (pos.last_mark_price or pos.entry_price, 0.0))[0]
+            try:
+                bars_1h = fetch_closed_1h_bars(session, sym, limit=4, now_ms=now_ms)
+                sleep(0.03)
+            except Exception:
+                bars_1h = []
 
-        if hold_h >= cfg.max_hold_hours:
-            net = close_position_and_record(
-                pos,
-                exit_price=mp,
-                closed_at=now_iso,
-                hold_hours=hold_h,
-                taker_fee_rate=cfg.taker_fee_rate,
-                reason="TIMEOUT_72H",
-                path=cfg.db_path,
+            last_bar = bars_1h[-1] if bars_1h else None
+            bar_high = max(last_bar.high, mp) if last_bar else mp
+            bar_low = min(last_bar.low, mp) if last_bar else mp
+            is_trailed = pos.stop_price < pos.entry_price
+
+            if is_short_stop_hit(bar_high, pos.stop_price):
+                exit_px = pos.stop_price * (1.0 + cfg.stop_slippage)
+                reason = "TRAIL_STOP" if is_trailed else "HARD_STOP"
+                net = close_position_and_record(
+                    pos,
+                    exit_price=exit_px,
+                    closed_at=now_iso,
+                    hold_hours=hold_h,
+                    taker_fee_rate=cfg.taker_fee_rate,
+                    reason=reason,
+                    path=cfg.db_path,
+                )
+                closed_strs.append(f"{sym}({reason},{net:+.2f}U)")
+                print(f"  [平空·{reason}] {sym:12s} @ {exit_px:.6g} (SL={pos.stop_price:.6g}) | net={net:+.2f} U", flush=True)
+                open_positions.pop(sym, None)
+                continue
+
+            new_stop, new_low = update_short_trailing_stop(
+                current_stop=pos.stop_price,
+                lowest_price=pos.lowest_price,
+                new_low=bar_low,
+                atr14=pos.atr14,
+                trail_atr=cfg.trail_atr,
             )
-            closed_strs.append(f"{sym}(TIMEOUT,{net:+.2f}U)")
-            print(f"  [平空·超时72h] {sym:12s} @ {mp:.6g} | net={net:+.2f} U", flush=True)
-            open_positions.pop(sym, None)
-            continue
+            pos.stop_price = new_stop
+            pos.lowest_price = new_low
 
-        pos.last_mark_price = mp
-        pos.unrealized_pnl_usd = calc_short_unrealized_pnl(pos.entry_price, mp, pos.qty)
-        upsert_open_position(pos, path=cfg.db_path)
+            if hold_h >= cfg.max_hold_hours:
+                net = close_position_and_record(
+                    pos,
+                    exit_price=mp,
+                    closed_at=now_iso,
+                    hold_hours=hold_h,
+                    taker_fee_rate=cfg.taker_fee_rate,
+                    reason="TIMEOUT_72H",
+                    path=cfg.db_path,
+                )
+                closed_strs.append(f"{sym}(TIMEOUT,{net:+.2f}U)")
+                print(f"  [平空·超时72h] {sym:12s} @ {mp:.6g} | net={net:+.2f} U", flush=True)
+                open_positions.pop(sym, None)
+                continue
+
+            pos.last_mark_price = mp
+            pos.unrealized_pnl_usd = calc_short_unrealized_pnl(pos.entry_price, mp, pos.qty)
+            upsert_open_position(pos, path=cfg.db_path)
 
     # 2. 评估 ETH 宏观波动率双排雷门控（每小时记录状态，门控拦截时跳过新开仓扫描以省流量）
     gate = evaluate_eth_macro_vol_gate(cfg, now_utc)
@@ -180,43 +353,147 @@ def run_hourly_cycle(cfg: RuntimeConfig, *, force: bool = False, send_notify: bo
             max_slots=cfg.max_slots,
             same_bar_max_entries=cfg.same_bar_max_entries,
         )
-        for sig in chosen:
-            ep = prem_map.get(sig.symbol, (sig.close_price, 0.0))[0]
-            if ep <= 0:
-                continue
-            qty = cfg.slot_notional_usd / ep
-            sl = compute_initial_short_stop(ep, sig.atr14, cfg.sl_atr)
-            margin_usd = cfg.slot_notional_usd / cfg.target_leverage
-            pos = OpenPosition(
-                symbol=sig.symbol,
-                entry_price=ep,
-                stop_price=sl,
-                initial_stop_price=sl,
-                lowest_price=ep,
-                atr14=sig.atr14,
-                notional_usd=cfg.slot_notional_usd,
-                qty=qty,
-                leverage=cfg.target_leverage,
-                margin_usd=margin_usd,
-                opened_at=now_iso,
-                opened_bar_ms=sig.bar_open_ms,
-                entry_vol_rank=sig.vol_rank,
-                entry_vol_ratio=sig.vol_ratio,
-                entry_tbr=sig.tbr,
-                funding_pnl_usd=0.0,
-                last_mark_price=ep,
-                unrealized_pnl_usd=0.0,
-            )
-            upsert_open_position(pos, path=cfg.db_path)
-            open_positions[sig.symbol] = pos
-            opened_strs.append(
-                f"{sig.symbol}(@{ep:.6g},SL={sl:.6g},vol={sig.vol_ratio:.1f}x,tbr={sig.tbr*100:.0f}%)"
-            )
-            print(
-                f"  [开空] {sig.symbol:12s} @ {ep:.6g} | {cfg.slot_notional_usd:.0f}U ({cfg.target_leverage}x) | "
-                f"SL={sl:.6g} | Rank={sig.vol_rank} | vol={sig.vol_ratio:.2f}x | tbr={sig.tbr*100:.1f}%",
-                flush=True,
-            )
+        if live_client is not None and chosen:
+            acc = live_client.get_account_summary()
+            avail_usdt = acc["available_balance"]
+            ex_pos_map = live_client.get_all_short_positions()
+            for sig in chosen:
+                if sig.symbol in ex_pos_map:
+                    print(f"  [实盘跳过] {sig.symbol} 交易所已有持仓，避免重复开仓", flush=True)
+                    continue
+                ep_est = prem_map.get(sig.symbol, (sig.close_price, 0.0))[0]
+                if ep_est <= 0:
+                    continue
+                try:
+                    filt = live_client.get_symbol_filter(sig.symbol)
+                    qty_dec = round_qty_down(cfg.slot_notional_usd / ep_est, filt.step_size)
+                    est_notional = float(qty_dec) * ep_est
+                    if qty_dec < filt.min_qty or est_notional < filt.min_notional:
+                        print(
+                            f"  [实盘跳过] {sig.symbol} 下单量 {qty_dec} ({est_notional:.1f}U) 低于最小门槛 "
+                            f"(min_qty={filt.min_qty}, min_notional={filt.min_notional})",
+                            flush=True,
+                        )
+                        continue
+                    eff_lev = live_client.ensure_symbol_settings(sig.symbol, cfg.margin_type, cfg.target_leverage)
+                    need_margin = est_notional / eff_lev
+                    if avail_usdt - need_margin < cfg.min_avail_usdt:
+                        print(
+                            f"  [实盘余额保护] 可用余额 {avail_usdt:.2f}U，开 {sig.symbol} 需 {need_margin:.2f}U "
+                            f"(底线 {cfg.min_avail_usdt:.0f}U)，停止本小时新增开仓",
+                            flush=True,
+                        )
+                        break
+
+                    order = live_client.place_market_short(
+                        symbol=sig.symbol,
+                        quantity=qty_dec,
+                        client_order_id=_cid("op", sig.symbol),
+                    )
+                    ep = order["avg_price"]
+                    exec_qty = order["executed_qty"]
+                    sl_target = max(compute_initial_short_stop(ep, sig.atr14, cfg.sl_atr), ep * 1.005)
+                    try:
+                        sl_res = live_client.place_short_sl_stop_market(
+                            symbol=sig.symbol,
+                            quantity=exec_qty,
+                            stop_price=sl_target,
+                            client_order_id=_cid("sl", sig.symbol),
+                        )
+                    except ExchangeApiError as sl_exc:
+                        # 绝不允许裸奔空单：挂止损失败立刻市价平仓回滚
+                        print(f"  [严重告警] {sig.symbol} 挂止损失败({sl_exc})，立刻市价平仓回滚！", flush=True)
+                        try:
+                            live_client.close_market_short(
+                                symbol=sig.symbol,
+                                quantity=exec_qty,
+                                client_order_id=_cid("rb", sig.symbol),
+                            )
+                        except ExchangeApiError as rb_exc:
+                            print(f"  [紧急告警] {sig.symbol} 回滚平仓也失败: {rb_exc}", flush=True)
+                        if send_notify:
+                            send_wecom(
+                                cfg.wecom_webhook_url,
+                                f"实盘挂止损失败已紧急平仓：{sig.symbol}",
+                                [f"原因：`{sl_exc}`"],
+                                mode=cfg.mode,
+                            )
+                        continue
+
+                    real_notional = float(exec_qty) * ep
+                    real_margin = real_notional / eff_lev
+                    avail_usdt -= real_margin
+                    pos = OpenPosition(
+                        symbol=sig.symbol,
+                        entry_price=ep,
+                        stop_price=sl_res["stop_price"],
+                        initial_stop_price=sl_res["stop_price"],
+                        lowest_price=ep,
+                        atr14=sig.atr14,
+                        notional_usd=real_notional,
+                        qty=float(exec_qty),
+                        leverage=eff_lev,
+                        margin_usd=real_margin,
+                        opened_at=now_iso,
+                        opened_bar_ms=sig.bar_open_ms,
+                        entry_vol_rank=sig.vol_rank,
+                        entry_vol_ratio=sig.vol_ratio,
+                        entry_tbr=sig.tbr,
+                        funding_pnl_usd=0.0,
+                        last_mark_price=ep,
+                        unrealized_pnl_usd=0.0,
+                        sl_order_id=sl_res["order_id"],
+                    )
+                    upsert_open_position(pos, path=cfg.db_path)
+                    open_positions[sig.symbol] = pos
+                    opened_strs.append(
+                        f"{sig.symbol}(@{ep:.6g},SL={pos.stop_price:.6g},{eff_lev}x,vol={sig.vol_ratio:.1f}x)"
+                    )
+                    print(
+                        f"  [实盘开空] {sig.symbol:12s} @ {ep:.6g} | {real_notional:.1f}U ({eff_lev}x {cfg.margin_type}) | "
+                        f"SL={pos.stop_price:.6g} (algoId={pos.sl_order_id}) | Rank={sig.vol_rank} | vol={sig.vol_ratio:.2f}x",
+                        flush=True,
+                    )
+                except ExchangeApiError as exc:
+                    print(f"  [实盘开空失败] {sig.symbol}: {exc}", flush=True)
+        else:
+            for sig in chosen:
+                ep = prem_map.get(sig.symbol, (sig.close_price, 0.0))[0]
+                if ep <= 0:
+                    continue
+                qty = cfg.slot_notional_usd / ep
+                sl = compute_initial_short_stop(ep, sig.atr14, cfg.sl_atr)
+                margin_usd = cfg.slot_notional_usd / cfg.target_leverage
+                pos = OpenPosition(
+                    symbol=sig.symbol,
+                    entry_price=ep,
+                    stop_price=sl,
+                    initial_stop_price=sl,
+                    lowest_price=ep,
+                    atr14=sig.atr14,
+                    notional_usd=cfg.slot_notional_usd,
+                    qty=qty,
+                    leverage=cfg.target_leverage,
+                    margin_usd=margin_usd,
+                    opened_at=now_iso,
+                    opened_bar_ms=sig.bar_open_ms,
+                    entry_vol_rank=sig.vol_rank,
+                    entry_vol_ratio=sig.vol_ratio,
+                    entry_tbr=sig.tbr,
+                    funding_pnl_usd=0.0,
+                    last_mark_price=ep,
+                    unrealized_pnl_usd=0.0,
+                )
+                upsert_open_position(pos, path=cfg.db_path)
+                open_positions[sig.symbol] = pos
+                opened_strs.append(
+                    f"{sig.symbol}(@{ep:.6g},SL={sl:.6g},vol={sig.vol_ratio:.1f}x,tbr={sig.tbr*100:.0f}%)"
+                )
+                print(
+                    f"  [开空] {sig.symbol:12s} @ {ep:.6g} | {cfg.slot_notional_usd:.0f}U ({cfg.target_leverage}x) | "
+                    f"SL={sl:.6g} | Rank={sig.vol_rank} | vol={sig.vol_ratio:.2f}x | tbr={sig.tbr*100:.1f}%",
+                    flush=True,
+                )
 
     # 3. 汇总净值并记录小时扫描日志
     refreshed = load_open_positions(cfg.db_path)
@@ -224,6 +501,13 @@ def run_hourly_cycle(cfg: RuntimeConfig, *, force: bool = False, send_notify: bo
     est_open_fee = sum(p.notional_usd for p in refreshed.values()) * cfg.taker_fee_rate
     realized = get_realized_summary(cfg.db_path)["net"]
     equity_usd = cfg.initial_capital_usd + realized + tot_unreal - est_open_fee
+    if live_client is not None:
+        try:
+            acc_after = live_client.get_account_summary()
+            if acc_after["margin_balance"] > 0:
+                equity_usd = acc_after["margin_balance"]
+        except ExchangeApiError:
+            pass
     signal_detail = ", ".join(f"{s.symbol}(v{s.vol_ratio:.1f}x,tbr{s.tbr*100:.0f}%)" for s in signals)
 
     record_scan_log(
@@ -301,6 +585,20 @@ def poll_once(cfg: RuntimeConfig, *, send_notify: bool = True) -> None:
         settle_funding = True
         set_state("last_funding_slot", fr_slot, path=cfg.db_path)
 
+    if cfg.mode == "LIVE":
+        live_client = _make_live_client(cfg)
+        _reconcile_live_positions(
+            cfg,
+            live_client,
+            positions,
+            prem_map,
+            now_utc,
+            now_iso,
+            settle_funding=settle_funding,
+            send_notify=send_notify,
+        )
+        return
+
     for pos in positions.values():
         if pos.symbol not in prem_map:
             continue
@@ -357,13 +655,14 @@ def poll_once(cfg: RuntimeConfig, *, send_notify: bool = True) -> None:
 
 
 def run_daemon(cfg: RuntimeConfig) -> None:
-    """常驻轻量模拟观察循环：启动后若本小时未扫则先扫一次，随后每 60s 盯盘、每小时整点 +35s 扫描。"""
+    """常驻循环：启动后若本小时未扫则先扫一次，随后每 60s 盯盘/对账、每小时整点 +35s 扫描。"""
+    mode_label = "实盘 LIVE" if cfg.mode == "LIVE" else "轻量模拟观察 DRY_RUN"
     print(
-        f"=== donchian_short_live 轻量模拟观察启动 ===\n"
-        f"配置: Top {cfg.top_n} (剔4实盘币) | {cfg.donchian_len}h 破位纯空 | vol>={cfg.vol_mult}x | "
+        f"=== donchian_short_live [{mode_label}] 启动 ===\n"
+        f"配置: Top {cfg.top_n} (排除{len(cfg.exclude_symbols)}币) | {cfg.donchian_len}h 破位纯空 | vol>={cfg.vol_mult}x | "
         f"TBR<={cfg.tbr_max_short*100:.0f}% | 4h EMA{cfg.ema_4h_span} | "
-        f"SL={cfg.sl_atr}x / Trail={cfg.trail_atr}x ATR | 最多{cfg.max_slots}槽×{cfg.slot_notional_usd:.0f}U | "
-        f"ETH DVOL双排雷={'开' if cfg.dvol_gate_enabled else '关'}\n"
+        f"SL={cfg.sl_atr}x / Trail={cfg.trail_atr}x ATR | 最多{cfg.max_slots}槽×{cfg.slot_notional_usd:.0f}U "
+        f"({cfg.target_leverage}x {cfg.margin_type}) | ETH DVOL双排雷={'开' if cfg.dvol_gate_enabled else '关'}\n"
         f"数据库: {cfg.db_path}",
         flush=True,
     )

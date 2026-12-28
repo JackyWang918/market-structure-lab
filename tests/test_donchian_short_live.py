@@ -262,14 +262,145 @@ def test_schedule_helpers() -> None:
 
 def test_default_config_expanded_slots_and_capital(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for key in (
+        "DONCHIAN_MODE",
         "DONCHIAN_INITIAL_CAPITAL_USD",
         "DONCHIAN_SLOT_NOTIONAL_USD",
         "DONCHIAN_MAX_SLOTS",
         "DONCHIAN_SAME_BAR_MAX_ENTRIES",
+        "DONCHIAN_EXCLUDE_SYMBOLS",
     ):
         monkeypatch.delenv(key, raising=False)
     cfg = load_config(env_path=tmp_path / "missing.env")
+    assert cfg.mode == "DRY_RUN"
     assert cfg.initial_capital_usd == pytest.approx(5000.0)
     assert cfg.slot_notional_usd == pytest.approx(200.0)
     assert cfg.max_slots == 20
     assert cfg.same_bar_max_entries == 20
+    assert "BTCUSDT" in cfg.exclude_symbols
+
+
+def test_live_config_reads_honey_keys_and_unlocks_top30(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in (
+        "DONCHIAN_MODE",
+        "DONCHIAN_BINANCE_API_KEY",
+        "DONCHIAN_BINANCE_API_SECRET",
+        "HONEY_BINANCE_API_KEY",
+        "HONEY_BINANCE_API_SECRET",
+        "DONCHIAN_EXCLUDE_SYMBOLS",
+        "DONCHIAN_LEVERAGE",
+        "DONCHIAN_MAX_SLOTS",
+        "DONCHIAN_SLOT_NOTIONAL_USD",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "DONCHIAN_MODE=LIVE\n"
+        "HONEY_BINANCE_API_KEY=test_k\n"
+        "HONEY_BINANCE_API_SECRET=test_s\n"
+        "DONCHIAN_LEVERAGE=10\n"
+        "DONCHIAN_MAX_SLOTS=10\n"
+        "DONCHIAN_SLOT_NOTIONAL_USD=100\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(env_path=env_file)
+    assert cfg.mode == "LIVE"
+    assert cfg.binance_api_key == "test_k"
+    assert cfg.binance_api_secret == "test_s"
+    assert cfg.target_leverage == 10
+    assert cfg.max_slots == 10
+    assert cfg.slot_notional_usd == pytest.approx(100.0)
+    assert cfg.margin_type == "CROSSED"
+    # LIVE 独立子账户解锁完整 Top 30（不再排除 BTC/ETH/SOL/ZEC，仅排除稳定币/商品）
+    assert "BTCUSDT" not in cfg.exclude_symbols
+    assert "ETHUSDT" not in cfg.exclude_symbols
+    assert "USDCUSDT" in cfg.exclude_symbols
+
+
+def test_live_reconcile_trailing_stop_and_external_stop_close(tmp_path: Path) -> None:
+    from decimal import Decimal
+    from donchian_short_live.config import RuntimeConfig
+    from donchian_short_live.engine import _reconcile_live_positions
+    from donchian_short_live.exchange import round_price_tick, round_qty_down
+
+    assert round_qty_down(12.3456, Decimal("0.1")) == Decimal("12.3")
+    assert round_price_tick(1.23456, Decimal("0.001")) == Decimal("1.235")
+
+    db = tmp_path / "live.sqlite3"
+    cfg = RuntimeConfig(mode="LIVE", db_path=db, trail_atr=3.5, trail_modify_min_pct=0.002)
+
+    pos = OpenPosition(
+        symbol="AVAXUSDT",
+        entry_price=10.0,
+        stop_price=10.4,
+        initial_stop_price=10.4,
+        lowest_price=10.0,
+        atr14=0.2,
+        notional_usd=100.0,
+        qty=10.0,
+        leverage=10,
+        margin_usd=10.0,
+        opened_at="2026-12-28T01:00:00+00:00",
+        opened_bar_ms=1_798_419_600_000,
+        entry_vol_rank=12,
+        entry_vol_ratio=2.0,
+        entry_tbr=0.38,
+        sl_order_id="algo_old_1",
+    )
+    upsert_open_position(pos, path=db)
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.ex_pos: dict[str, dict] = {
+                "AVAXUSDT": {
+                    "side": "SHORT",
+                    "qty": Decimal("10"),
+                    "entry_price": 10.0,
+                    "mark_price": 9.0,
+                    "unrealized_pnl": 10.0,
+                }
+            }
+            self.placed_sl: list[float] = []
+            self.cancelled: list[str] = []
+
+        def get_all_short_positions(self) -> dict[str, dict]:
+            return dict(self.ex_pos)
+
+        def place_short_sl_stop_market(self, *, symbol: str, quantity: Decimal, stop_price: float, client_order_id: str) -> dict:
+            self.placed_sl.append(stop_price)
+            return {"order_id": "algo_new_2", "stop_price": round(stop_price, 4)}
+
+        def cancel_algo_order(self, order_id: str | None) -> bool:
+            if order_id:
+                self.cancelled.append(order_id)
+            return True
+
+        def fetch_recent_buy_close_price(self, symbol: str, start_time_ms: int) -> float | None:
+            return 9.71
+
+    client = FakeClient()
+    now_utc = datetime(2026, 12, 28, 4, 0, tzinfo=UTC)
+    open_map = load_open_positions(path=db)
+
+    # 1. 跌到 9.0 -> 移动止损下移至 9.0 + 3.5*0.2 = 9.7 < 10.4 -> 先挂新单再撤旧单
+    closed1 = _reconcile_live_positions(
+        cfg, client, open_map, {"AVAXUSDT": (9.0, 0.0)}, now_utc, now_utc.isoformat(), send_notify=False  # type: ignore[arg-type]
+    )
+    assert closed1 == []
+    assert client.placed_sl == [pytest.approx(9.7)]
+    assert client.cancelled == ["algo_old_1"]
+    reloaded = load_open_positions(path=db)
+    assert reloaded["AVAXUSDT"].sl_order_id == "algo_new_2"
+    assert reloaded["AVAXUSDT"].stop_price == pytest.approx(9.7)
+
+    # 2. 交易所止损触发，仓位归零 -> 记为 TRAIL_STOP 并按 userTrades 均价 9.71 结账
+    client.ex_pos.clear()
+    closed2 = _reconcile_live_positions(
+        cfg, client, reloaded, {"AVAXUSDT": (9.72, 0.0)}, now_utc, now_utc.isoformat(), send_notify=False  # type: ignore[arg-type]
+    )
+    assert len(closed2) == 1
+    assert "TRAIL_STOP" in closed2[0]
+    assert load_open_positions(path=db) == {}
+    real = get_realized_summary(path=db)
+    assert real["count"] == 1.0
+    assert real["wins"] == 1.0
+

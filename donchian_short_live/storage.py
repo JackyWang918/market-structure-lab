@@ -30,6 +30,7 @@ class OpenPosition:
     funding_pnl_usd: float = 0.0
     last_mark_price: float = 0.0
     unrealized_pnl_usd: float = 0.0
+    sl_order_id: str = ""
 
 
 def open_db(path: Path = DB_PATH) -> sqlite3.Connection:
@@ -58,10 +59,14 @@ def open_db(path: Path = DB_PATH) -> sqlite3.Connection:
             entry_tbr REAL NOT NULL,
             funding_pnl_usd REAL NOT NULL DEFAULT 0.0,
             last_mark_price REAL NOT NULL DEFAULT 0.0,
-            unrealized_pnl_usd REAL NOT NULL DEFAULT 0.0
+            unrealized_pnl_usd REAL NOT NULL DEFAULT 0.0,
+            sl_order_id TEXT NOT NULL DEFAULT ''
         )
         """
     )
+    cols = {r[1] for r in db.execute("PRAGMA table_info(open_positions)").fetchall()}
+    if "sl_order_id" not in cols:
+        db.execute("ALTER TABLE open_positions ADD COLUMN sl_order_id TEXT NOT NULL DEFAULT ''")
     db.execute(
         """
         CREATE TABLE IF NOT EXISTS closed_trades (
@@ -144,6 +149,7 @@ def load_open_positions(path: Path = DB_PATH) -> dict[str, OpenPosition]:
             funding_pnl_usd=float(r["funding_pnl_usd"]),
             last_mark_price=float(r["last_mark_price"]),
             unrealized_pnl_usd=float(r["unrealized_pnl_usd"]),
+            sl_order_id=str(r["sl_order_id"] or ""),
         )
         for r in rows
     }
@@ -157,8 +163,8 @@ def upsert_open_position(pos: OpenPosition, path: Path = DB_PATH) -> None:
             (symbol, entry_price, stop_price, initial_stop_price, lowest_price, atr14,
              notional_usd, qty, leverage, margin_usd, opened_at, opened_bar_ms,
              entry_vol_rank, entry_vol_ratio, entry_tbr,
-             funding_pnl_usd, last_mark_price, unrealized_pnl_usd)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             funding_pnl_usd, last_mark_price, unrealized_pnl_usd, sl_order_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 pos.symbol,
@@ -179,6 +185,7 @@ def upsert_open_position(pos: OpenPosition, path: Path = DB_PATH) -> None:
                 pos.funding_pnl_usd,
                 pos.last_mark_price,
                 pos.unrealized_pnl_usd,
+                pos.sl_order_id,
             ),
         )
         db.commit()

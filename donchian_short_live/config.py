@@ -20,12 +20,8 @@ DB_PATH = DATA_DIR / "donchian_short_live.sqlite3"
 BINANCE_URL = "https://fapi.binance.com"
 DISPLAY_ZONE = ZoneInfo("Asia/Shanghai")
 
-# 剔除实盘主线/H3b 已有核心币（ETH/BTC/SOL/ZEC）以及稳定币/商品/指数合约
-DEFAULT_EXCLUDE_SYMBOLS: tuple[str, ...] = (
-    "ETHUSDT",
-    "BTCUSDT",
-    "SOLUSDT",
-    "ZECUSDT",
+# 独立子账户 LIVE 模式默认仅排除稳定币/商品/指数合约（解锁完整 Top 30）
+LIVE_EXCLUDE_SYMBOLS: tuple[str, ...] = (
     "USDCUSDT",
     "USDEUSDT",
     "FDUSDUSDT",
@@ -39,6 +35,14 @@ DEFAULT_EXCLUDE_SYMBOLS: tuple[str, ...] = (
     "BTCDOMUSDT",
     "DEFIUSDT",
 )
+
+# DRY_RUN 默认额外剔除主账户实盘 4 币（ETH/BTC/SOL/ZEC）
+DEFAULT_EXCLUDE_SYMBOLS: tuple[str, ...] = (
+    "ETHUSDT",
+    "BTCUSDT",
+    "SOLUSDT",
+    "ZECUSDT",
+) + LIVE_EXCLUDE_SYMBOLS
 
 # 经 5 年 95 币纯样本外验证的核心参数（连续 5 年全正宽高原）
 DEFAULT_TOP_N = 30                      # 滚动 30d 成交额 Top 30（已剔除上述排除币）
@@ -60,6 +64,9 @@ DEFAULT_SLOT_NOTIONAL_USD = 200.0       # 单槽 200 U（本金 4%）
 DEFAULT_MAX_SLOTS = 20                  # 最多同时持 20 槽空单（最大敞口 4000 U = 80%）
 DEFAULT_SAME_BAR_MAX_ENTRIES = 20       # 同小时最多新开 20 币（不额外限流，直到满 20 槽）
 DEFAULT_TARGET_LEVERAGE = 5             # 展示保证金口径（5x 逐仓，单槽占 40 U，满仓占 800 U）
+DEFAULT_MARGIN_TYPE = "CROSSED"         # 实盘默认全仓（避免 10x 逐仓被高波山寨插针抢在止损前强平）
+DEFAULT_MIN_AVAIL_USDT = 30.0           # 实盘可用保证金安全垫下限
+DEFAULT_TRAIL_MODIFY_MIN_PCT = 0.002    # 实盘移动止损至少下移 0.2% 才改挂条件单，防频繁撤挂
 
 DEFAULT_TAKER_FEE_RATE = 0.0005         # 单边 0.05%（双边 0.10%）
 DEFAULT_STOP_SLIPPAGE = 0.0010          # 止损/移动止损模拟额外滑点 0.10%
@@ -96,6 +103,9 @@ class RuntimeConfig:
     max_slots: int = DEFAULT_MAX_SLOTS
     same_bar_max_entries: int = DEFAULT_SAME_BAR_MAX_ENTRIES
     target_leverage: int = DEFAULT_TARGET_LEVERAGE
+    margin_type: str = DEFAULT_MARGIN_TYPE
+    min_avail_usdt: float = DEFAULT_MIN_AVAIL_USDT
+    trail_modify_min_pct: float = DEFAULT_TRAIL_MODIFY_MIN_PCT
     taker_fee_rate: float = DEFAULT_TAKER_FEE_RATE
     stop_slippage: float = DEFAULT_STOP_SLIPPAGE
     dvol_gate_enabled: bool = DEFAULT_DVOL_GATE_ENABLED
@@ -104,6 +114,8 @@ class RuntimeConfig:
     dvol_min_spread_rv7: float = DEFAULT_DVOL_MIN_SPREAD_RV7
     rv7_fallback_max_pct: float = DEFAULT_RV7_FALLBACK_MAX_PCT
     exclude_symbols: tuple[str, ...] = DEFAULT_EXCLUDE_SYMBOLS
+    binance_api_key: str = ""
+    binance_api_secret: str = ""
     wecom_webhook_url: str = ""
     proxy: str = ""
     db_path: Path = DB_PATH
@@ -136,8 +148,21 @@ def load_config(env_path: Path = ENV_PATH) -> RuntimeConfig:
             return False
         return default
 
+    mode = get("DONCHIAN_MODE", "DRY_RUN").upper()
+    if mode not in ("DRY_RUN", "LIVE"):
+        mode = "DRY_RUN"
+
+    raw_excl = get("DONCHIAN_EXCLUDE_SYMBOLS", "")
+    if raw_excl:
+        exclude_symbols = tuple(s.strip().upper() for s in raw_excl.split(",") if s.strip())
+    else:
+        exclude_symbols = LIVE_EXCLUDE_SYMBOLS if mode == "LIVE" else DEFAULT_EXCLUDE_SYMBOLS
+
+    raw_db = get("DONCHIAN_DB_PATH", "")
+    db_path = Path(raw_db) if raw_db else DB_PATH
+
     return RuntimeConfig(
-        mode="DRY_RUN",
+        mode=mode,
         top_n=get_int("DONCHIAN_TOP_N", DEFAULT_TOP_N),
         prefilter_top_n=get_int("DONCHIAN_PREFILTER_TOP_N", DEFAULT_PREFILTER_TOP_N),
         min_listing_days=get_int("DONCHIAN_MIN_LISTING_DAYS", DEFAULT_MIN_LISTING_DAYS),
@@ -154,6 +179,9 @@ def load_config(env_path: Path = ENV_PATH) -> RuntimeConfig:
         max_slots=get_int("DONCHIAN_MAX_SLOTS", DEFAULT_MAX_SLOTS),
         same_bar_max_entries=get_int("DONCHIAN_SAME_BAR_MAX_ENTRIES", DEFAULT_SAME_BAR_MAX_ENTRIES),
         target_leverage=max(1, get_int("DONCHIAN_LEVERAGE", DEFAULT_TARGET_LEVERAGE)),
+        margin_type=get("DONCHIAN_MARGIN_TYPE", DEFAULT_MARGIN_TYPE).upper() or DEFAULT_MARGIN_TYPE,
+        min_avail_usdt=get_float("DONCHIAN_MIN_AVAIL_USDT", DEFAULT_MIN_AVAIL_USDT),
+        trail_modify_min_pct=get_float("DONCHIAN_TRAIL_MODIFY_MIN_PCT", DEFAULT_TRAIL_MODIFY_MIN_PCT),
         taker_fee_rate=get_float("DONCHIAN_TAKER_FEE_RATE", DEFAULT_TAKER_FEE_RATE),
         stop_slippage=get_float("DONCHIAN_STOP_SLIPPAGE", DEFAULT_STOP_SLIPPAGE),
         dvol_gate_enabled=get_bool("DONCHIAN_DVOL_GATE_ENABLED", DEFAULT_DVOL_GATE_ENABLED),
@@ -161,6 +189,10 @@ def load_config(env_path: Path = ENV_PATH) -> RuntimeConfig:
         dvol_max_pct=get_float("DONCHIAN_DVOL_MAX_PCT", DEFAULT_DVOL_MAX_PCT),
         dvol_min_spread_rv7=get_float("DONCHIAN_DVOL_MIN_SPREAD_RV7", DEFAULT_DVOL_MIN_SPREAD_RV7),
         rv7_fallback_max_pct=get_float("DONCHIAN_RV7_FALLBACK_MAX_PCT", DEFAULT_RV7_FALLBACK_MAX_PCT),
+        exclude_symbols=exclude_symbols,
+        binance_api_key=get("DONCHIAN_BINANCE_API_KEY") or get("HONEY_BINANCE_API_KEY"),
+        binance_api_secret=get("DONCHIAN_BINANCE_API_SECRET") or get("HONEY_BINANCE_API_SECRET"),
         wecom_webhook_url=get("DONCHIAN_WECOM_WEBHOOK_URL") or get("WECOM_WEBHOOK_URL"),
         proxy=get("HTTPS_PROXY") or get("HTTP_PROXY"),
+        db_path=db_path,
     )
