@@ -1849,20 +1849,75 @@ def _render_zec_live_body(mirror_db: Path, local_db: Path) -> None:
         st.caption("已启动挂单，等待首笔实盘成交。")
 
 
+def load_donchian_live_summary(db_path: Path) -> dict | None:
+    """只读汇总 1h 破位纯空（子账户实盘）独立收益、持仓与账户净值。"""
+    if not db_path.is_file():
+        return None
+    with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "open_positions" not in tables or "closed_trades" not in tables:
+            return None
+        open_rows = [dict(r) for r in conn.execute("SELECT * FROM open_positions ORDER BY opened_at, symbol").fetchall()]
+        closed_rows = [dict(r) for r in conn.execute("SELECT * FROM closed_trades ORDER BY id DESC LIMIT 200").fetchall()]
+        scan_row = (
+            dict(conn.execute("SELECT * FROM scan_logs ORDER BY id DESC LIMIT 1").fetchone())
+            if "scan_logs" in tables and conn.execute("SELECT 1 FROM scan_logs LIMIT 1").fetchone()
+            else None
+        )
+        runtime_meta: dict = {}
+        if "state" in tables:
+            meta_row = conn.execute("SELECT value FROM state WHERE key = 'runtime_meta'").fetchone()
+            if meta_row and meta_row["value"]:
+                try:
+                    runtime_meta = json.loads(meta_row["value"])
+                except Exception:
+                    runtime_meta = {}
+
+    pnls = [float(t["net_pnl_usd"]) for t in reversed(closed_rows)]
+    wr, pf, wins = _calc_pf_wr(pnls)
+    tot_unreal = sum(float(p["unrealized_pnl_usd"]) for p in open_rows)
+    tot_fee = sum(float(t["fee_usd"]) for t in closed_rows)
+    init_cap = float(runtime_meta.get("initial_capital_usd", 375.23))
+    sub_equity = float(scan_row["equity_usd"]) if (scan_row and float(scan_row.get("equity_usd") or 0.0) > 0) else (init_cap + sum(pnls) + tot_unreal)
+
+    return {
+        "db_path": db_path,
+        "mtime_ms": int(db_path.stat().st_mtime * 1000),
+        "open_positions": open_rows,
+        "open_count": len(open_rows),
+        "closed_trades": closed_rows,
+        "closed_count": len(closed_rows),
+        "wins": wins,
+        "win_rate": wr,
+        "pf": pf,
+        "realized_pnl_usd": sum(pnls),
+        "est_unreal_pnl_usd": tot_unreal,
+        "total_fee_usd": tot_fee,
+        "max_dd_usd": _calc_cum_pnl_dd(pnls),
+        "sub_equity_usd": sub_equity,
+    }
+
+
 def _render_live_overview_body(
     cfg,
     eth_db: Path,
     h3b_db: Path,
     funding_db: Path,
     zec_db: Path,
+    donchian_db: Path,
 ) -> None:
-    """实盘分策略收益与开仓记录总览（一眼对比主账户 4 条实盘策略各自收益与开平仓记录）。"""
+    """实盘分策略收益与开仓记录总览（一眼对比全部 5 条实盘策略各自收益与开平仓记录，含子账户）。"""
     eth_sum = load_eth_pulse_live_summary(eth_db if eth_db.is_file() else ETH_PULSE_LOCAL_DB)
     h3b_sum = load_h3b_mr_live_summary(h3b_db if h3b_db.is_file() else H3B_MR_LOCAL_DB)
     fs_sum = load_funding_snipe_live_summary(funding_db, cfg)
     zec_sum = load_zec_micro_live_summary(zec_db if zec_db.is_file() else ZEC_LIVE_LOCAL_DB)
+    dc_sum = load_donchian_live_summary(donchian_db if donchian_db.is_file() else DONCHIAN_LOCAL_DB)
 
-    if not any((eth_sum, h3b_sum, fs_sum, zec_sum)):
+    if not any((eth_sum, h3b_sum, fs_sum, zec_sum, dc_sum)):
         st.info("尚未拉取任何新加坡实盘镜像，请点击右上角「🔄 同步新加坡数据」。")
         return
 
@@ -1871,6 +1926,7 @@ def _render_live_overview_body(
         ("🔄 H3b 4h均值回归", h3b_sum),
         ("📡 极端资费反空", fs_sum),
         ("🎯 ZEC微观做市 (Play1)", zec_sum),
+        ("📉 1h破位纯空 (子账户)", dc_sum),
     ]
 
     total_realized = sum(s["realized_pnl_usd"] for _, s in strategies if s)
@@ -1879,6 +1935,7 @@ def _render_live_overview_body(
     total_open = sum(s["open_count"] for _, s in strategies if s)
     total_wr = (total_wins / total_closed * 100.0) if total_closed > 0 else 0.0
     wallet_eq = fs_sum["wallet_equity_usd"] if fs_sum else None
+    sub_eq = dc_sum["sub_equity_usd"] if dc_sum else None
 
     open_symbols: list[str] = []
     if eth_sum and eth_sum["active_pos"]:
@@ -1889,10 +1946,12 @@ def _render_live_overview_body(
         open_symbols.extend(t["symbol"] for t in fs_sum["open_trades"])
     if zec_sum and zec_sum["open_count"]:
         open_symbols.append("ZECUSDT")
+    if dc_sum:
+        open_symbols.extend(p["symbol"] for p in dc_sum["open_positions"])
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric(
-        "主账户实盘已实现净利（4策略）",
+        "实盘合计已实现净利（5策略）",
         f"{total_realized:+.2f} U",
         f"共平仓 {total_closed} 笔 · 综合胜率 {total_wr:.1f}%" if total_closed else "等待首笔实盘平仓",
     )
@@ -1902,14 +1961,14 @@ def _render_live_overview_body(
         ", ".join(open_symbols) if open_symbols else "当前全策略空仓",
     )
     c3.metric(
-        "主账户实盘在线快照",
-        f"{sum(1 for _, s in strategies if s)} / 4",
-        "另含独立子账户：1h破位纯空",
+        "实盘策略在线快照",
+        f"{sum(1 for _, s in strategies if s)} / 5",
+        "主账户 4 策略 + 子账户 1 策略",
     )
     c4.metric(
         "合约钱包参考余额",
         f"{wallet_eq:.2f} U" if wallet_eq is not None else "—",
-        "来自币安合约账户快照",
+        f"主账户 · 子账户 {sub_eq:.2f} U" if sub_eq is not None else "来自币安合约账户快照",
     )
 
     st.subheader("📊 各实盘策略独立收益对比")
@@ -1941,6 +2000,9 @@ def _render_live_overview_body(
             unreal_str = f"{s['est_unreal_pnl_usd']:+.2f}" if s["open_count"] else "0.00"
         elif label.startswith("🎯"):
             pos_desc = f"ZECUSDT ({s['inv_units']:+d}份)" if s["open_count"] else "空仓"
+            unreal_str = f"{s['est_unreal_pnl_usd']:+.2f}" if s["open_count"] else "0.00"
+        elif label.startswith("📉"):
+            pos_desc = ", ".join(p["symbol"] for p in s["open_positions"]) if s["open_positions"] else "空仓"
             unreal_str = f"{s['est_unreal_pnl_usd']:+.2f}" if s["open_count"] else "0.00"
         else:
             pos_desc = ", ".join(t["symbol"] for t in s["open_trades"]) if s["open_trades"] else "空仓"
@@ -2055,10 +2117,26 @@ def _render_live_overview_body(
                 "开仓时间": fmt_ts(zec_sum["mtime_ms"], with_sec=False),
             }
         )
+    if dc_sum:
+        for p in dc_sum["open_positions"]:
+            all_open_rows.append(
+                {
+                    "实盘策略": "📉 1h破位纯空(子)",
+                    "币种": p["symbol"],
+                    "方向": "🔴 空",
+                    "数量": f"{float(p['qty']):g}",
+                    "名义(U)": round(float(p["notional_usd"]), 1),
+                    "开仓价": f"{float(p['entry_price']):.6g}",
+                    "参考价": f"{float(p['last_mark_price'] or p['entry_price']):.6g}",
+                    "参考浮盈(U)": f"{float(p['unrealized_pnl_usd']):+.2f}",
+                    "止损 / 止盈": f"SL {float(p['stop_price']):.6g}",
+                    "开仓时间": _fmt_iso_bj(str(p.get("opened_at") or "")),
+                }
+            )
     if all_open_rows:
         st.dataframe(all_open_rows, use_container_width=True, hide_index=True)
     else:
-        st.caption("当前 4 条主账户实盘策略均为空仓等待信号。")
+        st.caption("当前 5 条实盘策略均为空仓等待信号。")
 
     # 全实盘最新开平仓记录汇总
     st.subheader("🧾 全实盘最新开平仓记录（按时间倒序，可切上方单策略看完整明细）")
@@ -2164,6 +2242,43 @@ def _render_live_overview_body(
                         "名义(U)": round(float(t["notional"]), 1),
                         "净盈亏(U)": f"{net_v:+.2f}" if abs(rpnl) > 1e-9 else f"费 -{fee:.3f}",
                         "原因 / 备注": f"inv={int(t['inv_units']):+d} · {t['reason']}",
+                    },
+                )
+            )
+    if dc_sum:
+        for p in dc_sum["open_positions"]:
+            dt = _parse_iso_dt(p.get("opened_at"))
+            feed_rows.append(
+                (
+                    dt.timestamp() if dt else 0.0,
+                    {
+                        "时间": _fmt_iso_bj(str(p.get("opened_at") or "")),
+                        "实盘策略": "📉 1h破位纯空(子)",
+                        "币种": p["symbol"],
+                        "动作": "开空(持仓中)",
+                        "数量": f"{float(p['qty']):g}",
+                        "成交价": f"{float(p['entry_price']):.6g}",
+                        "名义(U)": round(float(p["notional_usd"]), 1),
+                        "净盈亏(U)": f"浮盈 {float(p['unrealized_pnl_usd']):+.2f}",
+                        "原因 / 备注": f"SL={float(p['stop_price']):.6g} · 放量 {float(p['entry_vol_ratio']):.2f}x",
+                    },
+                )
+            )
+        for t in dc_sum["closed_trades"][:40]:
+            dt = _parse_iso_dt(t.get("closed_at"))
+            feed_rows.append(
+                (
+                    dt.timestamp() if dt else 0.0,
+                    {
+                        "时间": _fmt_iso_bj(str(t.get("closed_at") or "")),
+                        "实盘策略": "📉 1h破位纯空(子)",
+                        "币种": t["symbol"],
+                        "动作": f"平空({t['reason']})",
+                        "数量": f"{float(t['qty']):g}",
+                        "成交价": f"{float(t['entry_price']):.6g} → {float(t['exit_price']):.6g}",
+                        "名义(U)": round(float(t["notional_usd"]), 1),
+                        "净盈亏(U)": f"{float(t['net_pnl_usd']):+.2f}",
+                        "原因 / 备注": f"持仓 {float(t['hold_hours']):.1f}h · {t['reason']}",
                     },
                 )
             )
@@ -2562,7 +2677,14 @@ def main() -> None:
                 st.title("🔴 实盘 · 1h 破位纯空")
 
         if live_choice.startswith("📋"):
-            _render_live_overview_body(cfg, ETH_PULSE_MIRROR_DB, H3B_MR_MIRROR_DB, VPS_MIRROR_DB, ZEC_LIVE_MIRROR_DB)
+            _render_live_overview_body(
+                cfg,
+                ETH_PULSE_MIRROR_DB,
+                H3B_MR_MIRROR_DB,
+                VPS_MIRROR_DB,
+                ZEC_LIVE_MIRROR_DB,
+                DONCHIAN_MIRROR_DB,
+            )
         elif live_choice.startswith("⚡"):
             _render_eth_pulse_live_body(ETH_PULSE_MIRROR_DB, ETH_PULSE_LOCAL_DB)
         elif live_choice.startswith("🔄"):
