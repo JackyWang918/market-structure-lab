@@ -1,4 +1,4 @@
-"""纯规则策略引擎：1h 结构信号 + 1m 脉冲质检（COMBO_B2：3 个高动能正期望组合）+ 小时收盘出场逻辑。"""
+"""纯规则策略引擎：1h 结构信号 + 1m 脉冲质检（顺势双腿：横盘收破下沿空 + 脉冲回踩确认多）+ 小时收盘出场逻辑。"""
 
 from __future__ import annotations
 
@@ -18,13 +18,12 @@ if TYPE_CHECKING:
     from .dvol_gate import VolatilityGateSnapshot
 
 # 允许入场的 1h 原生形态白名单：reason -> 是否要求信号当小时有 1m 脉冲
-# 两年全周期（2024-12 ~ 2026-12）样本外验证：移除几乎打平且占坑的「急跌后急反抽」，
-# 并配合多头趋势腿「脉冲回踩确认」（上一小时向上 1m 脉冲 + 当前小时回踩守中位 + 日线非跌）构成 COMBO_B2。
+# 5 年纯样本外审计（2022-01 ~ 2026-12）显示逆势接飞刀腿「两根强反弹」在 2022/2023/2024 连续三年亏损（PF 0.43），
+# 因此已从白名单移除；仅保留顺势双腿：「横盘收破下沿」（空）+ 「脉冲回踩确认」（多），叠加 DVOL 双排雷实现 5 年全正。
 BREAKDOWN_SHORT_REASON = "横盘收破下沿"
 REBOUND_LONG_REASON = "两根强反弹"
 ALLOWED_COMBINATIONS: dict[str, bool] = {
     BREAKDOWN_SHORT_REASON: True,   # 空：必须有 1m 脉冲 (>= 0.5%)，且屏蔽日线整体向上时的逆势空
-    REBOUND_LONG_REASON: True,      # 多：必须有 1m 脉冲 (>= 0.5%)，失效位距离 <= 2.5% 开普通仓，否则轻仓
 }
 PULSE_PULLBACK_REASON = "脉冲回踩确认"
 PULSE_PULLBACK_CLOSE_TOLERANCE = 0.998

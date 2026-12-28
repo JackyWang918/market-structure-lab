@@ -43,7 +43,6 @@ def test_pulse_metrics_below_threshold():
 def test_whitelist_and_quantity_mapping():
     assert ALLOWED_COMBINATIONS == {
         "横盘收破下沿": True,
-        "两根强反弹": True,
     }
     assert map_quantity(1.0) == NORMAL_QUANTITY == Decimal("1.0")
     assert map_quantity(1.0 / 3.0) == LIGHT_QUANTITY == Decimal("0.5")
@@ -629,29 +628,16 @@ def test_f2_rebound_dynamic_sizing_and_reverse_downgrade(monkeypatch):
     assert qty_wide == LIGHT_QUANTITY == Decimal("0.5")
     assert note_wide and "2.55%" in note_wide
 
-    # 2. evaluate_hour: tight invalidation (2.0%) -> OPEN_LONG 1.0 ETH
+    # 2. evaluate_hour: 「两根强反弹」已移除白名单，空仓时应拦截为 HOLD_FLAT
     monkeypatch.setattr(
         strat, "find_entry", lambda _w, _d: Setup(Position.LONG, 1.0 / 3.0, "两根强反弹", 1960.0)
     )
-    dec_tight = strat.evaluate_hour(candles, pulse_bars, active_position=None)
-    assert dec_tight.action == "OPEN_LONG"
-    assert dec_tight.open_reason == "两根强反弹"
-    assert dec_tight.open_quantity == NORMAL_QUANTITY == Decimal("1.0")
-    assert "失效位距离 2.00%" in dec_tight.filter_note
+    dec_blocked = strat.evaluate_hour(candles, pulse_bars, active_position=None)
+    assert dec_blocked.action == "HOLD_FLAT"
+    assert dec_blocked.filtered_signal is None
+    assert "不在实盘白名单内" in dec_blocked.filter_note
 
-    # 3. evaluate_hour: wide invalidation (3.0%) -> OPEN_LONG 0.5 ETH
-    monkeypatch.setattr(
-        strat, "find_entry", lambda _w, _d: Setup(Position.LONG, 1.0 / 3.0, "两根强反弹", 1940.0)
-    )
-    dec_wide = strat.evaluate_hour(candles, pulse_bars, active_position=None)
-    assert dec_wide.action == "OPEN_LONG"
-    assert dec_wide.open_quantity == LIGHT_QUANTITY == Decimal("0.5")
-    assert "失效位距离 3.00%" in dec_wide.filter_note
-
-    # 4. evaluate_hour: tight rebound reversing an active SHORT still downgrades to LIGHT (0.5 ETH)
-    monkeypatch.setattr(
-        strat, "find_entry", lambda _w, _d: Setup(Position.LONG, 1.0 / 3.0, "两根强反弹", 1960.0)
-    )
+    # 3. evaluate_hour: 持有空单时遇到「两根强反弹」仅触发正常平仓（CLOSE），不再反手做多
     short_pos = ActivePosition(
         side="SHORT",
         quantity=NORMAL_QUANTITY,
@@ -660,10 +646,9 @@ def test_f2_rebound_dynamic_sizing_and_reverse_downgrade(monkeypatch):
         reason="横盘收破下沿",
         invalidation=2030.0,
     )
-    dec_rev = strat.evaluate_hour(candles, pulse_bars, active_position=short_pos)
-    assert dec_rev.action == "REVERSE_LONG"
-    assert dec_rev.open_quantity == LIGHT_QUANTITY == Decimal("0.5")
-    assert "反手降为轻仓" in dec_rev.filter_note
+    dec_close = strat.evaluate_hour(candles, pulse_bars, active_position=short_pos)
+    assert dec_close.action == "CLOSE"
+    assert dec_close.exit_note is not None
 
 
 def test_filter_counter_trend_breakdown_short_when_daily_up(monkeypatch):
