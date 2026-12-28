@@ -1471,9 +1471,17 @@ def load_h3b_mr_live_summary(db_path: Path) -> dict | None:
             ) m ON e.symbol = m.symbol AND e.bar_close_ms = m.max_ms
             """
         ).fetchall()
-        pool_row = conn.execute(
-            "SELECT value_json, updated_at FROM kv_state WHERE key = 'active_pool'"
-        ).fetchone()
+        tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+        }
+        pool_row = (
+            conn.execute(
+                "SELECT value_json, updated_at FROM kv_state WHERE key = 'active_pool'"
+            ).fetchone()
+            if "kv_state" in tables
+            else None
+        )
 
     latest_px_map = {
         r["symbol"]: {

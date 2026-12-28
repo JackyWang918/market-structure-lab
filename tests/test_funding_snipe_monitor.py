@@ -497,3 +497,21 @@ def test_dashboard_eth_pulse_and_h3b_live_summaries(tmp_path: Path) -> None:
     # SOLUSDT 空单 10 个 @ 100，最新参考价 96 -> 浮盈 +40 U
     assert abs(h3["est_unreal_pnl_usd"] - 40.0) < 1e-6
     assert h3["active_pool"]["symbols"] == ["BTCUSDT", "SOLUSDT"]
+
+
+def test_load_h3b_mr_live_summary_legacy_db_without_kv_state(tmp_path: Path) -> None:
+    """兼容旧版 H3b SQLite（无 kv_state 表）时不应报错，active_pool 返回 None。"""
+    import sqlite3
+    from funding_snipe_monitor.dashboard import load_h3b_mr_live_summary
+    from h3b_mr_live.storage import Storage as H3bStorage
+
+    h3b_db = tmp_path / "legacy_h3b.sqlite3"
+    H3bStorage(h3b_db)
+    with sqlite3.connect(h3b_db) as conn:
+        conn.execute("DROP TABLE kv_state")
+
+    h3 = load_h3b_mr_live_summary(h3b_db)
+    assert h3 is not None
+    assert h3["active_pool"] is None
+    assert h3["open_count"] == 0
+    assert h3["closed_count"] == 0
