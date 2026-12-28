@@ -120,8 +120,13 @@ class BinanceFuturesLiveClient:
                     time.sleep(1.0 * (attempt + 1))
                     continue
                 raise ExchangeApiError(f"{method_upper} {path} 网络异常: {exc}") from exc
-            if resp.status_code >= 400 or (isinstance(data, dict) and data.get("code", 0) < 0):
-                code = data.get("code") if isinstance(data, dict) else resp.status_code
+            code_raw = data.get("code", 0) if isinstance(data, dict) else 0
+            try:
+                code_int = int(code_raw)
+            except (TypeError, ValueError):
+                code_int = 0
+            if resp.status_code >= 400 or code_int < 0:
+                code = code_int if code_int != 0 else resp.status_code
                 raise ExchangeApiError(f"{method_upper} {path} 错误({code}): {data}", code=code)
             return data
         raise ExchangeApiError(f"{method_upper} {path} 网络异常: {last_exc}")
@@ -213,6 +218,22 @@ class BinanceFuturesLiveClient:
         if isinstance(data, dict):
             return list(data.get("orders", []))
         return list(data)
+
+    def get_user_trades(
+        self,
+        symbol: str,
+        *,
+        start_time_ms: int | None = None,
+        from_id: int | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """拉取合约历史真实成交明细（用于对账兜底，确保永不漏记成交）。"""
+        params: dict[str, Any] = {"symbol": symbol, "limit": limit}
+        if from_id is not None:
+            params["fromId"] = from_id
+        elif start_time_ms is not None:
+            params["startTime"] = start_time_ms
+        return list(self._signed("/fapi/v1/userTrades", **params))
 
     # --- 下单与撤单 ---
 

@@ -113,6 +113,8 @@ class Play1LiveEngine:
         }
 
         self._seen_trade_ids: set[str] = set()
+        self._last_trade_id: int = 0
+        self._engine_start_ms: int = 0
 
     # --- 辅助工具 ---
 
@@ -171,6 +173,8 @@ class Play1LiveEngine:
                 "total_fees": self.total_fees,
                 "peak_net_pnl": self.peak_net_pnl,
                 "max_dd_usd": self.max_dd_usd,
+                "last_trade_id": self._last_trade_id,
+                "engine_start_ms": self._engine_start_ms,
                 "diag": self.diag,
             },
             self.cfg.db_path,
@@ -192,6 +196,8 @@ class Play1LiveEngine:
         self.total_fees = float(saved.get("total_fees", 0.0))
         self.peak_net_pnl = float(saved.get("peak_net_pnl", 0.0))
         self.max_dd_usd = float(saved.get("max_dd_usd", 0.0))
+        self._last_trade_id = int(saved.get("last_trade_id", 0))
+        self._engine_start_ms = int(saved.get("engine_start_ms", 0))
         saved_diag = saved.get("diag")
         if isinstance(saved_diag, dict):
             for k in self.diag:
@@ -224,6 +230,12 @@ class Play1LiveEngine:
     def startup(self, ts_ms: int) -> None:
         init_db(self.cfg.db_path)
         self._load_guard()
+        if self._engine_start_ms <= 0:
+            # 兼容旧库升级：若已有快照记录，沿用最早快照时间作为起点，确保不漏历史成交
+            import sqlite3
+            with sqlite3.connect(self.cfg.db_path) as conn:
+                row = conn.execute("SELECT MIN(ts_ms) FROM equity_snapshots").fetchone()
+            self._engine_start_ms = int(row[0]) if (row and row[0]) else ts_ms
         self._sync_utc_day(ts_ms)
         self.symbol_filter = self.exchange.get_symbol_filter(self.cfg.symbol)
 
@@ -450,6 +462,12 @@ class Play1LiveEngine:
             return None
         if trade_id:
             self._seen_trade_ids.add(trade_id)
+            try:
+                tid_int = int(trade_id)
+                if tid_int > self._last_trade_id:
+                    self._last_trade_id = tid_int
+            except ValueError:
+                pass
             if len(self._seen_trade_ids) > 2000:
                 self._seen_trade_ids = set(list(self._seen_trade_ids)[-1000:])
 
@@ -785,6 +803,103 @@ class Play1LiveEngine:
             self.diag["api_errors"] += 1
             LOGGER.warning("挂 GTX 限价单失败 (%s %.4f @ %.2f): %s", side, qty_f, px_f, exc)
 
+    def _sync_user_trades_from_exchange(self, ts_ms: int, tracker: MicrostructureTracker) -> int:
+        """从币安 REST userTrades 增量补齐成交明细（作为 User Data Stream 的 100% 兜底）。"""
+        if not self.cfg.is_live or not hasattr(self.exchange, "get_user_trades"):
+            return 0
+        try:
+            if self._last_trade_id > 0:
+                raw_trades = self.exchange.get_user_trades(
+                    self.cfg.symbol,
+                    from_id=self._last_trade_id + 1,
+                    limit=50,
+                )
+            else:
+                # 首次拉取：从引擎启动时间（提前 5 分钟防边界）开始
+                start_ms = max(0, (self._engine_start_ms or ts_ms) - 300_000)
+                raw_trades = self.exchange.get_user_trades(
+                    self.cfg.symbol,
+                    start_time_ms=start_ms,
+                    limit=50,
+                )
+        except ExchangeApiError as exc:
+            self.diag["api_errors"] += 1
+            LOGGER.warning("REST 同步 userTrades 失败: %s", exc)
+            return 0
+
+        synced = 0
+        raw_trades.sort(key=lambda r: (int(r.get("time", 0)), int(r.get("id", 0))))
+        for t in raw_trades:
+            tid_int = int(t.get("id", 0))
+            tid = str(tid_int)
+            if tid in self._seen_trade_ids or (self._last_trade_id > 0 and tid_int <= self._last_trade_id):
+                continue
+            self._seen_trade_ids.add(tid)
+            if tid_int > self._last_trade_id:
+                self._last_trade_id = tid_int
+
+            t_ms = int(t.get("time") or ts_ms)
+            self._sync_utc_day(t_ms)
+            side = str(t.get("side", ""))
+            fill_px = float(t.get("price", 0.0))
+            fill_qty = float(t.get("qty", 0.0))
+            notional = float(t.get("quoteQty") or (fill_px * fill_qty))
+            fee_asset = str(t.get("commissionAsset", "USDT"))
+            fee = float(t.get("commission", 0.0)) if fee_asset == "USDT" else 0.0
+            rpnl = float(t.get("realizedPnl", 0.0))
+            is_maker = bool(t.get("maker", False))
+            oid = str(t.get("orderId", ""))
+
+            self.diag["total_fills"] += 1
+            if is_maker:
+                self.diag["maker_fills"] += 1
+            else:
+                self.diag["taker_fills"] += 1
+            self.realized_pnl_total += rpnl
+            self.total_fees += fee
+            if (t_ms // 86_400_000) == self._current_day_id:
+                self._day_realized_pnl += rpnl
+                self._day_fees += fee
+
+            if abs(rpnl) > 1e-12:
+                action = "CLOSE_SHORT" if side == "BUY" else "CLOSE_LONG"
+            else:
+                action = "OPEN_LONG" if side == "BUY" else "OPEN_SHORT"
+
+            ev = {
+                "ts_ms": t_ms,
+                "strategy": self.STRATEGY_NAME,
+                "side": side,
+                "action": action,
+                "price": fill_px,
+                "qty": fill_qty,
+                "notional": notional,
+                "fee": fee,
+                "realized_pnl": rpnl,
+                "inv_units": self.inv_units(fill_px),
+                "flow_ratio": tracker.flow_ratio(self.cfg.cvd_window_sec, t_ms),
+                "reason": f"{'maker' if is_maker else 'taker'}|rest_sync|oid={oid}|tid={tid}",
+            }
+            record_trade(ev, self.cfg.db_path)
+            LOGGER.info(
+                "[REST FILL SYNC] %s %s @ %.2f | qty=%.4f (%.1fU) | fee=%.4f | rpnl=%+.4f | maker=%s | tid=%s",
+                side,
+                action,
+                fill_px,
+                fill_qty,
+                notional,
+                fee,
+                rpnl,
+                is_maker,
+                tid,
+            )
+            synced += 1
+
+        if synced > 0:
+            self._update_dd(tracker.mid)
+            self._last_refresh_ms = 0
+        return synced
+
     # --- 定时对账与快照 ---
 
     def reconcile(self, ts_ms: int, tracker: MicrostructureTracker) -> None:
@@ -792,6 +907,7 @@ class Play1LiveEngine:
             return
         try:
             self._sync_position_from_exchange()
+            self._sync_user_trades_from_exchange(ts_ms, tracker)
             self.avail_usdt = self.exchange.get_available_balance("USDT")
             open_orders = self.exchange.get_open_orders(self.cfg.symbol)
             open_ids = {str(o.get("orderId")) for o in open_orders}

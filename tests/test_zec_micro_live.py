@@ -304,3 +304,54 @@ def test_live_engine_partial_fill_stop_sync_and_restart_persistence(tmp_path: Pa
     # 冷却期内不挂单
     engine2.on_tick(t0 + 60_000, tracker)
     assert engine2.bid_order is None and engine2.ask_order is None
+
+
+def test_live_engine_reconcile_backfills_missed_user_trades_idempotently(tmp_path: Path) -> None:
+    ex = FakeFuturesExchange()
+    t0 = 1_798_449_000_000
+    ex.get_user_trades = lambda symbol, start_time_ms=None, from_id=None, limit=50: [  # type: ignore[attr-defined]
+        {
+            "id": 2068723228,
+            "time": t0 + 10_000,
+            "side": "SELL",
+            "price": "784.23",
+            "qty": "0.063",
+            "quoteQty": "49.40649",
+            "commission": "0.00988129",
+            "commissionAsset": "USDT",
+            "realizedPnl": "0",
+            "maker": True,
+            "orderId": 819377013130,
+        },
+        {
+            "id": 2068781019,
+            "time": t0 + 20_000,
+            "side": "BUY",
+            "price": "780.38",
+            "qty": "0.063",
+            "quoteQty": "49.16394",
+            "commission": "0.00983278",
+            "commissionAsset": "USDT",
+            "realizedPnl": "0.24255",
+            "maker": True,
+            "orderId": 819378547874,
+        },
+    ]
+
+    cfg = LivePlay1Config(mode="LIVE", db_path=tmp_path / "live.sqlite3")
+    engine = Play1LiveEngine(cfg, ex)  # type: ignore[arg-type]
+    tracker = _seeded_tracker(780.0)
+    engine.startup(t0)
+
+    # 第一次对账应自动补齐 2 笔真实 Maker 成交
+    engine.reconcile(t0 + 30_000, tracker)
+    assert engine.diag["total_fills"] == 2
+    assert engine.diag["maker_fills"] == 2
+    assert engine.realized_pnl_total == pytest.approx(0.24255, abs=1e-6)
+    assert engine.total_fees == pytest.approx(0.00988129 + 0.00983278, abs=1e-6)
+    assert engine._last_trade_id == 2068781019
+
+    # 重复对账不应重复记账
+    engine.reconcile(t0 + 60_000, tracker)
+    assert engine.diag["total_fills"] == 2
+    assert engine.realized_pnl_total == pytest.approx(0.24255, abs=1e-6)
