@@ -115,6 +115,8 @@ class Play1LiveEngine:
         self._seen_trade_ids: set[str] = set()
         self._last_trade_id: int = 0
         self._engine_start_ms: int = 0
+        self._last_balance_sync_ms: int = 0
+        self._last_reconcile_ms: int = 0
 
     # --- 辅助工具 ---
 
@@ -592,14 +594,31 @@ class Play1LiveEngine:
                 self._cancel_strategy_quotes()
                 return
 
-        # 3. CVD 避雷针状态判断
+        # 3. CVD 避雷针状态判断（带迟滞防抖 Hysteresis：触发 |Flow|>0.35，回落至 <0.25 才解除）
         flow = tracker.flow_ratio(self.cfg.cvd_window_sec, ts_ms)
-        if flow > self.cfg.cvd_block_threshold:
-            block_state = 1
-        elif flow < -self.cfg.cvd_block_threshold:
-            block_state = -1
+        hi = self.cfg.cvd_block_threshold
+        lo = min(self.cfg.cvd_release_threshold, hi)
+        if self._last_block_state == 1:
+            if flow < -hi:
+                block_state = -1
+            elif flow < lo:
+                block_state = 0
+            else:
+                block_state = 1
+        elif self._last_block_state == -1:
+            if flow > hi:
+                block_state = 1
+            elif flow > -lo:
+                block_state = 0
+            else:
+                block_state = -1
         else:
-            block_state = 0
+            if flow > hi:
+                block_state = 1
+            elif flow < -hi:
+                block_state = -1
+            else:
+                block_state = 0
 
         need_refresh = (
             self._last_refresh_ms == 0
@@ -706,8 +725,8 @@ class Play1LiveEngine:
 
     def _refresh_quotes(self, ts_ms: int, tracker: MicrostructureTracker, block_state: int) -> None:
         bid_target, ask_target = self._compute_quote_targets(tracker, block_state)
-        self._sync_one_side("bid_order", "BUY", bid_target, ts_ms)
-        self._sync_one_side("ask_order", "SELL", ask_target, ts_ms)
+        self._sync_one_side("bid_order", "BUY", bid_target, ts_ms, tracker)
+        self._sync_one_side("ask_order", "SELL", ask_target, ts_ms, tracker)
 
     def _sync_one_side(
         self,
@@ -715,6 +734,7 @@ class Play1LiveEngine:
         side: str,
         target: tuple[Decimal, Decimal, bool, str] | None,
         ts_ms: int,
+        tracker: MicrostructureTracker,
     ) -> None:
         cur: LiveOrderRef | None = getattr(self, attr)
         tick_f = float(self.symbol_filter.tick_size)
@@ -735,9 +755,11 @@ class Play1LiveEngine:
         px_dec, qty_dec, reduce_only, pos_side = target
         px_f, qty_f = float(px_dec), float(qty_dec)
 
-        # 智能差量刷新：价格、数量、属性均未变化时原地保留队列排位
+        # 智能差量刷新 + 最小改价死区：价格变动 < quote_reprice_min_pct 且数量/属性不变时原地保留队列排位
         if cur is not None:
-            same_px = abs(cur.price - px_f) < tick_f * 0.5
+            px_diff_pct = abs(cur.price - px_f) / max(cur.price, 1e-9)
+            min_reprice_pct = max(self.cfg.quote_reprice_min_pct, (tick_f * 0.5) / max(cur.price, 1e-9))
+            same_px = px_diff_pct < min_reprice_pct
             same_qty = abs(cur.qty - qty_f) < step_f * 0.5
             if same_px and same_qty and cur.reduce_only == reduce_only and cur.position_side == pos_side:
                 self.diag["orders_kept"] += 1
@@ -802,6 +824,10 @@ class Play1LiveEngine:
         except ExchangeApiError as exc:
             self.diag["api_errors"] += 1
             LOGGER.warning("挂 GTX 限价单失败 (%s %.4f @ %.2f): %s", side, qty_f, px_f, exc)
+            # -2022 ReduceOnly 拒单意味着仓位已在交易所侧变化，立即对账自愈，杜绝盲区刷错
+            if exc.code == -2022 and (ts_ms - self._last_reconcile_ms) >= 1000:
+                LOGGER.info("捕获 -2022 ReduceOnly 拒单，立即触发对账刷新持仓与成交...")
+                self.reconcile(ts_ms, tracker)
 
     def _sync_user_trades_from_exchange(self, ts_ms: int, tracker: MicrostructureTracker) -> int:
         """从币安 REST userTrades 增量补齐成交明细（作为 User Data Stream 的 100% 兜底）。"""
@@ -905,10 +931,20 @@ class Play1LiveEngine:
     def reconcile(self, ts_ms: int, tracker: MicrostructureTracker) -> None:
         if not self.cfg.is_live:
             return
+        self._last_reconcile_ms = ts_ms
         try:
+            prev_pos = self.pos_qty
             self._sync_position_from_exchange()
-            self._sync_user_trades_from_exchange(ts_ms, tracker)
-            self.avail_usdt = self.exchange.get_available_balance("USDT")
+            synced = self._sync_user_trades_from_exchange(ts_ms, tracker)
+            # 余额每 60s 或持仓变化时刷新一次，降低 5s 轻量对账的 REST 权重
+            if (
+                self._last_balance_sync_ms == 0
+                or abs(self.pos_qty - prev_pos) > 1e-9
+                or synced > 0
+                or (ts_ms - self._last_balance_sync_ms) >= 60_000
+            ):
+                self.avail_usdt = self.exchange.get_available_balance("USDT")
+                self._last_balance_sync_ms = ts_ms
             open_orders = self.exchange.get_open_orders(self.cfg.symbol)
             open_ids = {str(o.get("orderId")) for o in open_orders}
             if self.bid_order and self.bid_order.order_id not in open_ids:
@@ -916,7 +952,9 @@ class Play1LiveEngine:
             if self.ask_order and self.ask_order.order_id not in open_ids:
                 self.ask_order = None
             self._sync_stop_order()
-            self._persist_guard()
+            if synced > 0 or abs(self.pos_qty - prev_pos) > 1e-9:
+                self._last_refresh_ms = 0
+                self._persist_guard()
         except ExchangeApiError as exc:
             self.diag["api_errors"] += 1
             LOGGER.warning("定时对账异常: %s", exc)

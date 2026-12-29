@@ -14,7 +14,7 @@ from h3b_mr_live.config import (
     DEFAULT_SYMBOLS as H3B_DEFAULTS,
 )
 from zec_micro_sim.config import LivePlay1Config
-from zec_micro_sim.exchange import SymbolFilter
+from zec_micro_sim.exchange import ExchangeApiError, SymbolFilter
 from zec_micro_sim.live_engine import Play1LiveEngine
 from zec_micro_sim.microstructure import MicrostructureTracker
 
@@ -355,3 +355,104 @@ def test_live_engine_reconcile_backfills_missed_user_trades_idempotently(tmp_pat
     engine.reconcile(t0 + 60_000, tracker)
     assert engine.diag["total_fills"] == 2
     assert engine.realized_pnl_total == pytest.approx(0.24255, abs=1e-6)
+
+
+def test_live_engine_reprice_deadband_keeps_queue(tmp_path: Path) -> None:
+    ex = FakeFuturesExchange()
+    cfg = LivePlay1Config(
+        mode="LIVE",
+        quote_reprice_min_pct=0.0005,  # 0.05%
+        db_path=tmp_path / "live.sqlite3",
+    )
+    engine = Play1LiveEngine(cfg, ex)  # type: ignore[arg-type]
+    tracker = _seeded_tracker(800.0)
+    t0 = 1_798_500_000_000
+
+    engine.startup(t0)
+    engine.on_tick(t0, tracker)
+    assert engine.bid_order is not None and engine.ask_order is not None
+    bid_id_1 = engine.bid_order.order_id
+    ask_id_1 = engine.ask_order.order_id
+    placed_after_first = engine.diag["orders_placed"]
+
+    # 31 秒后价格微移 +0.20 U (+0.025% < 0.05% 死区) -> 应原地保留双边挂单，零撤单
+    tracker.on_book_ticker(t0 + 31_000, 800.1, 800.3)
+    engine.on_tick(t0 + 31_000, tracker)
+    assert engine.bid_order.order_id == bid_id_1
+    assert engine.ask_order.order_id == ask_id_1
+    assert engine.diag["orders_placed"] == placed_after_first
+    assert engine.diag["orders_canceled"] == 0
+    assert engine.diag["orders_kept"] == 2
+
+    # 再过 31 秒价格移动 +1.00 U (+0.125% > 0.05%) -> 触发正常重挂
+    tracker.on_book_ticker(t0 + 62_000, 800.9, 801.1)
+    engine.on_tick(t0 + 62_000, tracker)
+    assert engine.bid_order.order_id != bid_id_1
+    assert engine.ask_order.order_id != ask_id_1
+    assert engine.diag["orders_canceled"] == 2
+
+
+def test_live_engine_cvd_hysteresis_prevents_chatter(tmp_path: Path) -> None:
+    ex = FakeFuturesExchange()
+    cfg = LivePlay1Config(
+        mode="LIVE",
+        cvd_block_threshold=0.35,
+        cvd_release_threshold=0.25,
+        db_path=tmp_path / "live.sqlite3",
+    )
+    engine = Play1LiveEngine(cfg, ex)  # type: ignore[arg-type]
+    tracker = _seeded_tracker(800.0)
+    t0 = 1_798_500_000_000
+
+    engine.startup(t0)
+    # Flow = +0.50 (> 0.35) -> 触发停空 (block_state = 1)
+    tracker.on_agg_trade(t0 + 1000, 800.0, 75.0, is_buyer_maker=False)
+    tracker.on_agg_trade(t0 + 1100, 800.0, 25.0, is_buyer_maker=True)
+    engine.on_tick(t0 + 1100, tracker)
+    assert engine._last_block_state == 1
+    assert engine.ask_order is None and engine.bid_order is not None
+
+    # Flow 回落到 +0.30（仍在 0.25~0.35 迟滞带内）-> 保持停空不抖动、不重挂
+    tracker.on_agg_trade(t0 + 2000, 800.0, 15.0, is_buyer_maker=True)  # (75 - 40)/115 = +0.304
+    engine.on_tick(t0 + 2000, tracker)
+    assert engine._last_block_state == 1
+    assert engine.ask_order is None
+
+    # Flow 继续回落到 +0.17 (< 0.25) -> 解除屏蔽，恢复双边挂单
+    tracker.on_agg_trade(t0 + 3000, 800.0, 20.0, is_buyer_maker=True)  # (75 - 60)/135 = +0.111
+    engine.on_tick(t0 + 3000, tracker)
+    assert engine._last_block_state == 0
+    assert engine.ask_order is not None
+
+
+def test_live_engine_error_2022_triggers_immediate_reconcile(tmp_path: Path) -> None:
+    ex = FakeFuturesExchange()
+    # 交易所已空仓，但本地误以为持有多单
+    ex.pos_qty = 0.0
+    ex.avg_entry = 0.0
+    raised_once = {"done": False}
+    orig_place = ex.place_post_only_limit
+
+    def flaky_place(**kwargs: Any) -> dict[str, Any]:
+        if kwargs["reduce_only"] and not raised_once["done"]:
+            raised_once["done"] = True
+            raise ExchangeApiError("ReduceOnly Order is rejected.", code=-2022)
+        return orig_place(**kwargs)
+
+    ex.place_post_only_limit = flaky_place  # type: ignore[method-assign]
+
+    cfg = LivePlay1Config(mode="LIVE", db_path=tmp_path / "live.sqlite3")
+    engine = Play1LiveEngine(cfg, ex)  # type: ignore[arg-type]
+    tracker = _seeded_tracker(800.0)
+    t0 = 1_798_500_000_000
+    engine.startup(t0)
+
+    # 人为制造本地陈旧持仓
+    engine.pos_qty = 0.062
+    engine.avg_entry = 800.0
+    engine.on_tick(t0 + 2000, tracker)
+
+    # 捕获 -2022 后应立即自动触发 reconcile()，把陈旧 pos_qty 修正为 0.0
+    assert raised_once["done"] is True
+    assert engine.pos_qty == 0.0
+    assert engine._last_reconcile_ms == t0 + 2000

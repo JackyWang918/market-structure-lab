@@ -95,12 +95,14 @@ class LivePlay1Config:
     profit_floor: float = 0.0012      # 成本价 ± 0.12%
     cvd_window_sec: float = 60.0
     cvd_block_threshold: float = 0.35
+    cvd_release_threshold: float = 0.25 # 迟滞防抖：触发 |Flow|>0.35 后需回落至 <0.25 才解除屏蔽
     quote_refresh_sec: float = 30.0
+    quote_reprice_min_pct: float = 0.0005  # 0.05% 最小改价死区：低于此变动原地保留队列，大幅降撤单率
     stop_loss_pct: float = 0.05       # 5% 硬止损（交易所端 Algo STOP_MARKET + 本地双保险）
     stop_cooldown_sec: float = 7200.0 # 硬止损后冷却 2 小时
     daily_max_stops: int = 2          # UTC 单日最多 2 次硬止损
     daily_loss_limit_usd: float = 30.0 # 50U 单份等比缩放：UTC 单日亏 30U 熔断至次日 00:00
-    reconcile_interval_sec: float = 30.0
+    reconcile_interval_sec: float = 5.0    # 5 秒轻量对账，消除 30 秒持仓同步盲区
     stop_modify_min_pct: float = 0.002
     min_avail_usdt: float = 20.0      # 可用余额低于 20U 时暂停新开/加仓（只允许减仓）
     binance_api_key: str = ""
