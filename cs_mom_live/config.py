@@ -16,6 +16,7 @@ ENV_PATH = PROJECT_ROOT / ".env"
 
 DATA_DIR = PACKAGE_DIR / "data"
 DB_PATH = DATA_DIR / "cs_mom_live.sqlite3"
+LIVE_DB_PATH = DATA_DIR / "cs_mom_real.sqlite3"
 RUNTIME_DIR = DATA_DIR / "runtime"
 
 BINANCE_URL = "https://fapi.binance.com"
@@ -51,6 +52,8 @@ DEFAULT_K_LEGS = 5
 DEFAULT_RANK_BUFFER = 5
 DEFAULT_LEG_NOTIONAL_USD = 100.0        # 每腿名义价值 100 U（可配置，不受单币杠杆上限影响）
 DEFAULT_TARGET_LEVERAGE = 10            # 目标杠杆上限 10x（单币平台上限更低时自动向下钳位，如 5x）
+DEFAULT_MARGIN_TYPE = "CROSSED"         # 实盘默认全仓（避免 10x 逐仓被 -9.5% 提前强平，交易所端挂 -20% Algo 硬止损）
+DEFAULT_MIN_AVAIL_USDT = 120.0          # 实盘可用保证金安全垫下限（保护 eth-pulse / funding-snipe）
 DEFAULT_LEG_STOP_PCT = 0.20             # 单腿 -20% 灾备硬止损
 DEFAULT_SHORT_MIN_FUNDING_8H = -0.001   # 空头屏蔽最近 8h 资金费率 <= -0.10%
 DEFAULT_TAKER_FEE_RATE = 0.0005         # 模拟单边手续费 0.05%
@@ -75,6 +78,8 @@ class RuntimeConfig:
     rank_buffer: int = DEFAULT_RANK_BUFFER
     leg_notional_usd: float = DEFAULT_LEG_NOTIONAL_USD
     target_leverage: int = DEFAULT_TARGET_LEVERAGE
+    margin_type: str = DEFAULT_MARGIN_TYPE
+    min_avail_usdt: float = DEFAULT_MIN_AVAIL_USDT
     leg_stop_pct: float = DEFAULT_LEG_STOP_PCT
     short_min_funding_8h: float = DEFAULT_SHORT_MIN_FUNDING_8H
     taker_fee_rate: float = DEFAULT_TAKER_FEE_RATE
@@ -82,7 +87,12 @@ class RuntimeConfig:
     binance_api_key: str = ""
     binance_api_secret: str = ""
     wecom_webhook_url: str = ""
+    proxy: str = ""
     db_path: Path = DB_PATH
+
+    @property
+    def is_live(self) -> bool:
+        return self.mode.upper() == "LIVE"
 
 
 def _read_env(path: Path = ENV_PATH) -> dict[str, str]:
@@ -90,7 +100,7 @@ def _read_env(path: Path = ENV_PATH) -> dict[str, str]:
     return {k: (v or "").strip() for k, v in values.items() if k}
 
 
-def load_config(env_path: Path = ENV_PATH) -> RuntimeConfig:
+def load_config(mode_override: str | None = None, env_path: Path = ENV_PATH) -> RuntimeConfig:
     file_env = _read_env(env_path)
 
     def get(name: str, default: str = "") -> str:
@@ -104,14 +114,30 @@ def load_config(env_path: Path = ENV_PATH) -> RuntimeConfig:
         raw = get(name, "")
         return float(raw) if raw else default
 
+    raw_mode = (mode_override or get("CS_MOM_MODE", "DRY_RUN")).upper()
+    mode = "LIVE" if raw_mode == "LIVE" else "DRY_RUN"
+
     rank_min = get_int("CS_MOM_RANK_MIN", DEFAULT_RANK_MIN)
     rank_max = get_int("CS_MOM_RANK_MAX", DEFAULT_RANK_MAX)
     pool_exit_rank_min = min(rank_min, get_int("CS_MOM_POOL_EXIT_RANK_MIN", DEFAULT_POOL_EXIT_RANK_MIN))
     pool_exit_rank_max = max(rank_max, get_int("CS_MOM_POOL_EXIT_RANK_MAX", DEFAULT_POOL_EXIT_RANK_MAX))
     prefilter_top_n = max(rank_max + 50, get_int("CS_MOM_PREFILTER_TOP_N", DEFAULT_PREFILTER_TOP_N))
 
+    raw_excl = get("CS_MOM_EXCLUDE_SYMBOLS", "")
+    if raw_excl:
+        extra = tuple(s.strip().upper() for s in raw_excl.split(",") if s.strip())
+        exclude_symbols = tuple(dict.fromkeys(DEFAULT_EXCLUDE_SYMBOLS + extra))
+    else:
+        exclude_symbols = DEFAULT_EXCLUDE_SYMBOLS
+
+    raw_db = get("CS_MOM_DB_PATH", "")
+    if raw_db:
+        db_path = Path(raw_db)
+    else:
+        db_path = LIVE_DB_PATH if mode == "LIVE" else DB_PATH
+
     return RuntimeConfig(
-        mode="DRY_RUN",
+        mode=mode,
         rank_min=rank_min,
         rank_max=rank_max,
         pool_exit_rank_min=pool_exit_rank_min,
@@ -123,10 +149,15 @@ def load_config(env_path: Path = ENV_PATH) -> RuntimeConfig:
         rank_buffer=get_int("CS_MOM_RANK_BUFFER", DEFAULT_RANK_BUFFER),
         leg_notional_usd=get_float("CS_MOM_LEG_NOTIONAL_USD", DEFAULT_LEG_NOTIONAL_USD),
         target_leverage=max(1, get_int("CS_MOM_LEVERAGE", DEFAULT_TARGET_LEVERAGE)),
+        margin_type=get("CS_MOM_MARGIN_TYPE", DEFAULT_MARGIN_TYPE).upper() or DEFAULT_MARGIN_TYPE,
+        min_avail_usdt=max(0.0, get_float("CS_MOM_MIN_AVAIL_USDT", DEFAULT_MIN_AVAIL_USDT)),
         leg_stop_pct=get_float("CS_MOM_LEG_STOP_PCT", DEFAULT_LEG_STOP_PCT),
         short_min_funding_8h=get_float("CS_MOM_SHORT_MIN_FUNDING_8H", DEFAULT_SHORT_MIN_FUNDING_8H),
         taker_fee_rate=get_float("CS_MOM_TAKER_FEE_RATE", DEFAULT_TAKER_FEE_RATE),
-        binance_api_key=get("BINANCE_API_KEY"),
-        binance_api_secret=get("BINANCE_API_SECRET"),
+        exclude_symbols=exclude_symbols,
+        binance_api_key=get("CS_MOM_BINANCE_API_KEY") or get("BINANCE_API_KEY"),
+        binance_api_secret=get("CS_MOM_BINANCE_API_SECRET") or get("BINANCE_API_SECRET"),
         wecom_webhook_url=get("CS_MOM_WECOM_WEBHOOK_URL") or get("WECOM_WEBHOOK_URL"),
+        proxy=get("HTTPS_PROXY") or get("HTTP_PROXY"),
+        db_path=db_path,
     )

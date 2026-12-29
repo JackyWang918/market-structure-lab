@@ -229,4 +229,244 @@ def test_pool_buffer_candidate_can_hold_but_never_open_or_flip() -> None:
     assert any(sym == "BUFFLIPUSDT" and reason == "RANK_DROP" for sym, _, reason in dec.to_close)
 
 
+class _FakeLiveClient:
+    """用于全链路单测的假币安实盘客户端（记录所有下单/撤单/杠杆调用）。"""
+
+    def __init__(self, *, avail_usdt: float = 800.0, initial_positions: dict | None = None) -> None:
+        from decimal import Decimal
+        from cs_mom_live.exchange import SymbolFilter
+
+        self.avail_usdt = avail_usdt
+        self.positions: dict[tuple[str, str], dict] = dict(initial_positions or {})
+        self.opened: list[dict] = []
+        self.closed: list[dict] = []
+        self.sl_placed: list[dict] = []
+        self.sl_canceled: list[str] = []
+        self.settings_called: list[tuple[str, str, int]] = []
+        self.close_prices: dict[str, float] = {}
+        self._sf = SymbolFilter(
+            step_size=Decimal("0.1"),
+            tick_size=Decimal("0.01"),
+            min_notional=5.0,
+            min_qty=Decimal("0.1"),
+        )
+        self._oid = 1000
+        self._aid = 9000
+
+    def get_symbol_filter(self, symbol: str):
+        return self._sf
+
+    def get_max_leverage(self, symbol: str, default_max: int = 10) -> int:
+        return 5 if symbol == "S01USDT" else 10
+
+    def get_account_summary(self) -> dict[str, float]:
+        return {
+            "wallet_balance": self.avail_usdt + 100.0,
+            "available_balance": self.avail_usdt,
+            "margin_balance": self.avail_usdt + 100.0,
+            "unrealized_pnl": 0.0,
+        }
+
+    def get_all_positions(self) -> dict[tuple[str, str], dict]:
+        return dict(self.positions)
+
+    def has_any_position(self, symbol: str, positions_cache: dict | None = None) -> bool:
+        pm = positions_cache if positions_cache is not None else self.positions
+        return any(s == symbol for (s, _) in pm)
+
+    def ensure_symbol_settings(self, symbol: str, margin_type: str, target_leverage: int) -> int:
+        eff = min(target_leverage, self.get_max_leverage(symbol, target_leverage))
+        self.settings_called.append((symbol, margin_type, eff))
+        return eff
+
+    def place_market_open(self, *, symbol: str, side: str, quantity, client_order_id: str) -> dict:
+        self._oid += 1
+        px = 10.05 if side == "LONG" else 9.95
+        self.positions[(symbol, side)] = {
+            "symbol": symbol,
+            "side": side,
+            "qty": quantity,
+            "entry_price": px,
+            "mark_price": px,
+            "unrealized_pnl": 0.0,
+        }
+        rec = {"symbol": symbol, "side": side, "qty": quantity, "avg_price": px, "order_id": str(self._oid)}
+        self.opened.append(rec)
+        return {"order_id": str(self._oid), "avg_price": px, "executed_qty": quantity}
+
+    def place_market_close(self, *, symbol: str, side: str, quantity, client_order_id: str) -> dict:
+        self._oid += 1
+        px = self.close_prices.get(symbol, 10.5)
+        self.positions.pop((symbol, side), None)
+        rec = {"symbol": symbol, "side": side, "qty": quantity, "avg_price": px, "order_id": str(self._oid)}
+        self.closed.append(rec)
+        return {"order_id": str(self._oid), "avg_price": px, "executed_qty": quantity}
+
+    def place_sl_stop_market(self, *, symbol: str, side: str, quantity, stop_price: float, client_order_id: str) -> dict:
+        self._aid += 1
+        sp = round(stop_price, 2)
+        rec = {"symbol": symbol, "side": side, "qty": quantity, "stop_price": sp, "order_id": str(self._aid)}
+        self.sl_placed.append(rec)
+        return {"order_id": str(self._aid), "stop_price": sp}
+
+    def cancel_algo_order(self, order_id: str | None) -> bool:
+        if not order_id:
+            return False
+        self.sl_canceled.append(str(order_id))
+        return True
+
+    def fetch_recent_close_price(self, symbol: str, pos_side: str, start_time_ms: int) -> float | None:
+        return self.close_prices.get(symbol)
+
+
+def test_load_config_live_uses_separate_db_path(tmp_path: Path) -> None:
+    from cs_mom_live.config import DB_PATH, LIVE_DB_PATH, load_config
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("", encoding="utf-8")
+    cfg_dry = load_config("DRY_RUN", env_path=env_file)
+    cfg_live = load_config("LIVE", env_path=env_file)
+    assert cfg_dry.is_live is False
+    assert cfg_live.is_live is True
+    assert cfg_dry.db_path == DB_PATH
+    assert cfg_live.db_path == LIVE_DB_PATH
+    assert cfg_dry.db_path != cfg_live.db_path
+
+
+def test_live_initial_open_collision_and_margin_guard(tmp_path: Path, monkeypatch) -> None:
+    from decimal import Decimal
+    import json
+    from cs_mom_live.config import RuntimeConfig
+    from cs_mom_live.engine import run_rebalance_cycle
+    from cs_mom_live.storage import get_state
+
+    cands = _make_candidates(16)
+    monkeypatch.setattr("cs_mom_live.engine.fetch_ranked_candidates", lambda cfg, active_symbols=None: cands)
+    monkeypatch.setattr(
+        "cs_mom_live.engine.fetch_premium_index_map",
+        lambda: {c.symbol: (c.mark_price, c.last_funding_rate) for c in cands},
+    )
+    monkeypatch.setattr("cs_mom_live.engine.send_wecom", lambda *a, **kw: False)
+
+    # S00USDT 已被主账户其他策略占用（防撞必须跳过，且不得改动它的杠杆/保证金）
+    fake = _FakeLiveClient(
+        avail_usdt=165.0,  # 扣安全垫 120U 后仅剩 45U 可用保证金
+        initial_positions={
+            ("S00USDT", "LONG"): {"symbol": "S00USDT", "side": "LONG", "qty": Decimal("5.0"), "entry_price": 10.0, "mark_price": 10.0, "unrealized_pnl": 0.0}
+        },
+    )
+    cfg = RuntimeConfig(
+        mode="LIVE",
+        k_legs=3,
+        leg_notional_usd=100.0,
+        target_leverage=10,
+        margin_type="CROSSED",
+        min_avail_usdt=120.0,
+        db_path=tmp_path / "cs_mom_real.sqlite3",
+    )
+
+    res = run_rebalance_cycle(cfg, force=True, live_client=fake)
+    assert "S00USDT" in res["skipped_collision"]
+    assert all(sym != "S00USDT" for sym, _, _ in fake.settings_called)
+    assert all(o["symbol"] != "S00USDT" for o in fake.opened)
+
+    # S01USDT 最高杠杆 5x 占 20U 保证金，随后每腿 10x 占 10U：20 + 10 + 10 = 40U <= 45U，后续腿因安全垫跳过
+    assert len(fake.opened) == 3
+    assert len(fake.sl_placed) == 3
+    assert len(res["skipped_margin"]) == 2
+
+    legs = load_open_legs(cfg.db_path)
+    assert len(legs) == 3
+    assert legs["S01USDT"].leverage == 5
+    assert legs["S01USDT"].sl_order_id != ""
+    meta = json.loads(get_state("runtime_meta", path=cfg.db_path))
+    assert meta["mode"] == "LIVE"
+    assert meta["margin_type"] == "CROSSED"
+
+
+def test_live_poll_exchange_stop_loss_and_backfill_sl(tmp_path: Path, monkeypatch) -> None:
+    from decimal import Decimal
+    from cs_mom_live.config import RuntimeConfig
+    from cs_mom_live.engine import poll_once
+
+    db_file = tmp_path / "cs_mom_real.sqlite3"
+    # A 腿：交易所端已止损平仓；B 腿：仍在持仓但缺失 sl_order_id；C 腿：价格穿破止损超 0.5% 触发兜底
+    upsert_open_leg(
+        OpenLeg(
+            symbol="AAAUSDT",
+            side="LONG",
+            entry_price=10.0,
+            stop_price=8.0,
+            notional_usd=100.0,
+            qty=10.0,
+            opened_at="2026-12-29T00:00:00+00:00",
+            entry_mom_14d=0.5,
+            entry_vol_rank=20,
+            sl_order_id="algo_aaa",
+        ),
+        path=db_file,
+    )
+    upsert_open_leg(
+        OpenLeg(
+            symbol="BBBUSDT",
+            side="SHORT",
+            entry_price=10.0,
+            stop_price=12.0,
+            notional_usd=100.0,
+            qty=10.0,
+            opened_at="2026-12-29T00:00:00+00:00",
+            entry_mom_14d=-0.4,
+            entry_vol_rank=25,
+            sl_order_id="",
+        ),
+        path=db_file,
+    )
+    upsert_open_leg(
+        OpenLeg(
+            symbol="CCCUSDT",
+            side="LONG",
+            entry_price=10.0,
+            stop_price=8.0,
+            notional_usd=100.0,
+            qty=10.0,
+            opened_at="2026-12-29T00:00:00+00:00",
+            entry_mom_14d=0.3,
+            entry_vol_rank=30,
+            sl_order_id="algo_ccc",
+        ),
+        path=db_file,
+    )
+
+    fake = _FakeLiveClient(
+        initial_positions={
+            ("BBBUSDT", "SHORT"): {"symbol": "BBBUSDT", "side": "SHORT", "qty": Decimal("10.0"), "entry_price": 10.0, "mark_price": 9.5, "unrealized_pnl": 5.0},
+            ("CCCUSDT", "LONG"): {"symbol": "CCCUSDT", "side": "LONG", "qty": Decimal("10.0"), "entry_price": 10.0, "mark_price": 7.9, "unrealized_pnl": -21.0},
+        }
+    )
+    fake.close_prices["AAAUSDT"] = 7.98
+    fake.close_prices["CCCUSDT"] = 7.89
+
+    monkeypatch.setattr(
+        "cs_mom_live.engine.fetch_premium_index_map",
+        lambda: {"AAAUSDT": (7.95, 0.0), "BBBUSDT": (9.5, 0.0), "CCCUSDT": (7.9, 0.0)},
+    )
+    monkeypatch.setattr("cs_mom_live.engine.send_wecom", lambda *a, **kw: False)
+
+    cfg = RuntimeConfig(mode="LIVE", db_path=db_file)
+    poll_once(cfg, live_client=fake)
+
+    legs = load_open_legs(db_file)
+    assert "AAAUSDT" not in legs
+    assert "CCCUSDT" not in legs
+    assert "BBBUSDT" in legs
+    assert legs["BBBUSDT"].sl_order_id != ""
+    assert abs(legs["BBBUSDT"].unrealized_pnl_usd - 5.0) < 1e-6
+    assert "algo_aaa" in fake.sl_canceled
+    assert "algo_ccc" in fake.sl_canceled
+    assert any(c["symbol"] == "CCCUSDT" for c in fake.closed)
+
+    summary = get_realized_summary(db_file)
+    assert summary["count"] == 2.0
+
+
 
