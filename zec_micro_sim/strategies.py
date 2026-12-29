@@ -213,6 +213,32 @@ class PaperAccount:
             "total_fees": self.total_fees,
         }
 
+    def to_state_dict(self) -> dict[str, Any]:
+        return {
+            "cash": self.cash,
+            "qty": self.qty,
+            "avg_entry": self.avg_entry,
+            "inv_units": self.inv_units,
+            "total_fees": self.total_fees,
+            "trades_count": self.trades_count,
+            "peak_equity": self.peak_equity,
+            "max_dd_pct": self.max_dd_pct,
+            "liquidated": self.liquidated,
+        }
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        if not isinstance(state, dict):
+            return
+        self.cash = float(state.get("cash", self.cash))
+        self.qty = float(state.get("qty", self.qty))
+        self.avg_entry = float(state.get("avg_entry", self.avg_entry))
+        self.inv_units = int(state.get("inv_units", self.inv_units))
+        self.total_fees = float(state.get("total_fees", self.total_fees))
+        self.trades_count = int(state.get("trades_count", self.trades_count))
+        self.peak_equity = float(state.get("peak_equity", self.peak_equity))
+        self.max_dd_pct = float(state.get("max_dd_pct", self.max_dd_pct))
+        self.liquidated = bool(state.get("liquidated", self.liquidated))
+
 
 class CvdMakerSim:
     """玩法 1：CVD 订单流避雷针 + 动态 ATR 做市 + 轻仓成本保护 + 5% 硬止损 + 冷却/单日熔断。"""
@@ -351,13 +377,20 @@ class CvdMakerSim:
             self.ask_quote = None
             filled_any = True
 
-        # 3. CVD 避雷针状态判断
+        # 3. CVD 避雷针 + 60m 慢趋势避雷针状态判断
         if flow > self.cfg.cvd_block_threshold:
             block_state = 1   # 资金疯狂扫货 -> 暂停新开空单
         elif flow < -self.cfg.cvd_block_threshold:
             block_state = -1  # 资金疯狂砸盘 -> 暂停新开多单
         else:
             block_state = 0
+
+        if block_state == 0 and self.cfg.trend_block_pct > 0:
+            trend_ret = tracker.window_return_pct(self.cfg.trend_window_bars)
+            if trend_ret >= self.cfg.trend_block_pct:
+                block_state = 1   # 60m 单边慢涨 -> 暂停逆势开/加空单
+            elif trend_ret <= -self.cfg.trend_block_pct:
+                block_state = -1  # 60m 单边慢跌 -> 暂停逆势开/加多单
 
         need_refresh = (
             filled_any
@@ -383,16 +416,32 @@ class CvdMakerSim:
         bid_px = center * (1.0 - hs)
         ask_px = center * (1.0 + hs)
 
-        # 轻仓成本价保护（ProtU = 5）
-        if self.cfg.protect_max_units > 0 and inv != 0:
+        # 轻仓成本价保护（ProtU = 5）+ 重仓平滑渐进释放（杜绝 5->6 份断崖跳变贴盘口割肉）
+        if self.cfg.protect_max_units > 0 and inv != 0 and self.account.avg_entry > 0:
+            min_edge = max(self.cfg.heavy_min_edge_ratio * hs, self.cfg.min_half_spread * 0.5)
+            abs_inv = abs(inv)
             if inv > 0:
                 bid_px = min(bid_px, self.account.avg_entry * (1.0 - hs))
-                if inv <= self.cfg.protect_max_units:
-                    ask_px = max(ask_px, self.account.avg_entry * (1.0 + self.cfg.profit_floor))
+                prot_px = self.account.avg_entry * (1.0 + self.cfg.profit_floor)
+                if abs_inv <= self.cfg.protect_max_units:
+                    ask_px = max(ask_px, prot_px)
+                else:
+                    safe_floor = mid * (1.0 + min_edge)
+                    span = max(1, self.cfg.max_units - self.cfg.protect_max_units)
+                    decay = max(0.0, 1.0 - (abs_inv - self.cfg.protect_max_units) / span)
+                    smooth_floor = prot_px - (1.0 - decay) * max(0.0, prot_px - safe_floor)
+                    ask_px = max(ask_px, smooth_floor, safe_floor)
             else:
                 ask_px = max(ask_px, self.account.avg_entry * (1.0 + hs))
-                if (-inv) <= self.cfg.protect_max_units:
-                    bid_px = min(bid_px, self.account.avg_entry * (1.0 - self.cfg.profit_floor))
+                prot_px = self.account.avg_entry * (1.0 - self.cfg.profit_floor)
+                if abs_inv <= self.cfg.protect_max_units:
+                    bid_px = min(bid_px, prot_px)
+                else:
+                    safe_cap = mid * (1.0 - min_edge)
+                    span = max(1, self.cfg.max_units - self.cfg.protect_max_units)
+                    decay = max(0.0, 1.0 - (abs_inv - self.cfg.protect_max_units) / span)
+                    smooth_cap = prot_px + (1.0 - decay) * max(0.0, safe_cap - prot_px)
+                    bid_px = min(bid_px, smooth_cap, safe_cap)
 
         # Post-Only 约束：不跨盘口吃单
         bid_px = min(bid_px, tracker.best_bid)
@@ -425,6 +474,29 @@ class CvdMakerSim:
         snap["daily_halt_reason"] = self._daily_halt_reason
         snap["day_pnl"] = round(self.account.equity(tracker.mid) - self._day_start_equity, 4)
         return snap
+
+    def to_state_dict(self) -> dict[str, Any]:
+        return {
+            "account": self.account.to_state_dict(),
+            "current_day_id": self._current_day_id,
+            "day_start_equity": self._day_start_equity,
+            "stops_today": self._stops_today,
+            "cooldown_until_ms": self._cooldown_until_ms,
+            "daily_halted": self._daily_halted,
+            "daily_halt_reason": self._daily_halt_reason,
+        }
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        if not isinstance(state, dict):
+            return
+        if isinstance(state.get("account"), dict):
+            self.account.restore_state(state["account"])
+        self._current_day_id = int(state.get("current_day_id", self._current_day_id))
+        self._day_start_equity = float(state.get("day_start_equity", self._day_start_equity))
+        self._stops_today = int(state.get("stops_today", self._stops_today))
+        self._cooldown_until_ms = int(state.get("cooldown_until_ms", self._cooldown_until_ms))
+        self._daily_halted = bool(state.get("daily_halted", self._daily_halted))
+        self._daily_halt_reason = str(state.get("daily_halt_reason", self._daily_halt_reason))
 
 
 class SpikeSniperSim:
@@ -627,3 +699,48 @@ class SpikeSniperSim:
         snap["tp_quote"] = round(self.tp_quote.price, 4) if self.tp_quote else None
         snap["sl_price"] = round(self.sl_price, 4) if self.sl_price > 0 else None
         return snap
+
+    def to_state_dict(self) -> dict[str, Any]:
+        return {
+            "account": self.account.to_state_dict(),
+            "state": self.state if self.state == "IN_POSITION" else "IDLE",
+            "entry_ts_ms": self.entry_ts_ms,
+            "sl_price": self.sl_price,
+            "cooldown_until_ms": self.cooldown_until_ms,
+            "tp_quote": (
+                {
+                    "side": self.tp_quote.side,
+                    "price": self.tp_quote.price,
+                    "notional": self.tp_quote.notional,
+                    "placed_ts_ms": self.tp_quote.placed_ts_ms,
+                    "reason": self.tp_quote.reason,
+                }
+                if self.tp_quote is not None and self.state == "IN_POSITION"
+                else None
+            ),
+        }
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        if not isinstance(state, dict):
+            return
+        if isinstance(state.get("account"), dict):
+            self.account.restore_state(state["account"])
+        self.cooldown_until_ms = int(state.get("cooldown_until_ms", self.cooldown_until_ms))
+        if state.get("state") == "IN_POSITION" and self.account.inv_units != 0:
+            self.state = "IN_POSITION"
+            self.entry_ts_ms = int(state.get("entry_ts_ms", 0))
+            self.sl_price = float(state.get("sl_price", 0.0))
+            tp = state.get("tp_quote")
+            if isinstance(tp, dict):
+                self.tp_quote = ActiveQuote(
+                    side=str(tp["side"]),
+                    price=float(tp["price"]),
+                    notional=float(tp["notional"]),
+                    placed_ts_ms=int(tp["placed_ts_ms"]),
+                    reason=str(tp.get("reason", "sniper_tp")),
+                )
+        else:
+            self.state = "IDLE"
+            self.entry_quote = None
+            self.tp_quote = None
+            self.sl_price = 0.0

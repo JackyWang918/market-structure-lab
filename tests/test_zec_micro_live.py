@@ -196,8 +196,8 @@ def test_live_engine_startup_quotes_keep_queue_and_gtx_reject(tmp_path: Path) ->
     assert engine.ask_order is not None
     first_ask_id = engine.ask_order.order_id
 
-    # 31 秒后价格未变：卖单原地保留（不撤单），买单补挂成功
-    engine.on_tick(t0 + 31_000, tracker)
+    # 61 秒后价格未变：卖单原地保留（不撤单），买单补挂成功
+    engine.on_tick(t0 + 61_000, tracker)
     assert engine.diag["orders_kept"] == 1
     assert engine.ask_order.order_id == first_ask_id
     assert engine.bid_order is not None
@@ -375,18 +375,18 @@ def test_live_engine_reprice_deadband_keeps_queue(tmp_path: Path) -> None:
     ask_id_1 = engine.ask_order.order_id
     placed_after_first = engine.diag["orders_placed"]
 
-    # 31 秒后价格微移 +0.20 U (+0.025% < 0.05% 死区) -> 应原地保留双边挂单，零撤单
-    tracker.on_book_ticker(t0 + 31_000, 800.1, 800.3)
-    engine.on_tick(t0 + 31_000, tracker)
+    # 61 秒后价格微移 +0.20 U (+0.025% < 0.05% 死区) -> 应原地保留双边挂单，零撤单
+    tracker.on_book_ticker(t0 + 61_000, 800.1, 800.3)
+    engine.on_tick(t0 + 61_000, tracker)
     assert engine.bid_order.order_id == bid_id_1
     assert engine.ask_order.order_id == ask_id_1
     assert engine.diag["orders_placed"] == placed_after_first
     assert engine.diag["orders_canceled"] == 0
     assert engine.diag["orders_kept"] == 2
 
-    # 再过 31 秒价格移动 +1.00 U (+0.125% > 0.05%) -> 触发正常重挂
-    tracker.on_book_ticker(t0 + 62_000, 800.9, 801.1)
-    engine.on_tick(t0 + 62_000, tracker)
+    # 再过 61 秒价格移动 +1.00 U (+0.125% > 0.05%) -> 触发正常重挂
+    tracker.on_book_ticker(t0 + 122_000, 800.9, 801.1)
+    engine.on_tick(t0 + 122_000, tracker)
     assert engine.bid_order.order_id != bid_id_1
     assert engine.ask_order.order_id != ask_id_1
     assert engine.diag["orders_canceled"] == 2
@@ -503,3 +503,51 @@ def test_live_engine_hedge_unlock_closes_smaller_side(tmp_path: Path) -> None:
     assert ex.market_closes[0]["position_side"] == "LONG"
     assert ex.market_closes[0]["quantity"] == pytest.approx(0.061)
     assert engine.pos_qty == pytest.approx(-0.121)
+
+
+def test_live_engine_smooth_heavy_protection_and_slow_trend_block(tmp_path: Path) -> None:
+    """实盘引擎同步验证：第 6 份重仓平滑保护防贴盘口割肉 + 60m 单边慢涨拦截逆势空单。"""
+    ex = FakeFuturesExchange()
+    cfg = LivePlay1Config(
+        mode="LIVE",
+        order_notional=50.0,
+        max_units=10,
+        protect_max_units=5,
+        profit_floor=0.0012,
+        heavy_min_edge_ratio=0.5,
+        trend_window_bars=60,
+        trend_block_pct=0.015,
+        db_path=tmp_path / "live_opt.sqlite3",
+    )
+    engine = Play1LiveEngine(cfg, ex)  # type: ignore[arg-type]
+    t0 = 1_798_500_000_000
+    engine.startup(t0)
+
+    # 1. 验证重仓 -6 份平滑保护：均价 803.4，现价 828.7，平空买单远低于 best_bid(828.72)
+    tracker = _seeded_tracker(828.73)
+    engine.pos_qty = -(300.0 / 803.4)  # 6 units * 50U
+    engine.avg_entry = 803.4
+    bid_target, _ = engine._compute_quote_targets(tracker, block_state=0)
+    assert bid_target is not None
+    assert float(bid_target[0]) < 812.0
+    assert float(bid_target[0]) < tracker.best_bid - 10.0
+
+    # 2. 验证 60m 单边慢涨 (+2.4%) 即使短期 FlowRatio < 0.35 也屏蔽逆势空单
+    trend_tracker = MicrostructureTracker(max_trade_window_sec=120.0, bar_history=60)
+    klines = [
+        [t0 + i * 60_000, 800.0 + i * 0.65, (800.65 + i * 0.65) * 1.001, (800.0 + i * 0.65) * 0.999, 800.65 + i * 0.65, 100.0, t0 + i * 60_000 + 59999, 80_000.0, 50, 0, 40_000.0, 0]
+        for i in range(30)
+    ]
+    trend_tracker.seed_from_rest_klines(klines)
+    t1 = t0 + 30 * 60_000
+    trend_tracker.on_agg_trade(t1 + 1000, 819.5, 55.0, is_buyer_maker=False)
+    trend_tracker.on_agg_trade(t1 + 1500, 819.5, 45.0, is_buyer_maker=True)
+    trend_tracker.on_book_ticker(t1 + 1500, 819.4, 819.6)
+
+    engine.pos_qty = 0.0
+    engine.avg_entry = 0.0
+    engine._last_refresh_ms = 0
+    engine.on_tick(t1 + 1500, trend_tracker)
+    assert engine.ask_order is None
+    assert engine.bid_order is not None
+

@@ -378,3 +378,142 @@ def test_play1_daily_loss_limit_circuit_breaker() -> None:
     assert st["daily_halt_reason"] == "daily_loss_limit_5U"
 
 
+def test_play1_heavy_inventory_smooth_protection_no_instant_cut() -> None:
+    """验证第 5->6 份重仓平滑保护：不再断崖贴盘口 best_bid 瞬间割肉。"""
+    tracker = _make_seeded_tracker(base_price=800.0)
+    cfg = CvdMakerConfig(
+        order_notional=100.0,
+        max_units=10,
+        protect_max_units=5,
+        profit_floor=0.0012,
+        heavy_min_edge_ratio=0.5,
+        min_half_spread=0.0015,
+        atr_mult=1.2,
+    )
+    sim = CvdMakerSim(cfg)
+    t0 = 1_700_000_000_000 + 30 * 60_000
+
+    # 模拟已套牢 6 份空单（均价 803.4），现价涨至 828.7（与实盘镜像复现场景一致）
+    sim.account.inv_units = -6
+    sim.account.avg_entry = 803.4
+    sim.account.qty = -(600.0 / 803.4)
+
+    tracker.on_book_ticker(t0 + 1000, 828.72, 828.74)
+    sim.on_tick(t0 + 1000, tracker)
+    assert sim.bid_quote is not None
+    # 第 6 份刚超 protect_max_units=5，应保留 80% 保护，远低于 best_bid(828.72)，不会瞬间割肉
+    assert sim.bid_quote.price < 812.0
+    assert sim.bid_quote.price < tracker.best_bid - 10.0
+
+    # 即使满仓 -10 份，平空买单仍须低于 mid * (1 - 0.5*hs)，绝不贴盘口 best_bid
+    sim.account.inv_units = -10
+    sim.account.qty = -(1000.0 / 803.4)
+    sim._last_refresh_ms = 0
+    sim.on_tick(t0 + 2000, tracker)
+    assert sim.bid_quote is not None
+    assert sim.bid_quote.price <= tracker.mid * (1.0 - 0.5 * cfg.min_half_spread) + 1e-6
+    assert sim.bid_quote.price < tracker.best_bid
+
+
+def test_play1_slow_trend_blocks_counter_trend_entry() -> None:
+    """验证 60m 单边慢涨（+2.4%）即使短期 CVD < 0.35 也能屏蔽逆势空单，但允许减仓。"""
+    tracker = MicrostructureTracker(max_trade_window_sec=120.0, bar_history=60)
+    start_ms = 1_700_000_000_000
+    klines = []
+    for i in range(30):
+        ts = start_ms + i * 60_000
+        o = 800.0 + i * 0.65
+        c = o + 0.65
+        klines.append([ts, o, c * 1.001, o * 0.999, c, 100.0, ts + 59999, 80_000.0, 50, 0, 40_000.0, 0])
+    tracker.seed_from_rest_klines(klines)
+    t0 = start_ms + 30 * 60_000
+
+    # 短期 60s FlowRatio = +0.10（远低于 0.35），但 60m 累计涨幅 > +2%
+    tracker.on_agg_trade(t0 + 1000, 819.5, 55.0, is_buyer_maker=False)
+    tracker.on_agg_trade(t0 + 1500, 819.5, 45.0, is_buyer_maker=True)
+    tracker.on_book_ticker(t0 + 1500, 819.4, 819.6)
+
+    sim = CvdMakerSim(CvdMakerConfig(trend_window_bars=60, trend_block_pct=0.015))
+    sim.on_tick(t0 + 1500, tracker)
+    # 慢涨期禁止新开空单 (ask_quote=None)，允许顺势买单
+    assert sim.ask_quote is None
+    assert sim.bid_quote is not None
+
+    # 若已有空仓，慢涨期仍允许挂买单减仓，但禁止继续加空
+    sim.account.inv_units = -2
+    sim.account.avg_entry = 810.0
+    sim.account.qty = -(200.0 / 810.0)
+    sim._last_refresh_ms = 0
+    sim.on_tick(t0 + 2000, tracker)
+    assert sim.ask_quote is None
+    assert sim.bid_quote is not None
+
+
+def test_sim_checkpoint_save_and_restore(tmp_path: Path) -> None:
+    """验证模拟盘重启恢复：优先从 sim_checkpoint 恢复，老库无 checkpoint 时从快照兜底恢复。"""
+    from zec_micro_sim.runner import restore_sim_state, save_sim_state
+
+    db = tmp_path / "sim_ckpt.sqlite3"
+    init_db(db)
+
+    p1 = CvdMakerSim()
+    p2 = SpikeSniperSim()
+    p1.account.cash = 1018.5
+    p1.account.inv_units = -2
+    p1.account.avg_entry = 805.0
+    p1.account.qty = -(200.0 / 805.0)
+    p1.account.trades_count = 42
+    p1.account.total_fees = 1.24
+    p1.account.peak_equity = 1025.0
+    p1.account.max_dd_pct = 1.35
+    p1._stops_today = 1
+    p1._daily_halted = True
+    p1._daily_halt_reason = "daily_loss_limit_60U"
+    p2.account.cash = 998.13
+    p2.account.trades_count = 2
+
+    save_sim_state(p1, p2, db)
+
+    p1_new = CvdMakerSim()
+    p2_new = SpikeSniperSim()
+    assert restore_sim_state(p1_new, p2_new, db) is True
+    assert p1_new.account.cash == pytest.approx(1018.5)
+    assert p1_new.account.inv_units == -2
+    assert p1_new.account.avg_entry == pytest.approx(805.0)
+    assert p1_new.account.trades_count == 42
+    assert p1_new._stops_today == 1
+    assert p1_new._daily_halted is True
+    assert p2_new.account.cash == pytest.approx(998.13)
+
+    # 验证老库（仅有 equity_snapshots、无 sim_checkpoint）的兜底恢复
+    db_legacy = tmp_path / "legacy.sqlite3"
+    init_db(db_legacy)
+    record_equity_snapshot(
+        {
+            "ts_ms": 1_700_000_060_000,
+            "strategy": "play1_cvd_mm",
+            "mark_price": 820.0,
+            "cash_balance": 1010.0,
+            "unrealized_pnl": -10.0,
+            "equity": 1000.0,
+            "max_dd_pct": 2.0,
+            "inv_units": -2,
+            "notional": 205.0,
+            "flow_ratio_60s": 0.1,
+            "atr_pct": 0.002,
+            "trades_count": 30,
+            "total_fees": 0.8,
+        },
+        db_legacy,
+    )
+    p1_leg = CvdMakerSim()
+    p2_leg = SpikeSniperSim()
+    assert restore_sim_state(p1_leg, p2_leg, db_legacy) is True
+    assert p1_leg.account.cash == pytest.approx(1010.0)
+    assert p1_leg.account.inv_units == -2
+    assert p1_leg.account.qty == pytest.approx(-(205.0 / 820.0))
+    assert p1_leg.account.avg_entry == pytest.approx(820.0 + (-10.0) / (205.0 / 820.0))
+    assert p1_leg.account.trades_count == 30
+
+
+

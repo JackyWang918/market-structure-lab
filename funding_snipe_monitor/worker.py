@@ -352,6 +352,25 @@ class FundingMonitorWorker:
                         )
                     continue
 
+                # 主账户持仓防撞保护：若该币种已有任意方向持仓（例如 H3b 实盘在持），跳过开仓且不改保证金/杠杆
+                try:
+                    has_pos = self.live_exchange.has_any_position(sym)
+                except LiveExchangeError as exc:
+                    add_log(db, now_ms, "WARN", f"[LIVE] 查持仓防撞失败，保守跳过 {sym}: {exc}", symbol=sym)
+                    continue
+                if has_pos:
+                    key = (sym, settle_ms)
+                    if key not in self._logged_skips:
+                        self._logged_skips.add(key)
+                        add_log(
+                            db,
+                            now_ms,
+                            "SKIP",
+                            f"[LIVE] 跳过 {sym}：主账户已存在该币种持仓，防与其他实盘策略撞仓",
+                            symbol=sym,
+                        )
+                    continue
+
                 target_notional = min(self.cfg.live_notional_usdt, self.cfg.live_max_notional_usdt)
                 tag = f"{sym}_{settle_ms // 60000}"
                 try:

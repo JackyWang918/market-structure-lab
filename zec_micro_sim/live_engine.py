@@ -651,6 +651,14 @@ class Play1LiveEngine:
             else:
                 block_state = 0
 
+        # 3.5 60m 慢趋势避雷针兜底：短期 CVD 未拦截时，若 60m 单边涨跌幅超阈值则禁止逆势开/加仓
+        if block_state == 0 and self.cfg.trend_block_pct > 0:
+            trend_ret = tracker.window_return_pct(self.cfg.trend_window_bars)
+            if trend_ret >= self.cfg.trend_block_pct:
+                block_state = 1
+            elif trend_ret <= -self.cfg.trend_block_pct:
+                block_state = -1
+
         need_refresh = (
             self._last_refresh_ms == 0
             or block_state != self._last_block_state
@@ -705,16 +713,32 @@ class Play1LiveEngine:
         bid_raw = center * (1.0 - hs)
         ask_raw = center * (1.0 + hs)
 
-        # 轻仓成本价保护（ProtU = 5）
+        # 轻仓成本价保护（ProtU = 5）+ 重仓平滑渐进释放（杜绝 5->6 份断崖跳变贴盘口割肉）
         if self.cfg.protect_max_units > 0 and inv != 0 and self.avg_entry > 0:
+            min_edge = max(self.cfg.heavy_min_edge_ratio * hs, self.cfg.min_half_spread * 0.5)
+            abs_inv = abs(inv)
             if inv > 0:
                 bid_raw = min(bid_raw, self.avg_entry * (1.0 - hs))
-                if inv <= self.cfg.protect_max_units:
-                    ask_raw = max(ask_raw, self.avg_entry * (1.0 + self.cfg.profit_floor))
+                prot_px = self.avg_entry * (1.0 + self.cfg.profit_floor)
+                if abs_inv <= self.cfg.protect_max_units:
+                    ask_raw = max(ask_raw, prot_px)
+                else:
+                    safe_floor = mid * (1.0 + min_edge)
+                    span = max(1, self.cfg.max_units - self.cfg.protect_max_units)
+                    decay = max(0.0, 1.0 - (abs_inv - self.cfg.protect_max_units) / span)
+                    smooth_floor = prot_px - (1.0 - decay) * max(0.0, prot_px - safe_floor)
+                    ask_raw = max(ask_raw, smooth_floor, safe_floor)
             else:
                 ask_raw = max(ask_raw, self.avg_entry * (1.0 + hs))
-                if (-inv) <= self.cfg.protect_max_units:
-                    bid_raw = min(bid_raw, self.avg_entry * (1.0 - self.cfg.profit_floor))
+                prot_px = self.avg_entry * (1.0 - self.cfg.profit_floor)
+                if abs_inv <= self.cfg.protect_max_units:
+                    bid_raw = min(bid_raw, prot_px)
+                else:
+                    safe_cap = mid * (1.0 - min_edge)
+                    span = max(1, self.cfg.max_units - self.cfg.protect_max_units)
+                    decay = max(0.0, 1.0 - (abs_inv - self.cfg.protect_max_units) / span)
+                    smooth_cap = prot_px + (1.0 - decay) * max(0.0, safe_cap - prot_px)
+                    bid_raw = min(bid_raw, smooth_cap, safe_cap)
 
         # Post-Only 约束 + 按 tick 方向安全取整
         bid_px = round_price_down(min(bid_raw, tracker.best_bid), tick)

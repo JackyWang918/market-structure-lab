@@ -200,6 +200,16 @@ class FundingLiveExchange:
             }
         return None
 
+    def has_any_position(self, symbol: str) -> bool:
+        """检查主账户该币种是否已有任意方向（多/空/单向）非零持仓，用于防与其他实盘策略撞仓。"""
+        rows = self._signed("/fapi/v3/positionRisk", symbol=symbol)
+        for r in rows:
+            if r.get("symbol") != symbol:
+                continue
+            if abs(Decimal(str(r.get("positionAmt") or "0"))) > 0:
+                return True
+        return False
+
     def prepare_symbol(self, symbol: str) -> None:
         """确保该币种为逐仓（ISOLATED）+ 指定杠杆（默认 5x）。"""
         try:

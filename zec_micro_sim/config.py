@@ -41,8 +41,11 @@ class CvdMakerConfig:
     skew_ratio: float = 0.25
     protect_max_units: int = 5        # 前 5 份轻仓成本价保护
     profit_floor: float = 0.0012      # 保护线：成本价 ± 0.12%（3x 双边 Maker 费）
+    heavy_min_edge_ratio: float = 0.5 # 重仓减仓单距中价最小缓冲比例（防刚加仓贴盘口割肉）
     cvd_window_sec: float = 60.0      # 60 秒主动买卖净流入窗口
     cvd_block_threshold: float = 0.35 # |FlowRatio| > 0.35 时暂停逆势开仓
+    trend_window_bars: int = 60       # 60m 慢趋势过滤窗口（防温水煮青蛙单边慢涨/慢跌套牢）
+    trend_block_pct: float = 0.015    # 60m 累计涨跌幅 >= ±1.5% 时暂停逆势新开/加仓
     quote_refresh_sec: float = 30.0   # 每 30 秒重算挂单价（让挂单停留盘口吃震荡成交）
     stop_loss_pct: float = 0.05       # 5% 硬止损（相对持仓均价）
     stop_cooldown_sec: float = 7200.0 # 触发硬止损后强制冷却 2 小时，避免单边市反复接飞刀
@@ -93,11 +96,14 @@ class LivePlay1Config:
     skew_ratio: float = 0.25
     protect_max_units: int = 5        # 前 5 份轻仓成本价保护
     profit_floor: float = 0.0012      # 成本价 ± 0.12%
+    heavy_min_edge_ratio: float = 0.5 # 重仓减仓单距中价最小缓冲比例（防刚加仓贴盘口割肉）
     cvd_window_sec: float = 60.0
     cvd_block_threshold: float = 0.35
     cvd_release_threshold: float = 0.25 # 迟滞防抖：触发 |Flow|>0.35 后需回落至 <0.25 才解除屏蔽
-    quote_refresh_sec: float = 30.0
-    quote_reprice_min_pct: float = 0.0005  # 0.05% 最小改价死区：低于此变动原地保留队列，大幅降撤单率
+    trend_window_bars: int = 60       # 60m 慢趋势过滤窗口（防温水煮青蛙单边慢涨/慢跌套牢）
+    trend_block_pct: float = 0.015    # 60m 累计涨跌幅 >= ±1.5% 时暂停逆势新开/加仓
+    quote_refresh_sec: float = 60.0   # 60 秒重算周期（省单档：减少撤单率并保住盘口队列排位）
+    quote_reprice_min_pct: float = 0.0010  # 0.10% 最小改价死区：低于此变动原地保留队列，大幅降撤单率
     stop_loss_pct: float = 0.05       # 5% 硬止损（交易所端 Algo STOP_MARKET + 本地双保险）
     stop_cooldown_sec: float = 7200.0 # 硬止损后冷却 2 小时
     daily_max_stops: int = 2          # UTC 单日最多 2 次硬止损
@@ -156,6 +162,8 @@ def load_live_config(
         leverage=max(1, get_int("ZEC_MICRO_LEVERAGE", 10)),
         order_notional=max(10.0, get_float("ZEC_MICRO_ORDER_NOTIONAL", 50.0)),
         max_units=max(1, get_int("ZEC_MICRO_MAX_UNITS", 10)),
+        quote_refresh_sec=max(5.0, get_float("ZEC_MICRO_QUOTE_REFRESH_SEC", 60.0)),
+        quote_reprice_min_pct=max(0.0, get_float("ZEC_MICRO_QUOTE_REPRICE_MIN_PCT", 0.0010)),
         stop_loss_pct=max(0.01, get_float("ZEC_MICRO_STOP_LOSS_PCT", 0.05)),
         stop_cooldown_sec=max(0.0, get_float("ZEC_MICRO_STOP_COOLDOWN_SEC", 7200.0)),
         daily_max_stops=max(1, get_int("ZEC_MICRO_DAILY_MAX_STOPS", 2)),

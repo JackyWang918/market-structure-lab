@@ -22,7 +22,14 @@ from .config import (
     WS_PUBLIC_URL,
 )
 from .microstructure import MicrostructureTracker
-from .storage import init_db, record_equity_snapshot, record_trade, set_state
+from .storage import (
+    get_state,
+    init_db,
+    load_latest_snapshot,
+    record_equity_snapshot,
+    record_trade,
+    set_state,
+)
 from .strategies import CvdMakerSim, SpikeSniperSim
 
 LOGGER = logging.getLogger("zec_micro_sim")
@@ -47,6 +54,80 @@ def fetch_seed_klines(symbol: str = SYMBOL, limit: int = 60) -> list:
     return r.json()
 
 
+def _restore_account_from_snapshot(strat: CvdMakerSim | SpikeSniperSim, snap: dict) -> None:
+    """兼容旧库无 sim_checkpoint 时，从最新一条 equity_snapshot 兜底恢复账户状态。"""
+    acc = strat.account
+    acc.cash = float(snap.get("cash_balance", acc.cash))
+    acc.inv_units = int(snap.get("inv_units", 0))
+    acc.total_fees = float(snap.get("total_fees", 0.0))
+    acc.trades_count = int(snap.get("trades_count", 0))
+    acc.max_dd_pct = float(snap.get("max_dd_pct", 0.0))
+    eq = float(snap.get("equity", acc.initial_capital))
+    if acc.max_dd_pct > 0 and acc.max_dd_pct < 100.0:
+        acc.peak_equity = max(acc.initial_capital, eq / (1.0 - acc.max_dd_pct / 100.0))
+    else:
+        acc.peak_equity = max(acc.initial_capital, eq)
+    mark = float(snap.get("mark_price", 0.0))
+    notional = float(snap.get("notional", 0.0))
+    upnl = float(snap.get("unrealized_pnl", 0.0))
+    if acc.inv_units != 0 and mark > 0 and notional > 0:
+        abs_qty = notional / mark
+        acc.qty = abs_qty if acc.inv_units > 0 else -abs_qty
+        acc.avg_entry = (mark - upnl / abs_qty) if acc.inv_units > 0 else (mark + upnl / abs_qty)
+    else:
+        acc.qty = 0.0
+        acc.avg_entry = 0.0
+
+
+def restore_sim_state(play1: CvdMakerSim, play2: SpikeSniperSim, db_path: Path) -> bool:
+    """启动时恢复模拟盘双账户历史净值、持仓与风控状态（避免重启重置回 1000U）。"""
+    ckpt = get_state("sim_checkpoint", db_path)
+    if isinstance(ckpt, dict):
+        if isinstance(ckpt.get("play1"), dict):
+            play1.restore_state(ckpt["play1"])
+        if isinstance(ckpt.get("play2"), dict):
+            play2.restore_state(ckpt["play2"])
+        LOGGER.info(
+            "已从 sim_checkpoint 恢复历史状态 | P1: cash=%.2f inv=%+d trd=%d | P2: cash=%.2f inv=%+d trd=%d",
+            play1.account.cash,
+            play1.account.inv_units,
+            play1.account.trades_count,
+            play2.account.cash,
+            play2.account.inv_units,
+            play2.account.trades_count,
+        )
+        return True
+
+    restored_any = False
+    for strat in (play1, play2):
+        snap = load_latest_snapshot(strat.NAME, db_path)
+        if snap is not None:
+            _restore_account_from_snapshot(strat, snap)
+            restored_any = True
+    if restored_any:
+        LOGGER.info(
+            "已从历史快照兜底恢复状态 | P1: cash=%.2f inv=%+d trd=%d | P2: cash=%.2f inv=%+d trd=%d",
+            play1.account.cash,
+            play1.account.inv_units,
+            play1.account.trades_count,
+            play2.account.cash,
+            play2.account.inv_units,
+            play2.account.trades_count,
+        )
+    return restored_any
+
+
+def save_sim_state(play1: CvdMakerSim, play2: SpikeSniperSim, db_path: Path) -> None:
+    set_state(
+        "sim_checkpoint",
+        {
+            "play1": play1.to_state_dict(),
+            "play2": play2.to_state_dict(),
+        },
+        db_path,
+    )
+
+
 async def run_live_simulation(
     *,
     db_path: Path = DB_PATH,
@@ -61,6 +142,7 @@ async def run_live_simulation(
     tracker = MicrostructureTracker(max_trade_window_sec=120.0, bar_history=60)
     play1 = CvdMakerSim(play1_cfg)
     play2 = SpikeSniperSim(play2_cfg)
+    restore_sim_state(play1, play2, db_path)
 
     try:
         klines = await asyncio.to_thread(fetch_seed_klines, SYMBOL, 60)
@@ -103,6 +185,7 @@ async def run_live_simulation(
             },
             db_path,
         )
+        save_sim_state(play1, play2, db_path)
 
     def log_heartbeat(ts_ms: int) -> None:
         s1 = play1.status_dict(ts_ms, tracker)
@@ -141,9 +224,11 @@ async def run_live_simulation(
 
     def handle_event(ts_ms: int) -> None:
         nonlocal last_log_mono, last_snap_mono
+        had_fills = False
         for strat in (play1, play2):
             fills = strat.on_tick(ts_ms, tracker)
             for ev in fills:
+                had_fills = True
                 record_trade(ev, db_path)
                 LOGGER.info(
                     "[FILL] %s | %s %s @ %.4f | qty=%.4f (%.1fU) | fee=%.4f | rpnl=%+.4f | inv=%+d | flow=%+.2f | %s",
@@ -159,6 +244,8 @@ async def run_live_simulation(
                     ev["flow_ratio"],
                     ev["reason"],
                 )
+        if had_fills:
+            save_sim_state(play1, play2, db_path)
 
         now_mono = time.monotonic()
         if tracker.mid > 0 and (last_snap_mono == 0.0 or (now_mono - last_snap_mono) >= snapshot_interval_sec):

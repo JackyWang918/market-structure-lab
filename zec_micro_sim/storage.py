@@ -148,6 +148,34 @@ def set_state(key: str, value: Any, db_path: Path = DB_PATH) -> None:
         )
 
 
+def get_state(key: str, db_path: Path = DB_PATH) -> Any | None:
+    if not db_path.exists():
+        return None
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT value_json FROM runtime_state WHERE key = ?",
+            (key,),
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        return json.loads(row[0])
+    except Exception:
+        return None
+
+
+def load_latest_snapshot(strategy: str, db_path: Path = DB_PATH) -> dict[str, Any] | None:
+    if not db_path.exists():
+        return None
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT * FROM equity_snapshots WHERE strategy = ? ORDER BY ts_ms DESC LIMIT 1",
+            (strategy,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
 def load_summary(db_path: Path = DB_PATH, recent_limit: int = 10) -> dict[str, Any]:
     if not db_path.exists():
         return {"exists": False, "strategies": {}, "recent_trades": [], "runtime": {}}

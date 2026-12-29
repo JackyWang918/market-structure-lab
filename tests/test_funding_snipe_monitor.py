@@ -109,15 +109,24 @@ def test_stop_loss_before_settlement_pays_zero_funding(tmp_path: Path) -> None:
 
 
 class FakeLiveExchange:
-    def __init__(self, wallet: float = 400.0, available: float = 300.0) -> None:
+    def __init__(
+        self,
+        wallet: float = 400.0,
+        available: float = 300.0,
+        existing_positions: set[str] | None = None,
+    ) -> None:
         self.wallet = wallet
         self.available = available
+        self.existing_positions: set[str] = set(existing_positions or ())
         self.opened: list[dict] = []
         self.closed: list[dict] = []
         self.already_closed_by_sl = False
 
     def read_usdt_balance(self) -> dict[str, float]:
         return {"wallet": self.wallet, "available": self.available}
+
+    def has_any_position(self, symbol: str) -> bool:
+        return symbol in self.existing_positions
 
     def open_short_with_stop(
         self,
@@ -223,6 +232,35 @@ def test_live_mode_respects_min_available_balance(tmp_path: Path) -> None:
     res = worker.run_once(now_ms=t_open)
     assert res["open_count"] == 0
     assert len(exch.opened) == 0
+
+
+def test_live_mode_blocks_zec_and_existing_main_account_position(tmp_path: Path) -> None:
+    """LIVE 模式应屏蔽 ZECUSDT，并在主账户已有该币种持仓时跳过开仓以防与其他实盘撞仓。"""
+    db_path = tmp_path / "test_live_collision_guard.sqlite3"
+    cfg = MonitorConfig(mode="LIVE", live_notional_usdt=100.0, live_min_avail_usdt=120.0)
+    assert "ZECUSDT" in cfg.blacklist_symbols
+
+    client = FakeClient()
+    exch = FakeLiveExchange(wallet=500.0, available=300.0, existing_positions={"INITUSDT"})
+    worker = FundingMonitorWorker(cfg=cfg, client=client, db_path=db_path, live_exchange=exch)
+
+    settle_ms = 1_800_000_000_000
+    t_open = settle_ms - 50_000
+    client.tickers = [
+        PremiumTicker("ZECUSDT", 800.0, 810.0, -0.0200, settle_ms, t_open),
+        PremiumTicker("INITUSDT", 0.50, 0.51, -0.0200, settle_ms, t_open),
+        PremiumTicker("CLEANUSDT", 1.00, 1.02, -0.0180, settle_ms, t_open),
+    ]
+    client.books = {
+        "ZECUSDT": BookTop("ZECUSDT", 800.0, 100, 800.1, 100),
+        "INITUSDT": BookTop("INITUSDT", 0.50, 5000, 0.501, 5000),
+        "CLEANUSDT": BookTop("CLEANUSDT", 1.00, 5000, 1.001, 5000),
+    }
+    client.vols = {"ZECUSDT": 50_000_000.0, "INITUSDT": 20_000_000.0, "CLEANUSDT": 15_000_000.0}
+
+    res = worker.run_once(now_ms=t_open)
+    assert res["open_count"] == 1
+    assert [o["symbol"] for o in exch.opened] == ["CLEANUSDT"]
 
 
 def test_pos_dryrun_open_and_close_5m_profit_and_low_liq_skip(tmp_path: Path) -> None:

@@ -42,7 +42,7 @@ class MonitorConfig:
     hold_after_settle_sec: int = 300       # 结算后持仓 5 分钟（300s）平仓
     stop_loss_pct: float = 0.05            # 盘中 +5% 硬止损
     max_concurrent_positions: int = 5      # 同整点最多同时开 5 笔
-    blacklist_symbols: tuple[str, ...] = ("ETHUSDT", "BTCUSDT")  # 隔离主线策略标的
+    blacklist_symbols: tuple[str, ...] = ("ETHUSDT", "BTCUSDT", "ZECUSDT")  # 隔离主线与 ZEC 做市实盘标的
 
     # 模拟盘口径（DRY_RUN）
     initial_equity_usdt: float = 400.0
