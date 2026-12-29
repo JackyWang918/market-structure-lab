@@ -456,3 +456,50 @@ def test_live_engine_error_2022_triggers_immediate_reconcile(tmp_path: Path) -> 
     assert raised_once["done"] is True
     assert engine.pos_qty == 0.0
     assert engine._last_reconcile_ms == t0 + 2000
+
+
+def test_live_engine_hedge_unlock_closes_smaller_side(tmp_path: Path) -> None:
+    ex = FakeFuturesExchange()
+    state = {"unlocked": False}
+
+    def dual_pos(symbol: str) -> dict[str, Any]:
+        if not state["unlocked"]:
+            return {
+                "qty": -0.060,
+                "long_qty": 0.061,
+                "short_qty": 0.121,
+                "avg_entry": 818.02,
+                "unrealized_pnl": 0.20,
+                "isolated_margin": 14.8,
+                "liq_price": 890.0,
+                "active_sides": 2,
+            }
+        return {
+            "qty": -0.121,
+            "long_qty": 0.0,
+            "short_qty": 0.121,
+            "avg_entry": 818.02,
+            "unrealized_pnl": -0.14,
+            "isolated_margin": 9.88,
+            "liq_price": 890.0,
+            "active_sides": 1,
+        }
+
+    orig_close = ex.place_market_close
+
+    def close_and_mark(**kwargs: Any) -> dict[str, Any]:
+        state["unlocked"] = True
+        return orig_close(**kwargs)
+
+    ex.get_position = dual_pos  # type: ignore[method-assign]
+    ex.place_market_close = close_and_mark  # type: ignore[method-assign]
+
+    cfg = LivePlay1Config(mode="LIVE", db_path=tmp_path / "live.sqlite3")
+    engine = Play1LiveEngine(cfg, ex)  # type: ignore[arg-type]
+    engine.startup(1_798_500_000_000)
+
+    assert len(ex.market_closes) == 1
+    assert ex.market_closes[0]["side"] == "SELL"
+    assert ex.market_closes[0]["position_side"] == "LONG"
+    assert ex.market_closes[0]["quantity"] == pytest.approx(0.061)
+    assert engine.pos_qty == pytest.approx(-0.121)

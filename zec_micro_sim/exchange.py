@@ -193,10 +193,13 @@ class BinanceFuturesLiveClient:
         return 0.0
 
     def get_position(self, symbol: str) -> dict[str, Any]:
-        """读取合约净持仓（兼容单向与双向模式，保证返回单侧净仓位）。"""
+        """读取合约净持仓（兼容单向与双向模式，并分别返回 long_qty/short_qty 供防对锁检测）。"""
         rows = self._signed("/fapi/v2/positionRisk", symbol=symbol)
         net_qty = 0.0
-        avg_entry = 0.0
+        long_qty = 0.0
+        short_qty = 0.0
+        long_entry = 0.0
+        short_entry = 0.0
         upnl = 0.0
         iso_margin = 0.0
         liq_price = 0.0
@@ -206,13 +209,26 @@ class BinanceFuturesLiveClient:
             if abs(amt) > 1e-12:
                 active_sides += 1
                 net_qty += amt
-                avg_entry = float(r.get("entryPrice", 0.0))
+                if amt > 0:
+                    long_qty += amt
+                    long_entry = float(r.get("entryPrice", 0.0))
+                else:
+                    short_qty += abs(amt)
+                    short_entry = float(r.get("entryPrice", 0.0))
                 upnl += float(r.get("unRealizedProfit", 0.0))
                 iso_margin += float(r.get("isolatedWallet", 0.0))
                 liq_price = float(r.get("liquidationPrice", 0.0))
+        if net_qty > 1e-12:
+            avg_entry = long_entry
+        elif net_qty < -1e-12:
+            avg_entry = short_entry
+        else:
+            avg_entry = 0.0
         return {
             "qty": net_qty,
-            "avg_entry": avg_entry if abs(net_qty) > 1e-12 else 0.0,
+            "long_qty": long_qty,
+            "short_qty": short_qty,
+            "avg_entry": avg_entry,
             "unrealized_pnl": upnl,
             "isolated_margin": iso_margin,
             "liq_price": liq_price,

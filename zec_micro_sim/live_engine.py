@@ -285,6 +285,37 @@ class Play1LiveEngine:
 
     def _sync_position_from_exchange(self) -> None:
         pos = self.exchange.get_position(self.cfg.symbol)
+        long_q = float(pos.get("long_qty", 0.0))
+        short_q = float(pos.get("short_qty", 0.0))
+        min_step = float(self.symbol_filter.step_size) * 0.5
+        # 双向持仓防对锁保护：若 LONG 和 SHORT 同时非零，自动市价平掉较小一侧解锁
+        if self.cfg.is_live and long_q >= min_step and short_q >= min_step:
+            if long_q <= short_q:
+                unlock_side, unlock_pos, unlock_qty = "SELL", "LONG", long_q
+            else:
+                unlock_side, unlock_pos, unlock_qty = "BUY", "SHORT", short_q
+            qty_dec = round_qty_down(unlock_qty, self.symbol_filter.step_size)
+            if qty_dec >= self.symbol_filter.min_qty:
+                LOGGER.warning(
+                    "[HEDGE UNLOCK] 检测到双向对锁 (LONG=%.4f, SHORT=%.4f)，自动市价平掉较小一侧 %s %s qty=%.4f",
+                    long_q,
+                    short_q,
+                    unlock_side,
+                    unlock_pos,
+                    float(qty_dec),
+                )
+                try:
+                    self.exchange.place_market_close(
+                        symbol=self.cfg.symbol,
+                        side=unlock_side,
+                        position_side=unlock_pos,
+                        quantity=qty_dec,
+                        client_order_id=self._new_cid("ulk"),
+                    )
+                    pos = self.exchange.get_position(self.cfg.symbol)
+                except ExchangeApiError as exc:
+                    self.diag["api_errors"] += 1
+                    LOGGER.error("[HEDGE UNLOCK] 自动解锁失败: %s", exc)
         self.pos_qty = float(pos["qty"])
         self.avg_entry = float(pos["avg_entry"])
         self.isolated_margin = float(pos["isolated_margin"])
