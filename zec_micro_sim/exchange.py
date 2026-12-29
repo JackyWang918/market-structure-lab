@@ -172,7 +172,16 @@ class BinanceFuturesLiveClient:
         try:
             self._signed("/fapi/v1/marginType", method="POST", symbol=symbol, marginType=margin_type)
         except ExchangeApiError as exc:
-            if exc.code != -4046:  # -4046 = No need to change margin type
+            # -4046: 已是目标模式; -4048/-4067: 有持仓或条件单时币安拒绝调用 marginType 接口
+            if exc.code == -4046:
+                pass
+            elif exc.code in (-4048, -4067):
+                rows = self._signed("/fapi/v2/positionRisk", symbol=symbol)
+                target_norm = margin_type.lower()
+                current_types = {str(r.get("marginType", "")).lower() for r in rows}
+                if target_norm not in current_types:
+                    raise
+            else:
                 raise
         self._signed("/fapi/v1/leverage", method="POST", symbol=symbol, leverage=str(leverage))
 
