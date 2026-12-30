@@ -1,0 +1,17 @@
+[Unit]
+Description=Spot VHB 1d Waterline Staged Value Maintenance Live Worker (ETH/SOL/BNB)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/srv/market-structure-lab
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/srv/market-structure-lab/.venv/bin/python -X utf8 -m spot_vhb_live --mode LIVE run
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
