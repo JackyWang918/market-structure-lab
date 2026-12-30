@@ -333,3 +333,25 @@ def test_live_open_reapplies_symbol_settings_and_enforces_min_avail_usdt(tmp_pat
     )
     assert action2 == "LIVE_OPEN_LONG"
     assert ok_client.settings_calls == [("SOLUSDT", "CROSSED", 10), ("SOLUSDT", "CROSSED", 10)]
+
+
+def test_h3b_signed_handles_string_algo_code(monkeypatch) -> None:
+    from h3b_mr_live.exchange import BinanceFuturesClient
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self) -> dict:
+            return self._payload
+
+    client = BinanceFuturesClient(api_key="k", api_secret="s")
+    # 币安 DELETE /fapi/v1/algoOrder 成功时可能返回字符串 "200"
+    monkeypatch.setattr(client.session, "request", lambda *a, **kw: _FakeResp(200, {"code": "200", "msg": "success"}))
+    assert client.cancel_order(symbol="EDENUSDT", order_id="4000001", algo=True) is True
+
+    # 币安返回字符串错误码 "-2011"（订单不存在）时安全返回 False 而不是 TypeError
+    monkeypatch.setattr(client.session, "request", lambda *a, **kw: _FakeResp(400, {"code": "-2011", "msg": "Unknown order"}))
+    assert client.cancel_order(symbol="EDENUSDT", order_id="4000001", algo=True) is False
+

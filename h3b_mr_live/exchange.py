@@ -25,6 +25,15 @@ def _fmt_decimal(d: Decimal) -> str:
     return s if "." not in s else s.rstrip("0").rstrip(".")
 
 
+def _parse_api_code(raw: object) -> int | None:
+    if raw is None:
+        return None
+    try:
+        return int(str(raw))
+    except (TypeError, ValueError):
+        return None
+
+
 class BinanceFuturesClient:
     def __init__(self, api_key: str = "", api_secret: str = "", base_url: str = BINANCE_URL) -> None:
         self.api_key = api_key
@@ -43,7 +52,8 @@ class BinanceFuturesClient:
                 resp = self.session.get(url, params=params, timeout=REQUEST_TIMEOUT)
                 data = resp.json()
                 if resp.status_code >= 400:
-                    raise ExchangeApiError(f"GET {path} 失败: {data}", code=data.get("code") if isinstance(data, dict) else None)
+                    code = _parse_api_code(data.get("code")) if isinstance(data, dict) else resp.status_code
+                    raise ExchangeApiError(f"GET {path} 失败: {data}", code=code)
                 return data
             except requests.RequestException as exc:
                 if attempt == 2:
@@ -79,9 +89,12 @@ class BinanceFuturesClient:
                     time.sleep(1.0 * (attempt + 1))
                     continue
                 raise ExchangeApiError(f"{method_upper} {path} 网络异常: {exc}") from exc
-            if resp.status_code >= 400 or (isinstance(data, dict) and data.get("code", 0) < 0):
-                code = data.get("code") if isinstance(data, dict) else resp.status_code
-                raise ExchangeApiError(f"{method_upper} {path} 错误({code}): {data}", code=code)
+            code = _parse_api_code(data.get("code")) if isinstance(data, dict) else None
+            if resp.status_code >= 400 or (code is not None and code < 0):
+                raise ExchangeApiError(
+                    f"{method_upper} {path} 错误({code if code is not None else resp.status_code}): {data}",
+                    code=code if code is not None else resp.status_code,
+                )
             return data
         raise ExchangeApiError(f"{method_upper} {path} 网络异常: {last_exc}")
 
@@ -335,6 +348,6 @@ class BinanceFuturesClient:
                 self._signed("/fapi/v1/order", method="DELETE", symbol=symbol, orderId=str(order_id))
             return True
         except ExchangeApiError as exc:
-            if exc.code in (-2011, -2013):
+            if exc.code in (-2011, -2013, -4003):
                 return False
             raise

@@ -315,6 +315,15 @@ def round_price_tick(price: float, tick_size: Decimal) -> Decimal:
     return (Decimal(str(price)) / tick_size).to_integral_value(rounding=ROUND_HALF_UP) * tick_size
 
 
+def _parse_api_code(raw: object) -> int | None:
+    if raw is None:
+        return None
+    try:
+        return int(str(raw))
+    except (TypeError, ValueError):
+        return None
+
+
 class DonchianFuturesClient:
     """币安 USDⓈ-M 永续实盘下单客户端（仅 LIVE 模式使用）。"""
 
@@ -343,9 +352,10 @@ class DonchianFuturesClient:
                 resp = self.session.get(url, params=params, timeout=REQUEST_TIMEOUT)
                 data = resp.json()
                 if resp.status_code >= 400:
+                    code = _parse_api_code(data.get("code")) if isinstance(data, dict) else resp.status_code
                     raise ExchangeApiError(
                         f"GET {path} 失败: {data}",
-                        code=data.get("code") if isinstance(data, dict) else resp.status_code,
+                        code=code if code is not None else resp.status_code,
                     )
                 return data
             except requests.RequestException as exc:
@@ -380,9 +390,12 @@ class DonchianFuturesClient:
                     sleep(1.0 * (attempt + 1))
                     continue
                 raise ExchangeApiError(f"{method_upper} {path} 网络异常: {exc}") from exc
-            if resp.status_code >= 400 or (isinstance(data, dict) and data.get("code", 0) < 0):
-                code = data.get("code") if isinstance(data, dict) else resp.status_code
-                raise ExchangeApiError(f"{method_upper} {path} 错误({code}): {data}", code=code)
+            code = _parse_api_code(data.get("code")) if isinstance(data, dict) else None
+            if resp.status_code >= 400 or (code is not None and code < 0):
+                raise ExchangeApiError(
+                    f"{method_upper} {path} 错误({code if code is not None else resp.status_code}): {data}",
+                    code=code if code is not None else resp.status_code,
+                )
             return data
         raise ExchangeApiError(f"{method_upper} {path} 网络异常: {last_exc}")
 
@@ -557,7 +570,7 @@ class DonchianFuturesClient:
             self._signed("/fapi/v1/algoOrder", method="DELETE", algoId=str(order_id))
             return True
         except ExchangeApiError as exc:
-            if exc.code in (-2011, -2013):
+            if exc.code in (-2011, -2013, -4003):
                 return False
             raise
 

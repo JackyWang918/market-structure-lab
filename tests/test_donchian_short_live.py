@@ -404,3 +404,23 @@ def test_live_reconcile_trailing_stop_and_external_stop_close(tmp_path: Path) ->
     assert real["count"] == 1.0
     assert real["wins"] == 1.0
 
+
+def test_donchian_signed_handles_string_algo_code(monkeypatch) -> None:
+    from donchian_short_live.exchange import DonchianFuturesClient
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self) -> dict:
+            return self._payload
+
+    client = DonchianFuturesClient(api_key="k", api_secret="s")
+    monkeypatch.setattr(client.session, "request", lambda *a, **kw: _FakeResp(200, {"code": "200", "msg": "success"}))
+    assert client.cancel_algo_order("4000002") is True
+
+    monkeypatch.setattr(client.session, "request", lambda *a, **kw: _FakeResp(400, {"code": "-4003", "msg": "Already closed"}))
+    assert client.cancel_algo_order("4000002") is False
+
+
