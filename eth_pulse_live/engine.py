@@ -14,6 +14,7 @@ from .config import (
     CLOSE_DELAY,
     DB_PATH,
     DISPLAY_ZONE,
+    LEVERAGE,
     LOCK_PATH,
     LOOKBACK_1H_BARS,
     MAKER_FEE_RATE,
@@ -490,6 +491,19 @@ def _execute_decision(
 
         if cfg.is_live:
             assert client is not None
+            if cfg.min_avail_usdt > 0:
+                bal = client.read_usdt_balance()
+                avail_usdt = float(bal.get("available", 0.0))
+                est_margin = float(decision.open_quantity) * close_price / max(1, LEVERAGE)
+                if avail_usdt - est_margin < cfg.min_avail_usdt:
+                    msg = (
+                        f"可用余额 {avail_usdt:.2f}U 扣预计保证金 {est_margin:.1f}U 后"
+                        f"低于留底线 {cfg.min_avail_usdt:.0f}U（P4 优先级），已跳过 {SYMBOL} {decision.open_side} 开仓"
+                    )
+                    LOGGER.warning(msg)
+                    notify_error(cfg, cutoff_utc, msg)
+                    execution["skipped_low_avail"] = msg
+                    return current_pos, execution
             client.ensure_account_settings(SYMBOL)
             resp = client.place_market_order(
                 side=open_order_side,

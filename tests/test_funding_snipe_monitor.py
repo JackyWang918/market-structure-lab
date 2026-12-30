@@ -234,11 +234,13 @@ def test_live_mode_respects_min_available_balance(tmp_path: Path) -> None:
     assert len(exch.opened) == 0
 
 
-def test_live_mode_blocks_zec_and_existing_main_account_position(tmp_path: Path) -> None:
-    """LIVE 模式应屏蔽 ZECUSDT，并在主账户已有该币种持仓时跳过开仓以防与其他实盘撞仓。"""
+def test_live_mode_blocks_eth_and_existing_main_account_position_while_allowing_zec(tmp_path: Path) -> None:
+    """LIVE 模式应屏蔽 ETHUSDT/BTCUSDT（已放开 ZECUSDT），并在主账户已有该币种持仓时跳过开仓以防撞仓。"""
     db_path = tmp_path / "test_live_collision_guard.sqlite3"
-    cfg = MonitorConfig(mode="LIVE", live_notional_usdt=100.0, live_min_avail_usdt=120.0)
-    assert "ZECUSDT" in cfg.blacklist_symbols
+    cfg = MonitorConfig(mode="LIVE", live_notional_usdt=100.0)
+    assert cfg.live_min_avail_usdt == 250.0
+    assert "ETHUSDT" in cfg.blacklist_symbols
+    assert "ZECUSDT" not in cfg.blacklist_symbols
 
     client = FakeClient()
     exch = FakeLiveExchange(wallet=500.0, available=300.0, existing_positions={"INITUSDT"})
@@ -247,20 +249,27 @@ def test_live_mode_blocks_zec_and_existing_main_account_position(tmp_path: Path)
     settle_ms = 1_800_000_000_000
     t_open = settle_ms - 50_000
     client.tickers = [
+        PremiumTicker("ETHUSDT", 3000.0, 3010.0, -0.0200, settle_ms, t_open),
         PremiumTicker("ZECUSDT", 800.0, 810.0, -0.0200, settle_ms, t_open),
         PremiumTicker("INITUSDT", 0.50, 0.51, -0.0200, settle_ms, t_open),
         PremiumTicker("CLEANUSDT", 1.00, 1.02, -0.0180, settle_ms, t_open),
     ]
     client.books = {
+        "ETHUSDT": BookTop("ETHUSDT", 3000.0, 100, 3000.1, 100),
         "ZECUSDT": BookTop("ZECUSDT", 800.0, 100, 800.1, 100),
         "INITUSDT": BookTop("INITUSDT", 0.50, 5000, 0.501, 5000),
         "CLEANUSDT": BookTop("CLEANUSDT", 1.00, 5000, 1.001, 5000),
     }
-    client.vols = {"ZECUSDT": 50_000_000.0, "INITUSDT": 20_000_000.0, "CLEANUSDT": 15_000_000.0}
+    client.vols = {
+        "ETHUSDT": 50_000_000.0,
+        "ZECUSDT": 50_000_000.0,
+        "INITUSDT": 20_000_000.0,
+        "CLEANUSDT": 15_000_000.0,
+    }
 
     res = worker.run_once(now_ms=t_open)
-    assert res["open_count"] == 1
-    assert [o["symbol"] for o in exch.opened] == ["CLEANUSDT"]
+    assert res["open_count"] == 2
+    assert [o["symbol"] for o in exch.opened] == ["ZECUSDT", "CLEANUSDT"]
 
 
 def test_pos_dryrun_open_and_close_5m_profit_and_low_liq_skip(tmp_path: Path) -> None:

@@ -191,6 +191,9 @@ def test_live_disaster_stop_place_cancel_and_reconcile(tmp_path):
         def ensure_account_settings(self, symbol):
             return {"margin_type": "CROSSED", "leverage": 10, "hedge_mode": False}
 
+        def read_usdt_balance(self):
+            return {"wallet": 1000.0, "available": 1000.0}
+
         def place_market_order(self, **kwargs):
             return {
                 "order_id": "1001",
@@ -945,6 +948,59 @@ def test_signed_get_retries_on_timeout_and_post_does_not(monkeypatch):
     with pytest.raises(ex_mod.ExchangeApiError, match="币安签名请求连接失败"):
         client._signed("/fapi/v1/order", method="POST", symbol="ETHUSDT")
     assert post_calls["n"] == 1
+
+
+def test_live_open_skips_when_below_min_avail_usdt(tmp_path):
+    from eth_pulse_live.config import MIN_AVAIL_USDT, RuntimeConfig
+    from eth_pulse_live.engine import _execute_decision
+    from eth_pulse_live.strategy import PulseMetrics, StrategyDecision
+
+    assert MIN_AVAIL_USDT == 300.0
+
+    class LowAvailClient:
+        def __init__(self, available: float):
+            self.available = available
+            self.orders_placed = 0
+
+        def read_usdt_balance(self):
+            return {"wallet": self.available, "available": self.available}
+
+        def ensure_account_settings(self, symbol):
+            return {"margin_type": "CROSSED", "leverage": 10, "hedge_mode": False}
+
+        def place_market_order(self, **kwargs):
+            self.orders_placed += 1
+            return {
+                "order_id": "999",
+                "client_order_id": kwargs["client_order_id"],
+                "status": "FILLED",
+                "executed_quantity": float(kwargs["quantity"]),
+                "average_price": 2000.0,
+            }
+
+    db = tmp_path / "live_low_avail.sqlite3"
+    cfg = RuntimeConfig(mode="LIVE", min_avail_usdt=300.0)
+    # 1.0 ETH @ 2000U / 10x = 200U margin; available=450U -> 450-200=250 < 300 -> skip!
+    client = LowAvailClient(available=450.0)
+    pulse = PulseMetrics(60, 0.7, 1.0, 1, True)
+    cutoff = datetime(2026, 12, 30, 1, 0, tzinfo=UTC)
+    open_dec = StrategyDecision(
+        action="OPEN_LONG",
+        daily_direction="整体向上",
+        raw_signal=None,
+        filtered_signal=None,
+        filter_note="ok",
+        exit_note=None,
+        open_quantity=Decimal("1.0"),
+        open_side="LONG",
+        open_reason="突破上沿",
+        open_invalidation=1950.0,
+        pulse=pulse,
+    )
+    pos, execution = _execute_decision(cfg, client, cutoff, 2000.0, None, open_dec, db_path=db)
+    assert pos is None
+    assert client.orders_placed == 0
+    assert "skipped_low_avail" in execution
 
 
 

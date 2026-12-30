@@ -135,10 +135,12 @@ def test_h3b_signed_get_retries_and_close_delay_staggered(monkeypatch) -> None:
     from datetime import timedelta
     import pytest
     import requests
-    from h3b_mr_live.config import CLOSE_DELAY
+    from h3b_mr_live.config import CLOSE_DELAY, DEFAULT_EXCLUDE_SYMBOLS, DEFAULT_MIN_AVAIL_USDT
     import h3b_mr_live.exchange as h3b_ex
 
-    assert CLOSE_DELAY == timedelta(seconds=25)
+    assert CLOSE_DELAY == timedelta(seconds=30)
+    assert "ZECUSDT" not in DEFAULT_EXCLUDE_SYMBOLS
+    assert DEFAULT_MIN_AVAIL_USDT == 150.0
 
     client = h3b_ex.BinanceFuturesClient("k", "s")
     monkeypatch.setattr(h3b_ex.time, "sleep", lambda _s: None)

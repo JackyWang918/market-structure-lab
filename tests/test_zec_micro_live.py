@@ -166,10 +166,10 @@ def _seeded_tracker(price: float = 775.0) -> MicrostructureTracker:
     return tracker
 
 
-def test_other_live_strategies_exclude_zecusdt() -> None:
-    assert "ZECUSDT" in H3B_EXCLUDES
+def test_other_live_strategies_allow_zecusdt_after_zec_live_stopped() -> None:
+    assert "ZECUSDT" not in H3B_EXCLUDES
     assert "ZECUSDT" not in H3B_DEFAULTS
-    assert "ZECUSDT" in CS_MOM_EXCLUDES
+    assert "ZECUSDT" not in CS_MOM_EXCLUDES
 
 
 def test_live_engine_startup_quotes_keep_queue_and_gtx_reject(tmp_path: Path) -> None:

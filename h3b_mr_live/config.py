@@ -25,10 +25,9 @@ DISPLAY_ZONE = ZoneInfo("Asia/Shanghai")
 # 默认标的池（静态模式或动态选池拉取失败时的兜底列表）
 DEFAULT_SYMBOLS: tuple[str, ...] = ("BTCUSDT", "SOLUSDT")
 
-# 动态币池默认排除列表（强制剔除 ETHUSDT 留给脉冲主线、ZECUSDT 留给 ZEC 微观结构实盘，以及稳定币/商品/指数合约）
+# 动态币池默认排除列表（强制剔除 ETHUSDT 留给脉冲主线，以及稳定币/商品/指数合约；ZEC 实盘已停，已解除屏蔽）
 DEFAULT_EXCLUDE_SYMBOLS: tuple[str, ...] = (
     "ETHUSDT",
-    "ZECUSDT",
     "USDCUSDT",
     "USDEUSDT",
     "FDUSDUSDT",
@@ -64,10 +63,10 @@ DEFAULT_DYNAMIC_TOP_N = 12            # 滚动 30d 成交额动态 Top 12（设�
 DEFAULT_MIN_DAILY_VOL_USD = 100_000_000.0  # 30d 日均成交额底线 >= 1 亿 U
 DEFAULT_MIN_LISTING_DAYS = 30         # 至少上市满 30 天
 DEFAULT_POOL_REFRESH_HOURS = 24       # 每 24 小时刷新一次动态币池
-DEFAULT_MIN_AVAIL_USDT = 120.0        # 实盘可用保证金安全垫下限（防吃穿主账户公共余额池）
+DEFAULT_MIN_AVAIL_USDT = 150.0        # 主账户 P2 优先级：留底 150U，优先保障 P1 截面动量调仓
 
 # 调度与网络参数
-CLOSE_DELAY = timedelta(seconds=25)   # 4h 收盘后延迟 25s（与 eth_pulse_live 的 +12s 错峰并避开整点瞬时拥堵）
+CLOSE_DELAY = timedelta(seconds=30)   # 4h 收盘后延迟 30s（排在 P1 cs-mom +15s 之后、避开整点拥堵）
 POLL_INTERVAL_SECONDS = 60            # 每 60s 轻量对账（查止盈/止损成交与 72h 超时）
 LOOKBACK_4H_BARS = 180                # 30 天 4h K 线，确保 EMA60 充分收敛
 REQUEST_TIMEOUT = 12

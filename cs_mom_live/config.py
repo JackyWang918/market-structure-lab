@@ -22,10 +22,9 @@ RUNTIME_DIR = DATA_DIR / "runtime"
 BINANCE_URL = "https://fapi.binance.com"
 DISPLAY_ZONE = ZoneInfo("Asia/Shanghai")
 
-# 强制排除主线币种（ETHUSDT / ZECUSDT）以及稳定币/商品/指数合约
+# 强制排除 ETH 主线币种（ETHUSDT）以及稳定币/商品/指数合约（ZEC 实盘已停，已解除屏蔽）
 DEFAULT_EXCLUDE_SYMBOLS: tuple[str, ...] = (
     "ETHUSDT",
-    "ZECUSDT",
     "USDCUSDT",
     "USDEUSDT",
     "FDUSDUSDT",
@@ -53,13 +52,13 @@ DEFAULT_RANK_BUFFER = 5
 DEFAULT_LEG_NOTIONAL_USD = 100.0        # 每腿名义价值 100 U（可配置，不受单币杠杆上限影响）
 DEFAULT_TARGET_LEVERAGE = 10            # 目标杠杆上限 10x（单币平台上限更低时自动向下钳位，如 5x）
 DEFAULT_MARGIN_TYPE = "CROSSED"         # 实盘默认全仓（避免 10x 逐仓被 -9.5% 提前强平，交易所端挂 -20% Algo 硬止损）
-DEFAULT_MIN_AVAIL_USDT = 120.0          # 实盘可用保证金安全垫下限（保护 eth-pulse / funding-snipe）
+DEFAULT_MIN_AVAIL_USDT = 50.0           # 主账户 P1 最高优先级：仅留 50U 极底缓冲，优先保障 8h 调仓
 DEFAULT_LEG_STOP_PCT = 0.20             # 单腿 -20% 灾备硬止损
 DEFAULT_SHORT_MIN_FUNDING_8H = -0.001   # 空头屏蔽最近 8h 资金费率 <= -0.10%
 DEFAULT_TAKER_FEE_RATE = 0.0005         # 模拟单边手续费 0.05%
 
 REBALANCE_UTC_HOURS: tuple[int, ...] = (0, 8, 16)
-CLOSE_DELAY = timedelta(seconds=45)     # 与 eth-pulse(+12s) 和 h3b(+25s) 错峰
+CLOSE_DELAY = timedelta(seconds=15)     # P1 优先于 H3b(+30s) 挑币，与 eth-pulse(+12s, 仅ETH) 错峰
 POLL_INTERVAL_SECONDS = 60
 REQUEST_TIMEOUT = 15
 

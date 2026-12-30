@@ -39,6 +39,9 @@ MIN_1M_BARS_PER_HOUR = 55
 # 灾难硬止损（默认 3% 盘中兜底 STOP_MARKET，按标记价格触发；设 0 可关闭）
 DISASTER_STOP_PCT: float | None = 0.03
 
+# 主账户 P4 优先级：可用余额留底线（低于此值暂停新开仓，不影响已有仓位平仓与止损管理；设 0 关闭）
+MIN_AVAIL_USDT: float = 300.0
+
 # 分批止盈 + 余半保本（两年样本外验证 2% 平半会伤急跌熊市胖尾，默认关闭；
 # 如需启用可在 .env 设 ETH_PULSE_PARTIAL_TP_PCT=0.03，仅对 >=0.8 ETH 普通仓生效）
 PARTIAL_TP_PCT: float | None = None
@@ -75,6 +78,7 @@ class RuntimeConfig:
     partial_tp_pct: float | None = PARTIAL_TP_PCT
     dvol_gate_enabled: bool = DVOL_GATE_ENABLED
     dvol_proxy: str = ""
+    min_avail_usdt: float = MIN_AVAIL_USDT
 
     @property
     def is_live(self) -> bool:
@@ -118,6 +122,15 @@ def load_config(mode_override: str | None = None, env_path: Path = ENV_PATH) -> 
         except ValueError:
             partial_tp = PARTIAL_TP_PCT
 
+    min_avail_raw = get("ETH_PULSE_MIN_AVAIL_USDT", "")
+    min_avail_usdt = MIN_AVAIL_USDT
+    if min_avail_raw:
+        try:
+            val = float(min_avail_raw)
+            min_avail_usdt = val if val >= 0 else MIN_AVAIL_USDT
+        except ValueError:
+            min_avail_usdt = MIN_AVAIL_USDT
+
     return RuntimeConfig(
         mode=mode,
         binance_api_key=get("BINANCE_API_KEY"),
@@ -132,4 +145,5 @@ def load_config(mode_override: str | None = None, env_path: Path = ENV_PATH) -> 
         partial_tp_pct=partial_tp,
         dvol_gate_enabled=dvol_gate_raw not in {"0", "false", "no"},
         dvol_proxy=get("ETH_PULSE_DVOL_PROXY"),
+        min_avail_usdt=min_avail_usdt,
     )

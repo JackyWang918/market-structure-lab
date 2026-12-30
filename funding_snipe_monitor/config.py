@@ -42,7 +42,7 @@ class MonitorConfig:
     hold_after_settle_sec: int = 300       # 结算后持仓 5 分钟（300s）平仓
     stop_loss_pct: float = 0.05            # 盘中 +5% 硬止损
     max_concurrent_positions: int = 5      # 同整点最多同时开 5 笔
-    blacklist_symbols: tuple[str, ...] = ("ETHUSDT", "BTCUSDT", "ZECUSDT")  # 隔离主线与 ZEC 做市实盘标的
+    blacklist_symbols: tuple[str, ...] = ("ETHUSDT", "BTCUSDT")  # 隔离 ETH 主线与 BTC（ZEC 实盘已停，已解除屏蔽）
 
     # 模拟盘口径（DRY_RUN）
     initial_equity_usdt: float = 400.0
@@ -54,7 +54,7 @@ class MonitorConfig:
     live_max_notional_usdt: float = 120.0  # 硬顶上限保护
     live_leverage: int = 5
     live_margin_type: str = "ISOLATED"
-    live_min_avail_usdt: float = 120.0     # 给 eth-pulse-live 主线留足 120U 可用保证金安全垫
+    live_min_avail_usdt: float = 250.0     # 主账户 P3 优先级：留底 250U，资金宽裕时再参与极端负资费反空
 
     # 凭证与推送
     binance_api_key: str = ""
@@ -104,7 +104,7 @@ def load_config(mode_override: str | None = None) -> MonitorConfig:
         position_notional_ratio=float(_read_env_val(file_env, "FS_NOTIONAL_RATIO", "2.50")),
         live_notional_usdt=float(_read_env_val(file_env, "FS_LIVE_NOTIONAL_USDT", "100")),
         live_leverage=int(_read_env_val(file_env, "FS_LIVE_LEVERAGE", "5")),
-        live_min_avail_usdt=float(_read_env_val(file_env, "FS_LIVE_MIN_AVAIL_USDT", "120")),
+        live_min_avail_usdt=float(_read_env_val(file_env, "FS_LIVE_MIN_AVAIL_USDT", "250")),
         binance_api_key=_read_env_val(file_env, "BINANCE_API_KEY"),
         binance_api_secret=_read_env_val(file_env, "BINANCE_API_SECRET"),
         wecom_webhook_url=wecom,
