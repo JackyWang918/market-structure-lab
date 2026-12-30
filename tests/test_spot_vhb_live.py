@@ -566,20 +566,24 @@ class TestEngineLiveFlow:
         assert m["profit"] == m["realized"] + m["unrealized"]
 
     def test_managed_asset_fee_skipped_and_third_asset_valued(self, tmp_path: Path):
-        engine, _, client, _ = _make_engine(tmp_path)
-        for asset in ("BNB", "SOL"):
-            order = {
-                "orderId": 100,
-                "executedQty": "1",
-                "fills": [{"qty": "1", "commission": ".001", "commissionAsset": asset}],
-            }
-            assert engine.extract_fees("ETH", order) == (0, 0, 0)
+        coins = (
+            CoinConfig(coin="ETH", maintain_val=Decimal("1000")),
+            CoinConfig(coin="SOL", maintain_val=Decimal("1000")),
+        )
+        engine, _, client, _ = _make_engine(tmp_path, coins=coins)
+        sol_fee_order = {
+            "orderId": 100,
+            "executedQty": "1",
+            "fills": [{"qty": "1", "commission": ".001", "commissionAsset": "SOL"}],
+        }
+        assert engine.extract_fees("ETH", sol_fee_order) == (0, 0, 0)
 
+        # 未托管的第三币种（如退役后的 BNB 或 OTHER）按 1m 收盘价折算计入 other_fee
         third_order = {
             "orderId": 101,
             "executedQty": "1",
             "transactTime": 60_001,
-            "fills": [{"qty": "1", "commission": ".001", "commissionAsset": "OTHER"}],
+            "fills": [{"qty": "1", "commission": ".001", "commissionAsset": "BNB"}],
         }
         with patch.object(client, "get_klines", return_value=[[60_000, 0, 0, 0, "600"]]):
             bf, qf, of = engine.extract_fees("ETH", third_order)
@@ -620,7 +624,7 @@ class TestConfigExchangeAndCli:
             "BINANCE_API_KEY=futures-key\n"
             "BINANCE_API_SECRET=futures-secret\n"
             "WECOM_WEBHOOK_URL=https://example.invalid/wecom\n"
-            "SPOT_VHB_COINS=ETH:1500,SOL:1500,BNB:500\n"
+            "SPOT_VHB_COINS=ETH:1500,SOL:1500\n"
             "SPOT_VHB_SCHEDULE_TIME=08:03\n",
             encoding="utf-8",
         )
@@ -630,8 +634,8 @@ class TestConfigExchangeAndCli:
         cfg = load_config(mode_override="LIVE", env_path=env_file)
         assert cfg.mode == "LIVE"
         assert cfg.account == "honey"
-        assert [c.coin for c in cfg.coins] == ["ETH", "SOL", "BNB"]
-        assert [c.maintain_val for c in cfg.coins] == [Decimal("1500"), Decimal("1500"), Decimal("500")]
+        assert [c.coin for c in cfg.coins] == ["ETH", "SOL"]
+        assert [c.maintain_val for c in cfg.coins] == [Decimal("1500"), Decimal("1500")]
         # 绝不隐式回退到合约主账户密钥
         assert cfg.binance_api_key == ""
         assert cfg.binance_api_secret == ""

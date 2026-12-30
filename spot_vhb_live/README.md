@@ -3,7 +3,7 @@
 > **策略来源**：由旧仓库 `bicoin` 中 `crontab` 调度的 `volatility_harvesting_asymmetric_1d`（`waterline_staged` 模式）完整迁移并适配为当前项目统一的轻量常驻 `systemd` 架构。
 
 ## 核心规则与会计机制
-- **托管标的**：币安现货 `ETH`、`SOL`、`BNB`（初始目标市值默认 `1500U / 1500U / 500U`，建账后以 SQLite 永久目标为准，绝不回降）。
+- **托管标的**：币安现货 `ETH`、`SOL`（初始目标市值默认 `1500U / 1500U`，建账后以 SQLite 永久目标为准，绝不回降；原 `BNB` 已于 2026-12-30 清仓退役并将亏损并入 `SOL` 账本）。
 - **判定周期**：日线收盘后执行（每日北京时间 `08:03` = UTC `00:03`，与原 `03 08 * * *` 保持一致）。
 - **水位分档利润再投入**：
   - 以近 `365` 根连续已收盘日 K 收盘价中位数作为水位线。
@@ -31,7 +31,7 @@ uv run python -m spot_vhb_live --mode LIVE run
 ```ini
 SPOT_VHB_MODE=DRY_RUN
 SPOT_VHB_ACCOUNT=honey
-SPOT_VHB_COINS=ETH:1500,SOL:1500,BNB:500
+SPOT_VHB_COINS=ETH:1500,SOL:1500
 SPOT_VHB_SCHEDULE_TIME=08:03
 SPOT_VHB_BINANCE_API_KEY=
 SPOT_VHB_BINANCE_API_SECRET=

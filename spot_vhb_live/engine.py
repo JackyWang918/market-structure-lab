@@ -17,7 +17,7 @@ try:
 except ImportError:  # pragma: no cover - Windows 兼容回退
     fcntl = None  # type: ignore[assignment]
 
-from .config import CoinConfig, DISPLAY_ZONE, MANAGED_COINS, RuntimeConfig
+from .config import CoinConfig, DISPLAY_ZONE, RuntimeConfig
 from .exchange import BinanceSpotClient
 from .notify import send_wecom
 from .storage import StateStore
@@ -84,7 +84,7 @@ class SpotVhbEngine:
         self._notify_fn = notify_fn
         self._clock_fn = clock_fn or time.time
         self.balances: dict[str, Decimal] = {}
-        self._managed_coins = set(MANAGED_COINS) | {c.coin.upper() for c in cfg.coins}
+        self._managed_coins = {c.coin.upper() for c in cfg.coins}
 
     def notify(self, account: str, coin: str, text: str) -> None:
         print(f"[{coin}] {text}")

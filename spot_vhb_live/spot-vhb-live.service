@@ -1,5 +1,5 @@
 [Unit]
-Description=Spot VHB 1d Waterline Staged Value Maintenance Live Worker (ETH/SOL/BNB)
+Description=Spot VHB 1d Waterline Staged Value Maintenance Live Worker (ETH/SOL)
 After=network-online.target
 Wants=network-online.target
 
