@@ -79,10 +79,12 @@ def test_tracker_seed_atr_trend_and_flow() -> None:
 
 def test_scheme_b_config_and_immediate_tick_fast_path() -> None:
     cfg = build_default_maker_config()
-    assert cfg.order_notional == 50.0
+    assert cfg.initial_capital == 500.0
+    assert cfg.order_notional == 100.0
     assert cfg.min_half_spread == 0.0050
     assert cfg.stop_loss_pct == 0.12
     assert cfg.stop_cooldown_sec == 86400.0
+    assert cfg.daily_loss_limit_usd == 160.0
 
     book_url = build_book_ws_url(DEFAULT_SYMBOLS)
     kline_url = build_kline_ws_url(DEFAULT_SYMBOLS)

@@ -24,14 +24,14 @@ DEFAULT_SYMBOLS: tuple[str, ...] = (
     "LTCUSDT",
 )
 
-INITIAL_CAPITAL_PER_COIN = 1000.0
+INITIAL_CAPITAL_PER_COIN = 500.0
 
 
 def build_default_maker_config() -> CvdMakerConfig:
-    """方案 B（经 6 币 90 天回测验证：5/6 币盈利，最大回撤 1%~3%）。"""
+    """方案 B（稳健 2x 档：单币 500U 本金、100U/份、12% 宽止损、24h 冷却）。"""
     return CvdMakerConfig(
         initial_capital=INITIAL_CAPITAL_PER_COIN,
-        order_notional=50.0,           # 降杠杆：单份 50U，满仓 10 份 = 500U
+        order_notional=100.0,          # 单份 100U，满仓 10 份 = 1000U 名义（500U 本金对应 2.0x 上限）
         max_units=10,
         atr_mult=2.5,                  # 动态半价差 = 2.5x 60m ATR
         min_half_spread=0.0050,        # 0.50% 最小半价差（过滤贴盘口逆向选择毒流）
@@ -48,7 +48,7 @@ def build_default_maker_config() -> CvdMakerConfig:
         stop_loss_pct=0.12,            # 12% 宽止损：躲开日常波动误杀，只截断真单边
         stop_cooldown_sec=86400.0,     # 触发硬止损后强制冷却 24 小时，躲避连环暴动
         daily_max_stops=2,
-        daily_loss_limit_usd=80.0,
+        daily_loss_limit_usd=160.0,    # 100U 单份等比缩放：单日亏 160U 熔断至次日 UTC 00:00
         maker_fee=MAKER_FEE,
         taker_fee=TAKER_FEE,
         stop_slippage=STOP_SLIPPAGE,

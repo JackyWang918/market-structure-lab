@@ -708,7 +708,7 @@ def _render_multi_mm_sim_body(db_path: Path, local_db: Path | None = None) -> No
     with c2:
         st.metric("组合总净值", f"{total_eq:.2f} U", f"{total_pnl:+.2f} U ｜ {total_ret_pct:+.2f}%")
     with c3:
-        st.metric("当前持仓浮盈", f"{total_upnl:+.2f} U", f"合计在仓 {total_abs_inv} 份 (50U/份)")
+        st.metric("当前持仓浮盈", f"{total_upnl:+.2f} U", f"合计在仓 {total_abs_inv} 份 (100U/份)")
     with c4:
         st.metric("已实现净盈亏", f"{total_rpnl - total_fees:+.2f} U", f"毛利 {total_rpnl:+.2f} U ｜ 费 -{total_fees:.2f} U")
     with c5:
@@ -889,8 +889,8 @@ def _render_multi_mm_sim_body(db_path: Path, local_db: Path | None = None) -> No
                 """
                 - **托管服务**：🇸🇬 新加坡 `multi-mm-sim.service`（单进程双通道组合流，无 `aggTrade` 洪流）
                 - **黄金标的池**：`HYPE / SOL / APT / ONDO / TAO / LTC`（五维体检高分 + 平均日收益相关性 `0.56`）
-                - **仓位与价差**：每币独立 `1000 U` 账户，`50 U/份`（最大 10 份）；半价差 `2.5x 60m ATR`（限幅 `0.50%~1.50%`，`60s` 重挂）
-                - **保护与风控**：前 5 份轻仓成本保护（`±0.12%`）；60s CVD 净流入比（`|Flow| > 0.35`）+ 60m 趋势过滤（`±1.5%`）；**`12%` 宽止损 + `24h` 挨打冷却** + 单日熔断（2 次止损或亏 `80 U`）
+                - **仓位与价差**：每币独立 `500 U` 账户（6 币共 `3000 U`），`100 U/份`（最大 10 份 = 满仓 `1000 U`，2.0x 上限）；半价差 `2.5x 60m ATR`（限幅 `0.50%~1.50%`，`60s` 重挂）
+                - **保护与风控**：前 5 份轻仓成本保护（`±0.12%`）；60s CVD 净流入比（`|Flow| > 0.35`）+ 60m 趋势过滤（`±1.5%`）；**`12%` 宽止损 + `24h` 挨打冷却** + 单日熔断（2 次止损或亏 `160 U`）
                 """
             )
 
