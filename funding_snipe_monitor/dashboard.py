@@ -2505,46 +2505,36 @@ def _render_live_overview_body(
     funding_db: Path,
     cs_mom_db: Path,
     donchian_db: Path,
-    spot_vhb_db: Path = SPOT_VHB_MIRROR_DB,
 ) -> None:
-    """实盘分策略收益与开仓记录总览（一眼对比全部 6 条实盘策略各自收益与开平仓记录，含合约主/子账户与现货账户）。"""
+    """实盘分策略收益与开仓记录总览（仅统计 5 条合约实盘策略；现货价值维持在独立页签展示）。"""
     eth_sum = load_eth_pulse_live_summary(eth_db if eth_db.is_file() else ETH_PULSE_LOCAL_DB)
     h3b_sum = load_h3b_mr_live_summary(h3b_db if h3b_db.is_file() else H3B_MR_LOCAL_DB)
     fs_sum = load_funding_snipe_live_summary(funding_db, cfg)
     csm_sum = load_cs_mom_live_summary(cs_mom_db if cs_mom_db.is_file() else CS_MOM_LIVE_LOCAL_DB)
     dc_sum = load_donchian_live_summary(donchian_db if donchian_db.is_file() else DONCHIAN_LOCAL_DB)
-    sv_sum = load_spot_vhb_live_summary(
-        spot_vhb_db if spot_vhb_db.is_file() else SPOT_VHB_LOCAL_DB,
-        fetch_live=True,
-    )
 
-    if not any((eth_sum, h3b_sum, fs_sum, csm_sum, dc_sum, sv_sum)):
+    if not any((eth_sum, h3b_sum, fs_sum, csm_sum, dc_sum)):
         st.info("尚未拉取任何新加坡实盘镜像，请点击右上角「🔄 同步新加坡数据」。")
         return
 
-    futures_strategies = [
+    strategies = [
         ("📊 8h截面动量 (Rank15-45)", csm_sum),
         ("🔄 H3b 4h均值回归", h3b_sum),
         ("📉 1h破位纯空 (子账户)", dc_sum),
         ("⚡ ETH 1m脉冲 (COMBO_B2)", eth_sum),
         ("📡 极端资费反空", fs_sum),
     ]
-    strategies = futures_strategies + [
-        ("🪙 现货价值维持 (现货·honey)", sv_sum),
-    ]
 
-    futures_realized = sum(s["realized_pnl_usd"] for _, s in futures_strategies if s)
-    spot_realized = sv_sum["realized_pnl_usd"] if sv_sum else 0.0
-    total_realized = futures_realized + spot_realized
-    futures_closed = sum(s["closed_count"] for _, s in futures_strategies if s)
-    futures_wins = sum(s["wins"] for _, s in futures_strategies if s)
+    total_realized = sum(s["realized_pnl_usd"] for _, s in strategies if s)
+    total_closed = sum(s["closed_count"] for _, s in strategies if s)
+    total_wins = sum(s["wins"] for _, s in strategies if s)
     total_open = sum(s["open_count"] for _, s in strategies if s)
-    futures_wr = (futures_wins / futures_closed * 100.0) if futures_closed > 0 else 0.0
+    total_wr = (total_wins / total_closed * 100.0) if total_closed > 0 else 0.0
     wallet_eq = fs_sum["wallet_equity_usd"] if fs_sum else None
     sub_eq = dc_sum["sub_equity_usd"] if dc_sum else None
     if wallet_eq is not None and sub_eq is not None:
         total_wallet_eq: float | None = wallet_eq + sub_eq
-        wallet_delta = f"主 {wallet_eq:.1f}U + 子 {sub_eq:.1f}U"
+        wallet_delta = f"主账户 {wallet_eq:.2f} U + 子账户 {sub_eq:.2f} U"
     elif wallet_eq is not None:
         total_wallet_eq = wallet_eq
         wallet_delta = "仅主账户（子账户未同步）"
@@ -2553,9 +2543,7 @@ def _render_live_overview_body(
         wallet_delta = "仅子账户（主账户未同步）"
     else:
         total_wallet_eq = None
-        wallet_delta = "暂无合约余额快照"
-    if sv_sum:
-        wallet_delta += f" · 现货权益 {sv_sum['total_equity_usd']:.1f}U"
+        wallet_delta = "暂无账户余额快照"
 
     eth_lev = max(1, int(getattr(_eth_pulse_cfg_mod, "LEVERAGE", 10)))
     h3b_lev = max(1, int(load_h3b_mr_config().leverage))
@@ -2595,10 +2583,6 @@ def _render_live_overview_body(
             if dc_m <= 0:
                 dc_m = float(p["notional_usd"]) / max(1, int(p.get("leverage") or dc_def_lev))
             sub_margin_used += dc_m
-    if sv_sum:
-        for p in sv_sum["positions"]:
-            if p["quantity"] > 0:
-                open_symbols.append(f"{p['coin']}(现货)")
 
     total_margin_used = main_margin_used + sub_margin_used
     margin_ratio_pct = (
@@ -2607,47 +2591,41 @@ def _render_live_overview_body(
         else None
     )
     margin_delta = (
-        f"占合约本金 {margin_ratio_pct:.1f}% · 主 {main_margin_used:.1f}U + 子 {sub_margin_used:.1f}U"
+        f"占总本金 {margin_ratio_pct:.1f}% · 主 {main_margin_used:.1f}U + 子 {sub_margin_used:.1f}U"
         if margin_ratio_pct is not None
         else f"主 {main_margin_used:.1f}U + 子 {sub_margin_used:.1f}U"
     )
 
-    realized_delta = (
-        f"合约 {futures_realized:+.2f}U (胜率 {futures_wr:.1f}%) · 现货 {spot_realized:+.2f}U"
-        if sv_sum
-        else (f"共平仓 {futures_closed} 笔 · 综合胜率 {futures_wr:.1f}%" if futures_closed else "等待首笔实盘平仓")
-    )
-    combined_wallet_eq = (
-        (total_wallet_eq or 0.0) + (sv_sum["total_equity_usd"] if sv_sum else 0.0)
-        if (total_wallet_eq is not None or sv_sum is not None)
-        else None
-    )
-
     c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric(
-        "实盘合计已实现净利（6策略）",
+        "实盘合计已实现净利（5策略）",
         f"{total_realized:+.2f} U",
-        realized_delta,
+        f"共平仓 {total_closed} 笔 · 综合胜率 {total_wr:.1f}%" if total_closed else "等待首笔实盘平仓",
+        delta_color="off",
     )
     c2.metric(
         "实盘当前总持仓",
         f"{total_open} 笔",
-        (", ".join(open_symbols[:5]) + (f" 等{len(open_symbols)}项" if len(open_symbols) > 5 else "")) if open_symbols else "当前全策略空仓",
+        (", ".join(open_symbols[:5]) + (f" 等{len(open_symbols)}币" if len(open_symbols) > 5 else "")) if open_symbols else "当前全策略空仓",
+        delta_color="off",
     )
     c3.metric(
-        "合约实际保证金占用",
+        "当前实际保证金占用",
         f"{total_margin_used:.2f} U",
         margin_delta,
+        delta_color="off",
     )
     c4.metric(
-        "全账户总权益（合约+现货）",
-        f"{combined_wallet_eq:.2f} U" if combined_wallet_eq is not None else "—",
+        "合约钱包总余额（主+子）",
+        f"{total_wallet_eq:.2f} U" if total_wallet_eq is not None else "—",
         wallet_delta,
+        delta_color="off",
     )
     c5.metric(
-        "实盘策略在线快照",
-        f"{sum(1 for _, s in strategies if s)} / 6",
-        "合约 5 (主4+子1) + 现货 1",
+        "合约实盘在线快照",
+        f"{sum(1 for _, s in strategies if s)} / 5",
+        "主账户 4 策略 + 子账户 1 策略（现货见独立页签）",
+        delta_color="off",
     )
 
     st.subheader("📊 各实盘策略独立收益对比")
@@ -2688,22 +2666,18 @@ def _render_live_overview_body(
         elif label.startswith("📉"):
             pos_desc = ", ".join(p["symbol"] for p in s["open_positions"]) if s["open_positions"] else "空仓"
             unreal_str = f"{s['est_unreal_pnl_usd']:+.2f}" if s["open_count"] else "0.00"
-        elif label.startswith("🪙"):
-            pos_desc = ", ".join(p["coin"] for p in s["positions"] if p["quantity"] > 0) or "空仓"
-            unreal_str = f"{s['est_unreal_pnl_usd']:+.2f}" if s["open_count"] else "0.00"
         else:
             pos_desc = ", ".join(t["symbol"] for t in s["open_trades"]) if s["open_trades"] else "空仓"
             unreal_str = "见详情" if s["open_count"] else "0.00"
 
-        is_spot_vhb = label.startswith("🪙")
         comp_rows.append(
             {
                 "实盘策略": label,
                 "快照状态": f"同步于 {fmt_ts(s['mtime_ms'], with_sec=False)}",
-                "当前持仓": f"{s['open_count']} 币 ({pos_desc})" if is_spot_vhb else f"{s['open_count']} 笔 ({pos_desc})",
+                "当前持仓": f"{s['open_count']} 笔 ({pos_desc})",
                 "已平仓笔数": s["closed_count"],
-                "胜率": f"{s['return_pct']:+.1f}%" if is_spot_vhb else (f"{s['win_rate']*100:.1f}%" if s["closed_count"] else "—"),
-                "PF": "现货" if is_spot_vhb else (f"{s['pf']:.2f}" if s["closed_count"] else "—"),
+                "胜率": f"{s['win_rate']*100:.1f}%" if s["closed_count"] else "—",
+                "PF": f"{s['pf']:.2f}" if s["closed_count"] else "—",
                 "已实现净利(U)": round(s["realized_pnl_usd"], 2),
                 "参考浮盈(U)": unreal_str,
                 "最大回撤(U)": round(s["max_dd_usd"], 2),
@@ -2836,29 +2810,10 @@ def _render_live_overview_body(
                     "开仓时间": _fmt_iso_bj(str(p.get("opened_at") or "")),
                 }
             )
-    if sv_sum:
-        for p in sv_sum["positions"]:
-            if p["quantity"] <= 0:
-                continue
-            all_open_rows.append(
-                {
-                    "实盘策略": "🪙 现货价值维持",
-                    "币种": p["symbol"],
-                    "方向": "🟢 现货",
-                    "数量": f"{p['quantity']:.6g}",
-                    "名义(U)": round(p["market_value"], 1),
-                    "保证金(U)": round(p["market_value"], 1),
-                    "开仓价": f"{p['avg_cost']:.6g}",
-                    "参考价": f"{p['ref_price']:.6g}",
-                    "参考浮盈(U)": f"{p['unrealized_pnl_usd']:+.2f}",
-                    "止损 / 止盈": f"目标 {p['target']:.0f}U · 账面现金 {p['cash']:.1f}U",
-                    "开仓时间": fmt_ts(p["last_signal_ms"], with_sec=False) if p["last_signal_ms"] else "—",
-                }
-            )
     if all_open_rows:
         st.dataframe(all_open_rows, use_container_width=True, hide_index=True)
     else:
-        st.caption("当前 6 条实盘策略均为空仓等待信号。")
+        st.caption("当前 5 条合约实盘策略均为空仓等待信号。")
 
     # 全实盘最新开平仓记录汇总
     st.subheader("🧾 全实盘最新开平仓记录（按时间倒序，可切上方单策略看完整明细）")
@@ -3019,24 +2974,6 @@ def _render_live_overview_body(
                     },
                 )
             )
-    if sv_sum:
-        for ev in sv_sum["trade_events"][:30]:
-            feed_rows.append(
-                (
-                    ev["ts_sec"],
-                    {
-                        "时间": ev["time_bj"],
-                        "实盘策略": "🪙 现货价值维持",
-                        "币种": ev["symbol"],
-                        "动作": ev["action"],
-                        "数量": f"{ev['quantity']:.6g}" if ev["quantity"] > 0 else "—",
-                        "成交价": f"{ev['price']:.6g}" if ev["price"] > 0 else "—",
-                        "名义(U)": round(ev["notional_usd"], 1),
-                        "净盈亏(U)": ev["pnl_text"],
-                        "原因 / 备注": ev["note"],
-                    },
-                )
-            )
 
     feed_rows.sort(key=lambda item: item[0], reverse=True)
     if feed_rows:
@@ -3067,11 +3004,13 @@ def _render_spot_vhb_live_body(mirror_db: Path, local_db: Path) -> None:
         "现货总权益（持仓+账面现金）",
         f"{data['total_equity_usd']:.2f} U",
         f"持仓市值 {data['total_market_value_usd']:.2f} U + 账面现金 {data['total_cash_usd']:.2f} U",
+        delta_color="off",
     )
     c2.metric(
         "累计投入本金",
         f"{data['total_capital_usd']:.2f} U",
         f"累计手续费 {data['total_fee_usd']:.2f} U",
+        delta_color="off",
     )
     c3.metric(
         "资产总盈亏 / 收益率",
@@ -3082,11 +3021,13 @@ def _render_spot_vhb_live_body(mirror_db: Path, local_db: Path) -> None:
         "累计已兑现损益",
         f"{data['realized_pnl_usd']:+.2f} U",
         f"当前浮盈 {data['est_unreal_pnl_usd']:+.2f} U",
+        delta_color="off",
     )
     c5.metric(
         "累计成交 / 待核对",
         f"{data['closed_count']} 笔",
         f"待核对 {len(data['pending_orders'])} 笔",
+        delta_color="off",
     )
 
     if data["pending_orders"]:
@@ -3559,7 +3500,6 @@ def main() -> None:
                 VPS_MIRROR_DB,
                 CS_MOM_LIVE_MIRROR_DB,
                 DONCHIAN_MIRROR_DB,
-                SPOT_VHB_MIRROR_DB,
             )
         elif live_choice.startswith("📊"):
             _render_cs_mom_body(CS_MOM_LIVE_MIRROR_DB, is_live_view=True, local_db=CS_MOM_LIVE_LOCAL_DB)
