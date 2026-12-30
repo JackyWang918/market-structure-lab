@@ -29,6 +29,7 @@ _donchian_cfg_mod = importlib.reload(importlib.import_module("donchian_short_liv
 _eth_pulse_cfg_mod = importlib.reload(importlib.import_module("eth_pulse_live.config"))
 _h3b_mr_cfg_mod = importlib.reload(importlib.import_module("h3b_mr_live.config"))
 _pairs_cfg_mod = importlib.reload(importlib.import_module("pairs_micro_sim.config"))
+_multi_mm_cfg_mod = importlib.reload(importlib.import_module("multi_mm_sim.config"))
 _zec_cfg_mod = importlib.reload(importlib.import_module("zec_micro_sim.config"))
 
 load_cs_mom_config = _cs_mom_cfg_mod.load_config
@@ -53,9 +54,12 @@ H3B_MR_LOCAL_DB = _h3b_mr_cfg_mod.DB_PATH
 load_h3b_mr_config = _h3b_mr_cfg_mod.load_config
 PAIRS_LOCAL_DB = _pairs_cfg_mod.DB_PATH
 PairsSimConfig = _pairs_cfg_mod.PairsSimConfig
+MULTI_MM_LOCAL_DB = _multi_mm_cfg_mod.DB_PATH
+MULTI_MM_INIT_CAP = float(_multi_mm_cfg_mod.INITIAL_CAPITAL_PER_COIN)
 ZEC_LIVE_LOCAL_DB = _zec_cfg_mod.LIVE_DB_PATH
 _vps_sync_mod = importlib.reload(importlib.import_module("funding_snipe_monitor.vps_sync"))
 VPS_MIRROR_DB = _vps_sync_mod.VPS_MIRROR_DB
+MULTI_MM_SIM_MIRROR_DB = _vps_sync_mod.MULTI_MM_SIM_MIRROR_DB
 ZEC_SIM_MIRROR_DB = _vps_sync_mod.ZEC_SIM_MIRROR_DB
 ZEC_LIVE_MIRROR_DB = _vps_sync_mod.ZEC_LIVE_MIRROR_DB
 DONCHIAN_MIRROR_DB = _vps_sync_mod.DONCHIAN_MIRROR_DB
@@ -615,6 +619,278 @@ def _render_cs_mom_body(db_path: Path, *, is_live_view: bool = False, local_db: 
                 - **核心打分**：每 8h（`00:00 / 08:00 / 16:00` 北京时间 `+45s`）按 **14d 涨跌幅**排序，多 Top `{cs_cfg.k_legs}` + 空 Bottom `{cs_cfg.k_legs}`
                 - **省手续费缓冲**：`buf={cs_cfg.rank_buffer}`（在仓未跌出前 10 / 倒数前 10 不换手）
                 - **风控与杠杆**：每腿固定名义 `{cs_cfg.leg_notional_usd:.0f} U`（可配置，共 `{base_cap:.0f} U`）；目标杠杆 **`{target_lev}x`**（单币平台上限更低时自动向下钳位，如 `5x`）；空头屏蔽 8h 资费 `≤ {cs_cfg.short_min_funding_8h*100:.2f}%`；每 60s 监测 **`-{cs_cfg.leg_stop_pct*100:.0f}%`** 单腿灾备硬止损
+                """
+            )
+
+
+def _render_multi_mm_sim_body(db_path: Path, local_db: Path | None = None) -> None:
+    """6 币轻量做市模拟盘（方案 B：降杠杆 + 宽价差 + 宽止损 + 24h 冷却）收益率监控。"""
+    active_db = db_path if db_path.is_file() else (local_db if local_db and local_db.is_file() else None)
+    if active_db is None:
+        st.info("尚未拉取新加坡「6币轻量做市模拟」镜像，请点击右上角「🔄 同步新加坡数据」拉取最新快照。")
+        return
+
+    with closing(sqlite3.connect(active_db)) as conn:
+        conn.row_factory = sqlite3.Row
+        rt_row = conn.execute("SELECT value_json FROM runtime_state WHERE key = 'live_status'").fetchone()
+        live = json.loads(rt_row["value_json"]) if rt_row else {}
+
+        eq_rows = conn.execute(
+            """
+            SELECT ts_ms, symbol, mark_price, cash_balance, unrealized_pnl, equity,
+                   max_dd_pct, inv_units, notional, flow_ratio_60s, atr_pct, trades_count, total_fees
+            FROM equity_snapshots
+            ORDER BY ts_ms ASC
+            """
+        ).fetchall()
+        trade_rows = conn.execute(
+            """
+            SELECT id, ts_ms, symbol, side, action, price, qty, notional,
+                   fee, realized_pnl, inv_units, flow_ratio, reason
+            FROM trades
+            ORDER BY id DESC
+            LIMIT 400
+            """
+        ).fetchall()
+        agg_rows = conn.execute(
+            """
+            SELECT symbol,
+                   COUNT(*) AS cnt,
+                   COALESCE(SUM(fee), 0.0) AS fees,
+                   COALESCE(SUM(realized_pnl), 0.0) AS rpnl,
+                   SUM(CASE WHEN action LIKE 'STOP_%' THEN 1 ELSE 0 END) AS stops
+            FROM trades
+            GROUP BY symbol
+            """
+        ).fetchall()
+
+    if not eq_rows:
+        st.info("新加坡 6 币轻量做市模拟服务已启动，暂无净值快照，请稍后再点「🔄 同步新加坡数据」。")
+        return
+
+    by_sym_eq: dict[str, list[dict]] = {}
+    for r in eq_rows:
+        d = dict(r)
+        by_sym_eq.setdefault(str(d["symbol"]), []).append(d)
+
+    trade_agg = {str(r["symbol"]): dict(r) for r in agg_rows}
+    trades = [dict(r) for r in trade_rows]
+    symbols = sorted(by_sym_eq.keys())
+    n_syms = max(1, len(symbols))
+    base_per_coin = MULTI_MM_INIT_CAP
+    total_init = base_per_coin * n_syms
+
+    latest_by_sym = {sym: by_sym_eq[sym][-1] for sym in symbols}
+    total_eq = sum(float(v["equity"]) for v in latest_by_sym.values())
+    total_pnl = total_eq - total_init
+    total_ret_pct = (total_pnl / total_init * 100.0) if total_init > 0 else 0.0
+    total_upnl = sum(float(v["unrealized_pnl"]) for v in latest_by_sym.values())
+    total_fees = sum(float(v["total_fees"]) for v in latest_by_sym.values())
+    total_rpnl = sum(float(trade_agg.get(sym, {}).get("rpnl", 0.0)) for sym in symbols)
+    total_trades = sum(int(v["trades_count"]) for v in latest_by_sym.values())
+    total_stops = sum(int(trade_agg.get(sym, {}).get("stops") or 0) for sym in symbols)
+    total_abs_inv = sum(abs(int(v["inv_units"])) for v in latest_by_sym.values())
+
+    ranked_syms = sorted(
+        symbols,
+        key=lambda s: float(latest_by_sym[s]["equity"]) - base_per_coin,
+        reverse=True,
+    )
+    best_sym = ranked_syms[0]
+    worst_sym = ranked_syms[-1]
+    best_ret = (float(latest_by_sym[best_sym]["equity"]) - base_per_coin) / base_per_coin * 100.0
+    worst_ret = (float(latest_by_sym[worst_sym]["equity"]) - base_per_coin) / base_per_coin * 100.0
+
+    mtime_ms = int(active_db.stat().st_mtime * 1000)
+    c1, c2, c3, c4, c5, c6 = st.columns(6)
+    with c1:
+        st.metric("新加坡镜像快照", f"🇸🇬 6币模拟只读", f"同步于 {fmt_ts(mtime_ms)}")
+    with c2:
+        st.metric("组合总净值", f"{total_eq:.2f} U", f"{total_pnl:+.2f} U ｜ {total_ret_pct:+.2f}%")
+    with c3:
+        st.metric("当前持仓浮盈", f"{total_upnl:+.2f} U", f"合计在仓 {total_abs_inv} 份 (50U/份)")
+    with c4:
+        st.metric("已实现净盈亏", f"{total_rpnl - total_fees:+.2f} U", f"毛利 {total_rpnl:+.2f} U ｜ 费 -{total_fees:.2f} U")
+    with c5:
+        st.metric("累计成交 / 硬止损", f"{total_trades} 笔", f"硬止损 {total_stops} 次 (12% SL)")
+    with c6:
+        st.metric(
+            "最强 / 最弱标的",
+            f"{best_sym.replace('USDT', '')} {best_ret:+.2f}%",
+            f"最弱 {worst_sym.replace('USDT', '')} {worst_ret:+.2f}%",
+        )
+
+    t1, t2, t3 = st.tabs(["📈 组合收益率与分币对比", "🧾 虚拟成交明细", "⚙️ 实时挂单与风控规则"])
+
+    with t1:
+        # 构造组合总收益率曲线（按快照时间戳对齐）+ 分币收益率曲线
+        ts_buckets: dict[int, dict[str, float]] = {}
+        for sym, rows in by_sym_eq.items():
+            for r in rows:
+                # 5 分钟快照批量写入同一 ts_ms；按秒取整聚合更稳妥
+                t_key = int(r["ts_ms"]) // 1000 * 1000
+                ts_buckets.setdefault(t_key, {})[sym] = float(r["equity"])
+
+        sorted_ts = sorted(ts_buckets.keys())
+        last_seen = {sym: base_per_coin for sym in symbols}
+        port_x: list[datetime] = []
+        port_ret: list[float] = []
+        for t_key in sorted_ts:
+            last_seen.update(ts_buckets[t_key])
+            p_eq = sum(last_seen.values())
+            port_x.append(datetime.fromtimestamp(t_key / 1000, tz=UTC).astimezone(DISPLAY_ZONE).replace(tzinfo=None))
+            port_ret.append((p_eq - total_init) / total_init * 100.0)
+
+        palette = ["#47CEB1", "#5DA5DA", "#F5A623", "#B276B2", "#60BD68", "#F17CB0", "#DECF3F"]
+        fig = go.Figure()
+        fig.add_trace(
+            go.Scatter(
+                x=port_x,
+                y=port_ret,
+                mode="lines",
+                name="组合等权总收益率 (%)",
+                line=dict(color="#FFFFFF", width=3.0),
+                hovertemplate="%{x|%m-%d %H:%M}<br>组合收益率: %{y:+.2f}%<extra></extra>",
+            )
+        )
+        for idx, sym in enumerate(symbols):
+            rows = by_sym_eq[sym]
+            xs = [datetime.fromtimestamp(r["ts_ms"] / 1000, tz=UTC).astimezone(DISPLAY_ZONE).replace(tzinfo=None) for r in rows]
+            ys = [(float(r["equity"]) - base_per_coin) / base_per_coin * 100.0 for r in rows]
+            fig.add_trace(
+                go.Scatter(
+                    x=xs,
+                    y=ys,
+                    mode="lines",
+                    name=sym.replace("USDT", ""),
+                    line=dict(color=palette[idx % len(palette)], width=1.8),
+                    hovertemplate=f"%{{x|%m-%d %H:%M}}<br>{sym}: %{{y:+.2f}}%<extra></extra>",
+                )
+            )
+        fig.add_hline(y=0.0, line_dash="dot", line_color="#708596")
+        fig.update_layout(
+            height=340,
+            margin=dict(l=16, r=16, t=24, b=24),
+            yaxis_title="累计收益率 (%)",
+            hovermode="x unified",
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        )
+        st.plotly_chart(fig, use_container_width=True)
+
+        col_tbl, col_bar = st.columns([3.3, 1.7])
+        comp_rows = []
+        bar_names: list[str] = []
+        bar_vals: list[float] = []
+        for sym in ranked_syms:
+            last = latest_by_sym[sym]
+            eq = float(last["equity"])
+            pnl_u = eq - base_per_coin
+            ret_pct = pnl_u / base_per_coin * 100.0
+            ag = trade_agg.get(sym, {})
+            comp_rows.append(
+                {
+                    "币种": sym,
+                    "最新价": f"{float(last['mark_price']):.4g}",
+                    "当前净值(U)": round(eq, 2),
+                    "净盈亏(U)": round(pnl_u, 2),
+                    "收益率": f"{ret_pct:+.2f}%",
+                    "已实现(U)": round(float(ag.get("rpnl") or 0.0), 2),
+                    "浮盈(U)": round(float(last["unrealized_pnl"]), 2),
+                    "手续费(U)": round(-float(last["total_fees"]), 2),
+                    "最大回撤": f"{float(last['max_dd_pct']):.2f}%",
+                    "当前仓位": f"{int(last['inv_units']):+d} 份",
+                    "成交": int(last["trades_count"]),
+                    "硬止损": int(ag.get("stops") or 0),
+                }
+            )
+            bar_names.append(sym.replace("USDT", ""))
+            bar_vals.append(round(ret_pct, 3))
+
+        with col_tbl:
+            st.subheader("各标的独立收益率与风控明细")
+            st.dataframe(comp_rows, use_container_width=True, hide_index=True)
+
+        with col_bar:
+            st.subheader("分币收益率排名 (%)")
+            bar_fig = go.Figure(
+                go.Bar(
+                    x=bar_names,
+                    y=bar_vals,
+                    marker_color=["#47CEB1" if v >= 0 else "#F25F5C" for v in bar_vals],
+                    text=[f"{v:+.2f}%" for v in bar_vals],
+                    textposition="outside",
+                )
+            )
+            bar_fig.add_hline(y=0.0, line_dash="dot", line_color="#708596")
+            bar_fig.update_layout(
+                height=280,
+                margin=dict(l=12, r=12, t=20, b=20),
+                yaxis_title="收益率 (%)",
+            )
+            st.plotly_chart(bar_fig, use_container_width=True)
+
+    with t2:
+        sym_filter = st.selectbox("按币种筛选成交", ["全部"] + symbols, key="multi_mm_trade_filter")
+        filtered = [t for t in trades if sym_filter == "全部" or t["symbol"] == sym_filter]
+        if filtered:
+            show_trades = [
+                {
+                    "时间": fmt_ts(int(t["ts_ms"])),
+                    "币种": t["symbol"],
+                    "方向": "🟢 BUY" if t["side"] == "BUY" else "🔴 SELL",
+                    "动作": t["action"],
+                    "成交价": f"{float(t['price']):.6g}",
+                    "名义(U)": round(float(t["notional"]), 1),
+                    "手续费(U)": round(-float(t["fee"]), 4),
+                    "已实现盈亏(U)": round(float(t["realized_pnl"]), 4),
+                    "持仓份数": f"{int(t['inv_units']):+d}",
+                    "Flow60s": f"{float(t['flow_ratio']):+.2f}",
+                    "原因": t["reason"],
+                }
+                for t in filtered[:200]
+            ]
+            st.dataframe(show_trades, use_container_width=True, hide_index=True)
+        else:
+            st.caption("暂无虚拟成交记录（宽价差 0.50%~1.50% 下仅在有效波动穿透挂单时成交）。")
+
+    with t3:
+        col_l, col_r = st.columns([1.4, 1.0])
+        with col_l:
+            st.subheader("📡 各币种实时挂单与熔断状态")
+            per_sym = live.get("per_symbol", {}) if isinstance(live, dict) else {}
+            quote_rows = []
+            for sym in symbols:
+                st_info = per_sym.get(sym, {})
+                cd_sec = int(st_info.get("cooldown_remaining_sec") or 0)
+                guard_str = (
+                    f"🔴 熔断({st_info.get('daily_halt_reason')})"
+                    if st_info.get("daily_halted")
+                    else (f"⏳ 冷却 {fmt_countdown(cd_sec)}" if cd_sec > 0 else "🟢 正常")
+                )
+                blk = int(st_info.get("cvd_block") or 0)
+                blk_str = "停空(扫货)" if blk == 1 else ("停多(砸盘)" if blk == -1 else "双边正常")
+                quote_rows.append(
+                    {
+                        "币种": sym,
+                        "盘口中价": f"{float(st_info.get('mark_price') or latest_by_sym[sym]['mark_price']):.6g}",
+                        "买单价": st_info.get("bid_quote") or "—",
+                        "卖单价": st_info.get("ask_quote") or "—",
+                        "Flow60s": f"{float(st_info.get('flow_ratio_60s') or 0.0):+.2f}",
+                        "60m ATR": f"{float(st_info.get('atr_pct') or 0.0) * 100.0:.3f}%",
+                        "避雷针": blk_str,
+                        "风控状态": guard_str,
+                    }
+                )
+            st.dataframe(quote_rows, use_container_width=True, hide_index=True)
+
+        with col_r:
+            st.subheader("⚙️ 6 币轻量做市规则（方案 B）")
+            st.markdown(
+                """
+                - **托管服务**：🇸🇬 新加坡 `multi-mm-sim.service`（单进程双通道组合流，无 `aggTrade` 洪流）
+                - **黄金标的池**：`HYPE / SOL / APT / ONDO / TAO / LTC`（五维体检高分 + 平均日收益相关性 `0.56`）
+                - **仓位与价差**：每币独立 `1000 U` 账户，`50 U/份`（最大 10 份）；半价差 `2.5x 60m ATR`（限幅 `0.50%~1.50%`，`60s` 重挂）
+                - **保护与风控**：前 5 份轻仓成本保护（`±0.12%`）；60s CVD 净流入比（`|Flow| > 0.35`）+ 60m 趋势过滤（`±1.5%`）；**`12%` 宽止损 + `24h` 挨打冷却** + 单日熔断（2 次止损或亏 `80 U`）
                 """
             )
 
@@ -1963,18 +2239,16 @@ def _render_live_overview_body(
     h3b_db: Path,
     funding_db: Path,
     cs_mom_db: Path,
-    zec_db: Path,
     donchian_db: Path,
 ) -> None:
-    """实盘分策略收益与开仓记录总览（一眼对比全部 6 条实盘策略各自收益与开平仓记录，含子账户）。"""
+    """实盘分策略收益与开仓记录总览（一眼对比全部 5 条实盘策略各自收益与开平仓记录，含子账户）。"""
     eth_sum = load_eth_pulse_live_summary(eth_db if eth_db.is_file() else ETH_PULSE_LOCAL_DB)
     h3b_sum = load_h3b_mr_live_summary(h3b_db if h3b_db.is_file() else H3B_MR_LOCAL_DB)
     fs_sum = load_funding_snipe_live_summary(funding_db, cfg)
     csm_sum = load_cs_mom_live_summary(cs_mom_db if cs_mom_db.is_file() else CS_MOM_LIVE_LOCAL_DB)
-    zec_sum = load_zec_micro_live_summary(zec_db if zec_db.is_file() else ZEC_LIVE_LOCAL_DB)
     dc_sum = load_donchian_live_summary(donchian_db if donchian_db.is_file() else DONCHIAN_LOCAL_DB)
 
-    if not any((eth_sum, h3b_sum, fs_sum, csm_sum, zec_sum, dc_sum)):
+    if not any((eth_sum, h3b_sum, fs_sum, csm_sum, dc_sum)):
         st.info("尚未拉取任何新加坡实盘镜像，请点击右上角「🔄 同步新加坡数据」。")
         return
 
@@ -1983,7 +2257,6 @@ def _render_live_overview_body(
         ("🔄 H3b 4h均值回归", h3b_sum),
         ("📡 极端资费反空", fs_sum),
         ("📊 8h截面动量 (Rank15-45)", csm_sum),
-        ("🎯 ZEC微观做市 (Play1)", zec_sum),
         ("📉 1h破位纯空 (子账户)", dc_sum),
     ]
 
@@ -1994,41 +2267,95 @@ def _render_live_overview_body(
     total_wr = (total_wins / total_closed * 100.0) if total_closed > 0 else 0.0
     wallet_eq = fs_sum["wallet_equity_usd"] if fs_sum else None
     sub_eq = dc_sum["sub_equity_usd"] if dc_sum else None
+    if wallet_eq is not None and sub_eq is not None:
+        total_wallet_eq: float | None = wallet_eq + sub_eq
+        wallet_delta = f"主账户 {wallet_eq:.2f} U + 子账户 {sub_eq:.2f} U"
+    elif wallet_eq is not None:
+        total_wallet_eq = wallet_eq
+        wallet_delta = "仅主账户（子账户未同步）"
+    elif sub_eq is not None:
+        total_wallet_eq = sub_eq
+        wallet_delta = "仅子账户（主账户未同步）"
+    else:
+        total_wallet_eq = None
+        wallet_delta = "暂无账户余额快照"
 
+    eth_lev = max(1, int(getattr(_eth_pulse_cfg_mod, "LEVERAGE", 10)))
+    h3b_lev = max(1, int(load_h3b_mr_config().leverage))
+    fs_lev = max(1, int(cfg.live_leverage))
+    csm_def_lev = max(1, int(getattr(_cs_mom_cfg_mod, "DEFAULT_TARGET_LEVERAGE", 10)))
+    dc_def_lev = max(1, int(getattr(_donchian_cfg_mod, "DEFAULT_TARGET_LEVERAGE", 5)))
+
+    main_margin_used = 0.0
+    sub_margin_used = 0.0
     open_symbols: list[str] = []
     if eth_sum and eth_sum["active_pos"]:
         open_symbols.append("ETHUSDT")
+        ap = eth_sum["active_pos"]
+        ep = float(ap.get("entry_price") or 0.0)
+        q = float(ap.get("quantity") or 0.0)
+        ap_lev = max(1, int(ap.get("leverage") or eth_lev))
+        main_margin_used += (ep * q) / ap_lev
     if h3b_sum:
-        open_symbols.extend(p["symbol"] for p in h3b_sum["open_positions"])
+        for p in h3b_sum["open_positions"]:
+            open_symbols.append(p["symbol"])
+            main_margin_used += float(p["notional_usd"]) / h3b_lev
     if fs_sum:
-        open_symbols.extend(t["symbol"] for t in fs_sum["open_trades"])
+        for t in fs_sum["open_trades"]:
+            open_symbols.append(t["symbol"])
+            main_margin_used += float(t["notional_usdt"]) / fs_lev
     if csm_sum:
-        open_symbols.extend(p["symbol"] for p in csm_sum["open_legs"])
-    if zec_sum and zec_sum["open_count"]:
-        open_symbols.append("ZECUSDT")
+        for p in csm_sum["open_legs"]:
+            open_symbols.append(p["symbol"])
+            leg_m = float(p.get("margin_usd") or 0.0)
+            if leg_m <= 0:
+                leg_m = float(p["notional_usd"]) / max(1, int(p.get("leverage") or csm_def_lev))
+            main_margin_used += leg_m
     if dc_sum:
-        open_symbols.extend(p["symbol"] for p in dc_sum["open_positions"])
+        for p in dc_sum["open_positions"]:
+            open_symbols.append(p["symbol"])
+            dc_m = float(p.get("margin_usd") or 0.0)
+            if dc_m <= 0:
+                dc_m = float(p["notional_usd"]) / max(1, int(p.get("leverage") or dc_def_lev))
+            sub_margin_used += dc_m
 
-    c1, c2, c3, c4 = st.columns(4)
+    total_margin_used = main_margin_used + sub_margin_used
+    margin_ratio_pct = (
+        (total_margin_used / total_wallet_eq * 100.0)
+        if (total_wallet_eq is not None and total_wallet_eq > 0)
+        else None
+    )
+    margin_delta = (
+        f"占总本金 {margin_ratio_pct:.1f}% · 主 {main_margin_used:.1f}U + 子 {sub_margin_used:.1f}U"
+        if margin_ratio_pct is not None
+        else f"主 {main_margin_used:.1f}U + 子 {sub_margin_used:.1f}U"
+    )
+
+    c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric(
-        "实盘合计已实现净利（6策略）",
+        "实盘合计已实现净利（5策略）",
         f"{total_realized:+.2f} U",
         f"共平仓 {total_closed} 笔 · 综合胜率 {total_wr:.1f}%" if total_closed else "等待首笔实盘平仓",
     )
     c2.metric(
         "实盘当前总持仓",
         f"{total_open} 笔",
-        (", ".join(open_symbols[:6]) + (f" 等{len(open_symbols)}币" if len(open_symbols) > 6 else "")) if open_symbols else "当前全策略空仓",
+        (", ".join(open_symbols[:5]) + (f" 等{len(open_symbols)}币" if len(open_symbols) > 5 else "")) if open_symbols else "当前全策略空仓",
     )
     c3.metric(
-        "实盘策略在线快照",
-        f"{sum(1 for _, s in strategies if s)} / 6",
-        "主账户 5 策略 + 子账户 1 策略",
+        "当前实际保证金占用",
+        f"{total_margin_used:.2f} U",
+        margin_delta,
     )
     c4.metric(
-        "合约钱包参考余额",
-        f"{wallet_eq:.2f} U" if wallet_eq is not None else "—",
-        f"主账户 · 子账户 {sub_eq:.2f} U" if sub_eq is not None else "来自币安合约账户快照",
+        "合约钱包总余额（主+子）",
+        f"{total_wallet_eq:.2f} U" if total_wallet_eq is not None else "—",
+        wallet_delta,
+    )
+    c5.metric(
+        "实盘策略在线快照",
+        f"{sum(1 for _, s in strategies if s)} / 5",
+        "主账户 4 策略 + 子账户 1 策略",
     )
 
     st.subheader("📊 各实盘策略独立收益对比")
@@ -2118,6 +2445,7 @@ def _render_live_overview_body(
         ap = eth_sum["active_pos"]
         ep = float(ap.get("entry_price") or 0.0)
         q = float(ap.get("quantity") or 0.0)
+        ap_lev = max(1, int(ap.get("leverage") or eth_lev))
         side_s = str(ap.get("direction") or ap.get("side") or "")
         all_open_rows.append(
             {
@@ -2126,6 +2454,7 @@ def _render_live_overview_body(
                 "方向": "🟢 多" if side_s.upper() in ("LONG", "BUY", "做多") else "🔴 空",
                 "数量": f"{q:g}",
                 "名义(U)": round(ep * q, 1),
+                "保证金(U)": round((ep * q) / ap_lev, 1),
                 "开仓价": f"{ep:.6g}",
                 "参考价": f"{eth_sum['last_price']:.6g}" if eth_sum["last_price"] else "—",
                 "参考浮盈(U)": f"{eth_sum['est_unreal_pnl_usd']:+.2f}",
@@ -2135,13 +2464,15 @@ def _render_live_overview_body(
         )
     if h3b_sum:
         for p in h3b_sum["open_positions"]:
+            notl = float(p["notional_usd"])
             all_open_rows.append(
                 {
                     "实盘策略": "🔄 H3b 4h均值回归",
                     "币种": p["symbol"],
                     "方向": "🟢 多" if str(p["side"]).upper() == "LONG" else "🔴 空",
                     "数量": p["quantity"],
-                    "名义(U)": round(float(p["notional_usd"]), 1),
+                    "名义(U)": round(notl, 1),
+                    "保证金(U)": round(notl / h3b_lev, 1),
                     "开仓价": f"{float(p['entry_price']):.6g}",
                     "参考价": f"{float(p['ref_price']):.6g}",
                     "参考浮盈(U)": f"{float(p['ref_unreal_pnl_usd']):+.2f}",
@@ -2151,13 +2482,15 @@ def _render_live_overview_body(
             )
     if fs_sum:
         for t in fs_sum["open_trades"]:
+            notl = float(t["notional_usdt"])
             all_open_rows.append(
                 {
                     "实盘策略": "📡 极端资费反空",
                     "币种": t["symbol"],
                     "方向": "🔴 空",
                     "数量": f"{float(t['qty']):g}",
-                    "名义(U)": round(float(t["notional_usdt"]), 1),
+                    "名义(U)": round(notl, 1),
+                    "保证金(U)": round(notl / fs_lev, 1),
                     "开仓价": f"{float(t['entry_price']):.6g}",
                     "参考价": f"{float(t['last_price'] or t['entry_price']):.6g}",
                     "参考浮盈(U)": "见详情",
@@ -2167,13 +2500,18 @@ def _render_live_overview_body(
             )
     if csm_sum:
         for p in csm_sum["open_legs"]:
+            notl = float(p["notional_usd"])
+            leg_m = float(p.get("margin_usd") or 0.0)
+            if leg_m <= 0:
+                leg_m = notl / max(1, int(p.get("leverage") or csm_def_lev))
             all_open_rows.append(
                 {
                     "实盘策略": "📊 8h截面动量",
                     "币种": p["symbol"],
                     "方向": "🟢 多" if str(p["side"]).upper() == "LONG" else "🔴 空",
                     "数量": f"{float(p['qty']):g}",
-                    "名义(U)": round(float(p["notional_usd"]), 1),
+                    "名义(U)": round(notl, 1),
+                    "保证金(U)": round(leg_m, 1),
                     "开仓价": f"{float(p['entry_price']):.6g}",
                     "参考价": f"{float(p['last_mark_price'] or p['entry_price']):.6g}",
                     "参考浮盈(U)": f"{float(p['unrealized_pnl_usd']):+.2f}",
@@ -2181,32 +2519,20 @@ def _render_live_overview_body(
                     "开仓时间": _fmt_iso_bj(str(p.get("opened_at") or "")),
                 }
             )
-    if zec_sum and zec_sum["open_count"]:
-        zl = zec_sum["live"]
-        q = zec_sum["pos_qty"]
-        all_open_rows.append(
-            {
-                "实盘策略": "🎯 ZEC微观做市",
-                "币种": "ZECUSDT",
-                "方向": "🟢 多" if q > 0 else "🔴 空",
-                "数量": f"{abs(q):.4f}",
-                "名义(U)": round(zec_sum["notional_usd"], 1),
-                "开仓价": f"{zec_sum['avg_entry']:.2f}",
-                "参考价": f"{zec_sum['mark_price']:.2f}" if zec_sum["mark_price"] else "—",
-                "参考浮盈(U)": f"{zec_sum['est_unreal_pnl_usd']:+.2f}",
-                "止损 / 止盈": f"SL {zl.get('stop_trigger') or '—'} (逐仓10x)",
-                "开仓时间": fmt_ts(zec_sum["mtime_ms"], with_sec=False),
-            }
-        )
     if dc_sum:
         for p in dc_sum["open_positions"]:
+            notl = float(p["notional_usd"])
+            dc_m = float(p.get("margin_usd") or 0.0)
+            if dc_m <= 0:
+                dc_m = notl / max(1, int(p.get("leverage") or dc_def_lev))
             all_open_rows.append(
                 {
                     "实盘策略": "📉 1h破位纯空(子)",
                     "币种": p["symbol"],
                     "方向": "🔴 空",
                     "数量": f"{float(p['qty']):g}",
-                    "名义(U)": round(float(p["notional_usd"]), 1),
+                    "名义(U)": round(notl, 1),
+                    "保证金(U)": round(dc_m, 1),
                     "开仓价": f"{float(p['entry_price']):.6g}",
                     "参考价": f"{float(p['last_mark_price'] or p['entry_price']):.6g}",
                     "参考浮盈(U)": f"{float(p['unrealized_pnl_usd']):+.2f}",
@@ -2338,28 +2664,6 @@ def _render_live_overview_body(
                         "名义(U)": round(float(t["notional_usd"]), 1),
                         "净盈亏(U)": f"{float(t['net_pnl_usd']):+.2f}",
                         "原因 / 备注": str(t["reason"]),
-                    },
-                )
-            )
-    if zec_sum:
-        for t in zec_sum["trades"][:40]:
-            ts_ms = int(t["ts_ms"])
-            rpnl = float(t.get("realized_pnl") or 0.0)
-            fee = float(t.get("fee") or 0.0)
-            net_v = rpnl - fee
-            feed_rows.append(
-                (
-                    ts_ms / 1000.0,
-                    {
-                        "时间": fmt_ts(ts_ms, with_sec=False),
-                        "实盘策略": "🎯 ZEC微观做市",
-                        "币种": "ZECUSDT",
-                        "动作": str(t["action"]),
-                        "数量": f"{float(t['qty']):.4f}",
-                        "成交价": f"{float(t['price']):.2f}",
-                        "名义(U)": round(float(t["notional"]), 1),
-                        "净盈亏(U)": f"{net_v:+.2f}" if abs(rpnl) > 1e-9 else f"费 -{fee:.3f}",
-                        "原因 / 备注": f"inv={int(t['inv_units']):+d} · {t['reason']}",
                     },
                 )
             )
@@ -2746,7 +3050,7 @@ def main() -> None:
         st.write("")
         mode_choice = st.radio(
             "监控模式",
-            ["🔴 实盘监控 (6策略)", "🧪 模拟盘监控 (3策略)"],
+            ["🔴 实盘监控 (5策略)", "🧪 模拟盘监控 (3策略)"],
             horizontal=True,
             label_visibility="collapsed",
             key="dashboard_mode_choice",
@@ -2756,17 +3060,16 @@ def main() -> None:
     with col_btn:
         st.write("")
         if st.button("🔄 同步新加坡数据", use_container_width=True, type="primary"):
-            with st.spinner("正在一次同步新加坡全部 9 个策略快照（6实盘 + 3模拟）..."):
+            with st.spinner("正在一次同步新加坡全部 8 个策略快照（5实盘 + 3模拟）..."):
                 try:
                     sync_all_vps_snapshots(
                         VPS_MIRROR_DB,
                         VPS_CS_MOM_MIRROR_DB,
-                        ZEC_SIM_MIRROR_DB,
+                        MULTI_MM_SIM_MIRROR_DB,
                         DONCHIAN_MIRROR_DB,
                         PAIRS_SIM_MIRROR_DB,
                         ETH_PULSE_MIRROR_DB,
                         H3B_MR_MIRROR_DB,
-                        ZEC_LIVE_MIRROR_DB,
                         CS_MOM_LIVE_MIRROR_DB,
                     )
                     st.rerun()
@@ -2776,7 +3079,7 @@ def main() -> None:
     if is_live_mode:
         live_choice = st.radio(
             "实盘策略",
-            ["📋 实盘分策略总览", "⚡ ETH 1m脉冲", "🔄 H3b 4h均值回归", "📡 极端资费反空", "📊 8h截面动量", "🎯 ZEC微观做市", "📉 1h破位纯空"],
+            ["📋 实盘分策略总览", "⚡ ETH 1m脉冲", "🔄 H3b 4h均值回归", "📡 极端资费反空", "📊 8h截面动量", "📉 1h破位纯空"],
             horizontal=True,
             label_visibility="collapsed",
             key="dashboard_live_strategy",
@@ -2792,8 +3095,6 @@ def main() -> None:
                 st.title("🔴 实盘 · 极端资费反空")
             elif live_choice.startswith("📊"):
                 st.title("🔴 实盘 · 8h 截面动量 (Rank 15~45)")
-            elif live_choice.startswith("🎯"):
-                st.title("🔴 实盘 · ZEC 微观做市 (Play1)")
             else:
                 st.title("🔴 实盘 · 1h 破位纯空")
 
@@ -2804,7 +3105,6 @@ def main() -> None:
                 H3B_MR_MIRROR_DB,
                 VPS_MIRROR_DB,
                 CS_MOM_LIVE_MIRROR_DB,
-                ZEC_LIVE_MIRROR_DB,
                 DONCHIAN_MIRROR_DB,
             )
         elif live_choice.startswith("⚡"):
@@ -2815,14 +3115,12 @@ def main() -> None:
             _render_live_body(cfg, VPS_MIRROR_DB)
         elif live_choice.startswith("📊"):
             _render_cs_mom_body(CS_MOM_LIVE_MIRROR_DB, is_live_view=True, local_db=CS_MOM_LIVE_LOCAL_DB)
-        elif live_choice.startswith("🎯"):
-            _render_zec_live_body(ZEC_LIVE_MIRROR_DB, ZEC_LIVE_LOCAL_DB)
         else:
             _render_donchian_short_body(DONCHIAN_MIRROR_DB, DONCHIAN_LOCAL_DB)
     else:
         sim_choice = st.radio(
             "模拟策略",
-            ["📊 截面动量", "⚡ ZEC微观结构", "🔗 12对配对"],
+            ["📊 截面动量", "⚖️ 6币轻量做市", "🔗 12对配对"],
             horizontal=True,
             label_visibility="collapsed",
             key="dashboard_sim_strategy",
@@ -2830,15 +3128,15 @@ def main() -> None:
         with col_title:
             if sim_choice.startswith("📊"):
                 st.title("🧪 模拟盘 · 截面动量")
-            elif sim_choice.startswith("⚡"):
-                st.title("🧪 模拟盘 · ZEC 微观结构")
+            elif sim_choice.startswith("⚖️"):
+                st.title("🧪 模拟盘 · 6 币轻量做市")
             else:
                 st.title("🧪 模拟盘 · 12 对配对")
 
         if sim_choice.startswith("📊"):
             _render_cs_mom_body(VPS_CS_MOM_MIRROR_DB)
-        elif sim_choice.startswith("⚡"):
-            _render_zec_sim_body(ZEC_SIM_MIRROR_DB)
+        elif sim_choice.startswith("⚖️"):
+            _render_multi_mm_sim_body(MULTI_MM_SIM_MIRROR_DB, MULTI_MM_LOCAL_DB)
         else:
             _render_pairs_sim_body(PAIRS_SIM_MIRROR_DB, PAIRS_LOCAL_DB)
 
