@@ -484,7 +484,9 @@ def _render_cs_mom_body(db_path: Path, *, is_live_view: bool = False, local_db: 
 
     run_mode = str(runtime_meta.get("mode", "LIVE" if is_live_view else "DRY_RUN")).upper()
     is_live = run_mode == "LIVE"
-    mode_tag = f"🔴 LIVE ({runtime_meta.get('margin_type', cs_cfg.margin_type)})" if is_live else "🇸🇬 DRY_RUN 只读"
+    margin_raw = str(runtime_meta.get("margin_type", cs_cfg.margin_type)).upper()
+    margin_cn = "全仓" if margin_raw == "CROSSED" else ("逐仓" if margin_raw == "ISOLATED" else margin_raw)
+    mode_tag = f"🔴 LIVE · {margin_cn}" if is_live else "🇸🇬 DRY_RUN 只读"
     target_lev = int(runtime_meta.get("target_leverage", getattr(cs_cfg, "target_leverage", 10)))
     leg_notional = float(runtime_meta.get("leg_notional_usd", cs_cfg.leg_notional_usd))
     k_legs = int(runtime_meta.get("k_legs", cs_cfg.k_legs))
@@ -2253,11 +2255,11 @@ def _render_live_overview_body(
         return
 
     strategies = [
-        ("⚡ ETH 1m脉冲 (COMBO_B2)", eth_sum),
-        ("🔄 H3b 4h均值回归", h3b_sum),
-        ("📡 极端资费反空", fs_sum),
         ("📊 8h截面动量 (Rank15-45)", csm_sum),
+        ("🔄 H3b 4h均值回归", h3b_sum),
         ("📉 1h破位纯空 (子账户)", dc_sum),
+        ("⚡ ETH 1m脉冲 (COMBO_B2)", eth_sum),
+        ("📡 极端资费反空", fs_sum),
     ]
 
     total_realized = sum(s["realized_pnl_usd"] for _, s in strategies if s)
@@ -3045,7 +3047,7 @@ def main() -> None:
     )
     cfg = load_config()
 
-    col_title, col_mode, col_btn = st.columns([3.4, 4.8, 1.8])
+    col_title, col_mode, col_btn = st.columns([4.6, 3.6, 1.8])
     with col_mode:
         st.write("")
         mode_choice = st.radio(
@@ -3079,7 +3081,7 @@ def main() -> None:
     if is_live_mode:
         live_choice = st.radio(
             "实盘策略",
-            ["📋 实盘分策略总览", "⚡ ETH 1m脉冲", "🔄 H3b 4h均值回归", "📡 极端资费反空", "📊 8h截面动量", "📉 1h破位纯空"],
+            ["📋 实盘分策略总览", "📊 8h截面动量", "🔄 H3b 4h均值回归", "📉 1h破位纯空", "⚡ ETH 1m脉冲", "📡 极端资费反空"],
             horizontal=True,
             label_visibility="collapsed",
             key="dashboard_live_strategy",
@@ -3087,16 +3089,16 @@ def main() -> None:
         with col_title:
             if live_choice.startswith("📋"):
                 st.title("🔴 实盘监控 · 分策略总览")
-            elif live_choice.startswith("⚡"):
-                st.title("🔴 实盘 · ETH 1m 脉冲")
+            elif live_choice.startswith("📊"):
+                st.title("🔴 实盘 · 8h 截面动量")
             elif live_choice.startswith("🔄"):
                 st.title("🔴 实盘 · H3b 4h 均值回归")
-            elif live_choice.startswith("📡"):
-                st.title("🔴 实盘 · 极端资费反空")
-            elif live_choice.startswith("📊"):
-                st.title("🔴 实盘 · 8h 截面动量 (Rank 15~45)")
-            else:
+            elif live_choice.startswith("📉"):
                 st.title("🔴 实盘 · 1h 破位纯空")
+            elif live_choice.startswith("⚡"):
+                st.title("🔴 实盘 · ETH 1m 脉冲")
+            else:
+                st.title("🔴 实盘 · 极端资费反空")
 
         if live_choice.startswith("📋"):
             _render_live_overview_body(
@@ -3107,20 +3109,20 @@ def main() -> None:
                 CS_MOM_LIVE_MIRROR_DB,
                 DONCHIAN_MIRROR_DB,
             )
-        elif live_choice.startswith("⚡"):
-            _render_eth_pulse_live_body(ETH_PULSE_MIRROR_DB, ETH_PULSE_LOCAL_DB)
-        elif live_choice.startswith("🔄"):
-            _render_h3b_mr_live_body(H3B_MR_MIRROR_DB, H3B_MR_LOCAL_DB)
-        elif live_choice.startswith("📡"):
-            _render_live_body(cfg, VPS_MIRROR_DB)
         elif live_choice.startswith("📊"):
             _render_cs_mom_body(CS_MOM_LIVE_MIRROR_DB, is_live_view=True, local_db=CS_MOM_LIVE_LOCAL_DB)
-        else:
+        elif live_choice.startswith("🔄"):
+            _render_h3b_mr_live_body(H3B_MR_MIRROR_DB, H3B_MR_LOCAL_DB)
+        elif live_choice.startswith("📉"):
             _render_donchian_short_body(DONCHIAN_MIRROR_DB, DONCHIAN_LOCAL_DB)
+        elif live_choice.startswith("⚡"):
+            _render_eth_pulse_live_body(ETH_PULSE_MIRROR_DB, ETH_PULSE_LOCAL_DB)
+        else:
+            _render_live_body(cfg, VPS_MIRROR_DB)
     else:
         sim_choice = st.radio(
             "模拟策略",
-            ["📊 截面动量", "⚖️ 6币轻量做市", "🔗 12对配对"],
+            ["📊 截面动量", "🔗 12对配对", "⚖️ 6币轻量做市"],
             horizontal=True,
             label_visibility="collapsed",
             key="dashboard_sim_strategy",
@@ -3128,17 +3130,17 @@ def main() -> None:
         with col_title:
             if sim_choice.startswith("📊"):
                 st.title("🧪 模拟盘 · 截面动量")
-            elif sim_choice.startswith("⚖️"):
-                st.title("🧪 模拟盘 · 6 币轻量做市")
-            else:
+            elif sim_choice.startswith("🔗"):
                 st.title("🧪 模拟盘 · 12 对配对")
+            else:
+                st.title("🧪 模拟盘 · 6 币轻量做市")
 
         if sim_choice.startswith("📊"):
             _render_cs_mom_body(VPS_CS_MOM_MIRROR_DB)
-        elif sim_choice.startswith("⚖️"):
-            _render_multi_mm_sim_body(MULTI_MM_SIM_MIRROR_DB, MULTI_MM_LOCAL_DB)
-        else:
+        elif sim_choice.startswith("🔗"):
             _render_pairs_sim_body(PAIRS_SIM_MIRROR_DB, PAIRS_LOCAL_DB)
+        else:
+            _render_multi_mm_sim_body(MULTI_MM_SIM_MIRROR_DB, MULTI_MM_LOCAL_DB)
 
 
 if __name__ == "__main__":
