@@ -19,6 +19,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 import plotly.graph_objects as go
+import requests
 import streamlit as st
 
 # Streamlit 热重载仅重新执行本文件，不会自动刷新已导入的配置子模块；
@@ -31,6 +32,7 @@ _h3b_mr_cfg_mod = importlib.reload(importlib.import_module("h3b_mr_live.config")
 _pairs_cfg_mod = importlib.reload(importlib.import_module("pairs_micro_sim.config"))
 _multi_mm_cfg_mod = importlib.reload(importlib.import_module("multi_mm_sim.config"))
 _zec_cfg_mod = importlib.reload(importlib.import_module("zec_micro_sim.config"))
+_spot_vhb_cfg_mod = importlib.reload(importlib.import_module("spot_vhb_live.config"))
 
 load_cs_mom_config = _cs_mom_cfg_mod.load_config
 CS_MOM_LIVE_LOCAL_DB = _cs_mom_cfg_mod.LIVE_DB_PATH
@@ -57,6 +59,8 @@ PairsSimConfig = _pairs_cfg_mod.PairsSimConfig
 MULTI_MM_LOCAL_DB = _multi_mm_cfg_mod.DB_PATH
 MULTI_MM_INIT_CAP = float(_multi_mm_cfg_mod.INITIAL_CAPITAL_PER_COIN)
 ZEC_LIVE_LOCAL_DB = _zec_cfg_mod.LIVE_DB_PATH
+SPOT_VHB_LOCAL_DB = _spot_vhb_cfg_mod.LIVE_DB_PATH
+load_spot_vhb_config = _spot_vhb_cfg_mod.load_config
 _vps_sync_mod = importlib.reload(importlib.import_module("funding_snipe_monitor.vps_sync"))
 VPS_MIRROR_DB = _vps_sync_mod.VPS_MIRROR_DB
 MULTI_MM_SIM_MIRROR_DB = _vps_sync_mod.MULTI_MM_SIM_MIRROR_DB
@@ -67,6 +71,7 @@ PAIRS_SIM_MIRROR_DB = _vps_sync_mod.PAIRS_SIM_MIRROR_DB
 ETH_PULSE_MIRROR_DB = _vps_sync_mod.ETH_PULSE_MIRROR_DB
 H3B_MR_MIRROR_DB = _vps_sync_mod.H3B_MR_MIRROR_DB
 CS_MOM_LIVE_MIRROR_DB = _vps_sync_mod.CS_MOM_LIVE_MIRROR_DB
+SPOT_VHB_MIRROR_DB = _vps_sync_mod.SPOT_VHB_MIRROR_DB
 sync_all_vps_snapshots = _vps_sync_mod.sync_all_vps_snapshots
 
 STATUS_LABELS = {
@@ -2235,6 +2240,264 @@ def load_cs_mom_live_summary(db_path: Path) -> dict | None:
     }
 
 
+@st.cache_data(ttl=30, show_spinner=False)
+def _fetch_spot_ticker_prices(symbols: tuple[str, ...]) -> dict[str, float]:
+    """轻量拉取币安现货公开最新价（仅用于展示参考浮盈，失败时静默回退账本记录价）。"""
+    if not symbols:
+        return {}
+    prices: dict[str, float] = {}
+    try:
+        resp = requests.get(
+            "https://api.binance.com/api/v3/ticker/price",
+            params={"symbols": json.dumps(list(symbols), separators=(",", ":"))},
+            timeout=4,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, list):
+                for item in data:
+                    sym = str(item.get("symbol") or "").upper()
+                    px = item.get("price")
+                    if sym and px is not None:
+                        prices[sym] = float(px)
+    except Exception:
+        return {}
+    return prices
+
+
+def _parse_sqlite_utc_ts(raw: str | None) -> float:
+    if not raw:
+        return 0.0
+    try:
+        dt = datetime.strptime(raw.strip(), "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
+        return dt.timestamp()
+    except Exception:
+        dt = _parse_iso_dt(raw)
+        return dt.timestamp() if dt else 0.0
+
+
+def _fmt_sqlite_utc_bj(raw: str | None) -> str:
+    ts = _parse_sqlite_utc_ts(raw)
+    if ts <= 0:
+        return str(raw or "—")
+    return datetime.fromtimestamp(ts, tz=UTC).astimezone(DISPLAY_ZONE).strftime("%m-%d %H:%M")
+
+
+def load_spot_vhb_live_summary(
+    db_path: Path,
+    *,
+    live_prices: dict[str, float] | None = None,
+    fetch_live: bool = False,
+) -> dict | None:
+    """只读汇总现货 1D 水位分档价值维持（spot_vhb_live · honey 独立现货账户）收益与持仓明细。"""
+    if not db_path.is_file():
+        return None
+    with closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "positions" not in tables or "events" not in tables:
+            return None
+        pos_rows = conn.execute("SELECT account, coin, payload FROM positions ORDER BY account, coin").fetchall()
+        pend_rows = (
+            conn.execute("SELECT account, coin, payload FROM pending ORDER BY account, coin").fetchall()
+            if "pending" in tables
+            else []
+        )
+        ev_rows = conn.execute(
+            "SELECT id, account, coin, kind, payload, created_at FROM events ORDER BY id DESC LIMIT 120"
+        ).fetchall()
+        exec_count = (
+            int(conn.execute("SELECT COUNT(*) FROM executions").fetchone()[0])
+            if "executions" in tables
+            else 0
+        )
+
+    if not pos_rows:
+        return None
+
+    parsed_positions: list[tuple[str, str, dict]] = [
+        (str(r["account"]), str(r["coin"]).upper(), json.loads(r["payload"]))
+        for r in pos_rows
+    ]
+
+    price_map: dict[str, float] = dict(live_prices or {})
+    if fetch_live and not price_map:
+        symbols = tuple(sorted({f"{coin}USDT" for _, coin, _ in parsed_positions}))
+        price_map = _fetch_spot_ticker_prices(symbols)
+
+    positions: list[dict] = []
+    for account, coin, st_data in parsed_positions:
+        symbol = f"{coin}USDT"
+        qty = float(st_data.get("quantity") or 0.0)
+        target = float(st_data.get("target") or 0.0)
+        cost_basis = float(st_data.get("costBasis") or 0.0)
+        cash = float(st_data.get("cash") or 0.0)
+        capital = float(st_data.get("totalContributed") or 0.0)
+        withdrawals = float(st_data.get("withdrawals") or 0.0)
+        realized = float(st_data.get("realizedProfit") or 0.0)
+        fees = float(st_data.get("fees") or 0.0)
+        profit_alloc = float(st_data.get("profitAllocated") or 0.0)
+        fallback_px = float(st_data.get("lastPrice") or st_data.get("openingPrice") or 0.0)
+        ref_px = float(price_map.get(symbol) or price_map.get(coin) or fallback_px)
+        mv = qty * ref_px
+        unreal = mv - cost_basis
+        equity = mv + cash
+        total_pnl = equity + withdrawals - capital
+        ret_pct = (total_pnl / capital * 100.0) if capital > 0 else 0.0
+        avg_cost = (cost_basis / qty) if qty > 0 else 0.0
+        last_sig_ms = st_data.get("lastSignal")
+        positions.append(
+            {
+                "account": account,
+                "coin": coin,
+                "symbol": symbol,
+                "target": target,
+                "quantity": qty,
+                "avg_cost": avg_cost,
+                "ref_price": ref_px,
+                "market_value": mv,
+                "cost_basis": cost_basis,
+                "cash": cash,
+                "total_contributed": capital,
+                "withdrawals": withdrawals,
+                "realized_pnl_usd": realized,
+                "unrealized_pnl_usd": unreal,
+                "total_pnl_usd": total_pnl,
+                "return_pct": ret_pct,
+                "fees": fees,
+                "profit_allocated": profit_alloc,
+                "last_action": str(st_data.get("lastAction") or "—"),
+                "last_price": fallback_px,
+                "last_signal_ms": int(last_sig_ms) if last_sig_ms else None,
+                "cycle": st_data.get("cycle"),
+            }
+        )
+
+    pending_orders = [
+        {"account": str(r["account"]), "coin": str(r["coin"]).upper(), **json.loads(r["payload"])}
+        for r in pend_rows
+    ]
+
+    trade_events: list[dict] = []
+    for r in ev_rows:
+        kind = str(r["kind"])
+        if kind not in ("fill", "retire_liquidate", "absorb_retired_loss", "rejected"):
+            continue
+        payload = json.loads(r["payload"])
+        created_at = str(r["created_at"] or "")
+        ts_sec = _parse_sqlite_utc_ts(created_at)
+        coin = str(r["coin"]).upper()
+        if kind in ("fill", "retire_liquidate"):
+            order = payload.get("order") or {}
+            prop = payload.get("proposal") or {}
+            side = str(order.get("side") or prop.get("side") or ("SELL" if kind == "retire_liquidate" else "")).upper()
+            exec_qty = float(order.get("executedQty") or 0.0)
+            quote_qty = float(order.get("cummulativeQuoteQty") or 0.0)
+            avg_px = (quote_qty / exec_qty) if exec_qty > 0 else float(prop.get("price") or 0.0)
+            if kind == "retire_liquidate":
+                closed_st = payload.get("closedState") or {}
+                closed_rpnl = float(closed_st.get("realizedProfit") or 0.0)
+                action_label = "清仓退役(卖)"
+                pnl_text = f"{closed_rpnl:+.2f}"
+                note = "BNB 清仓并转入 SOL 账本"
+            else:
+                action_label = "现货买入" if side == "BUY" else "现货卖出"
+                inc = float(prop.get("increment") or 0.0)
+                pnl_text = f"目标+{inc:.0f}U" if inc > 0 else ("加仓" if side == "BUY" else "减仓")
+                note = f"目标 {prop.get('oldTarget', '—')} → {prop.get('newTarget', '—')}U"
+            trade_events.append(
+                {
+                    "id": int(r["id"]),
+                    "ts_sec": ts_sec,
+                    "time_bj": _fmt_sqlite_utc_bj(created_at),
+                    "coin": coin,
+                    "symbol": f"{coin}USDT",
+                    "kind": kind,
+                    "action": action_label,
+                    "quantity": exec_qty,
+                    "price": avg_px,
+                    "notional_usd": quote_qty,
+                    "pnl_text": pnl_text,
+                    "note": note,
+                }
+            )
+        elif kind == "absorb_retired_loss":
+            delta_rpnl = float(payload.get("transferredRealizedProfit") or 0.0)
+            src_coin = str(payload.get("sourceCoin") or "BNB")
+            trade_events.append(
+                {
+                    "id": int(r["id"]),
+                    "ts_sec": ts_sec,
+                    "time_bj": _fmt_sqlite_utc_bj(created_at),
+                    "coin": coin,
+                    "symbol": f"{coin}USDT",
+                    "kind": kind,
+                    "action": f"并账吸收({src_coin})",
+                    "quantity": 0.0,
+                    "price": 0.0,
+                    "notional_usd": 0.0,
+                    "pnl_text": f"{delta_rpnl:+.2f}",
+                    "note": f"承接 {src_coin} 最终净损益 {delta_rpnl:+.2f}U",
+                }
+            )
+        elif kind == "rejected":
+            prop = payload.get("proposal") or {}
+            resp = payload.get("response") or {}
+            trade_events.append(
+                {
+                    "id": int(r["id"]),
+                    "ts_sec": ts_sec,
+                    "time_bj": _fmt_sqlite_utc_bj(created_at),
+                    "coin": coin,
+                    "symbol": f"{coin}USDT",
+                    "kind": kind,
+                    "action": f"拒单({prop.get('side', '')})",
+                    "quantity": 0.0,
+                    "price": float(prop.get("price") or 0.0),
+                    "notional_usd": float(prop.get("amount") or 0.0),
+                    "pnl_text": "未成交",
+                    "note": f"code={resp.get('code')} {resp.get('msg', '')}",
+                }
+            )
+
+    tot_realized = sum(p["realized_pnl_usd"] for p in positions)
+    tot_unreal = sum(p["unrealized_pnl_usd"] for p in positions)
+    tot_pnl = sum(p["total_pnl_usd"] for p in positions)
+    tot_equity = sum(p["market_value"] + p["cash"] for p in positions)
+    tot_capital = sum(p["total_contributed"] for p in positions)
+    tot_cash = sum(p["cash"] for p in positions)
+    tot_mv = sum(p["market_value"] for p in positions)
+    tot_fee = sum(p["fees"] for p in positions)
+    ret_pct = (tot_pnl / tot_capital * 100.0) if tot_capital > 0 else 0.0
+
+    return {
+        "db_path": db_path,
+        "mtime_ms": int(db_path.stat().st_mtime * 1000),
+        "account": positions[0]["account"],
+        "positions": positions,
+        "open_count": sum(1 for p in positions if p["quantity"] > 0),
+        "closed_count": exec_count,
+        "wins": 0,
+        "win_rate": 0.0,
+        "pf": 0.0,
+        "realized_pnl_usd": tot_realized,
+        "est_unreal_pnl_usd": tot_unreal,
+        "total_pnl_usd": tot_pnl,
+        "total_equity_usd": tot_equity,
+        "total_capital_usd": tot_capital,
+        "total_cash_usd": tot_cash,
+        "total_market_value_usd": tot_mv,
+        "return_pct": ret_pct,
+        "total_fee_usd": tot_fee,
+        "max_dd_usd": min(0.0, tot_pnl),
+        "pending_orders": pending_orders,
+        "trade_events": trade_events,
+    }
+
+
 def _render_live_overview_body(
     cfg,
     eth_db: Path,
@@ -2242,36 +2505,46 @@ def _render_live_overview_body(
     funding_db: Path,
     cs_mom_db: Path,
     donchian_db: Path,
+    spot_vhb_db: Path = SPOT_VHB_MIRROR_DB,
 ) -> None:
-    """实盘分策略收益与开仓记录总览（一眼对比全部 5 条实盘策略各自收益与开平仓记录，含子账户）。"""
+    """实盘分策略收益与开仓记录总览（一眼对比全部 6 条实盘策略各自收益与开平仓记录，含合约主/子账户与现货账户）。"""
     eth_sum = load_eth_pulse_live_summary(eth_db if eth_db.is_file() else ETH_PULSE_LOCAL_DB)
     h3b_sum = load_h3b_mr_live_summary(h3b_db if h3b_db.is_file() else H3B_MR_LOCAL_DB)
     fs_sum = load_funding_snipe_live_summary(funding_db, cfg)
     csm_sum = load_cs_mom_live_summary(cs_mom_db if cs_mom_db.is_file() else CS_MOM_LIVE_LOCAL_DB)
     dc_sum = load_donchian_live_summary(donchian_db if donchian_db.is_file() else DONCHIAN_LOCAL_DB)
+    sv_sum = load_spot_vhb_live_summary(
+        spot_vhb_db if spot_vhb_db.is_file() else SPOT_VHB_LOCAL_DB,
+        fetch_live=True,
+    )
 
-    if not any((eth_sum, h3b_sum, fs_sum, csm_sum, dc_sum)):
+    if not any((eth_sum, h3b_sum, fs_sum, csm_sum, dc_sum, sv_sum)):
         st.info("尚未拉取任何新加坡实盘镜像，请点击右上角「🔄 同步新加坡数据」。")
         return
 
-    strategies = [
+    futures_strategies = [
         ("📊 8h截面动量 (Rank15-45)", csm_sum),
         ("🔄 H3b 4h均值回归", h3b_sum),
         ("📉 1h破位纯空 (子账户)", dc_sum),
         ("⚡ ETH 1m脉冲 (COMBO_B2)", eth_sum),
         ("📡 极端资费反空", fs_sum),
     ]
+    strategies = futures_strategies + [
+        ("🪙 现货价值维持 (现货·honey)", sv_sum),
+    ]
 
-    total_realized = sum(s["realized_pnl_usd"] for _, s in strategies if s)
-    total_closed = sum(s["closed_count"] for _, s in strategies if s)
-    total_wins = sum(s["wins"] for _, s in strategies if s)
+    futures_realized = sum(s["realized_pnl_usd"] for _, s in futures_strategies if s)
+    spot_realized = sv_sum["realized_pnl_usd"] if sv_sum else 0.0
+    total_realized = futures_realized + spot_realized
+    futures_closed = sum(s["closed_count"] for _, s in futures_strategies if s)
+    futures_wins = sum(s["wins"] for _, s in futures_strategies if s)
     total_open = sum(s["open_count"] for _, s in strategies if s)
-    total_wr = (total_wins / total_closed * 100.0) if total_closed > 0 else 0.0
+    futures_wr = (futures_wins / futures_closed * 100.0) if futures_closed > 0 else 0.0
     wallet_eq = fs_sum["wallet_equity_usd"] if fs_sum else None
     sub_eq = dc_sum["sub_equity_usd"] if dc_sum else None
     if wallet_eq is not None and sub_eq is not None:
         total_wallet_eq: float | None = wallet_eq + sub_eq
-        wallet_delta = f"主账户 {wallet_eq:.2f} U + 子账户 {sub_eq:.2f} U"
+        wallet_delta = f"主 {wallet_eq:.1f}U + 子 {sub_eq:.1f}U"
     elif wallet_eq is not None:
         total_wallet_eq = wallet_eq
         wallet_delta = "仅主账户（子账户未同步）"
@@ -2280,7 +2553,9 @@ def _render_live_overview_body(
         wallet_delta = "仅子账户（主账户未同步）"
     else:
         total_wallet_eq = None
-        wallet_delta = "暂无账户余额快照"
+        wallet_delta = "暂无合约余额快照"
+    if sv_sum:
+        wallet_delta += f" · 现货权益 {sv_sum['total_equity_usd']:.1f}U"
 
     eth_lev = max(1, int(getattr(_eth_pulse_cfg_mod, "LEVERAGE", 10)))
     h3b_lev = max(1, int(load_h3b_mr_config().leverage))
@@ -2320,6 +2595,10 @@ def _render_live_overview_body(
             if dc_m <= 0:
                 dc_m = float(p["notional_usd"]) / max(1, int(p.get("leverage") or dc_def_lev))
             sub_margin_used += dc_m
+    if sv_sum:
+        for p in sv_sum["positions"]:
+            if p["quantity"] > 0:
+                open_symbols.append(f"{p['coin']}(现货)")
 
     total_margin_used = main_margin_used + sub_margin_used
     margin_ratio_pct = (
@@ -2328,36 +2607,47 @@ def _render_live_overview_body(
         else None
     )
     margin_delta = (
-        f"占总本金 {margin_ratio_pct:.1f}% · 主 {main_margin_used:.1f}U + 子 {sub_margin_used:.1f}U"
+        f"占合约本金 {margin_ratio_pct:.1f}% · 主 {main_margin_used:.1f}U + 子 {sub_margin_used:.1f}U"
         if margin_ratio_pct is not None
         else f"主 {main_margin_used:.1f}U + 子 {sub_margin_used:.1f}U"
     )
 
+    realized_delta = (
+        f"合约 {futures_realized:+.2f}U (胜率 {futures_wr:.1f}%) · 现货 {spot_realized:+.2f}U"
+        if sv_sum
+        else (f"共平仓 {futures_closed} 笔 · 综合胜率 {futures_wr:.1f}%" if futures_closed else "等待首笔实盘平仓")
+    )
+    combined_wallet_eq = (
+        (total_wallet_eq or 0.0) + (sv_sum["total_equity_usd"] if sv_sum else 0.0)
+        if (total_wallet_eq is not None or sv_sum is not None)
+        else None
+    )
+
     c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric(
-        "实盘合计已实现净利（5策略）",
+        "实盘合计已实现净利（6策略）",
         f"{total_realized:+.2f} U",
-        f"共平仓 {total_closed} 笔 · 综合胜率 {total_wr:.1f}%" if total_closed else "等待首笔实盘平仓",
+        realized_delta,
     )
     c2.metric(
         "实盘当前总持仓",
         f"{total_open} 笔",
-        (", ".join(open_symbols[:5]) + (f" 等{len(open_symbols)}币" if len(open_symbols) > 5 else "")) if open_symbols else "当前全策略空仓",
+        (", ".join(open_symbols[:5]) + (f" 等{len(open_symbols)}项" if len(open_symbols) > 5 else "")) if open_symbols else "当前全策略空仓",
     )
     c3.metric(
-        "当前实际保证金占用",
+        "合约实际保证金占用",
         f"{total_margin_used:.2f} U",
         margin_delta,
     )
     c4.metric(
-        "合约钱包总余额（主+子）",
-        f"{total_wallet_eq:.2f} U" if total_wallet_eq is not None else "—",
+        "全账户总权益（合约+现货）",
+        f"{combined_wallet_eq:.2f} U" if combined_wallet_eq is not None else "—",
         wallet_delta,
     )
     c5.metric(
         "实盘策略在线快照",
-        f"{sum(1 for _, s in strategies if s)} / 5",
-        "主账户 4 策略 + 子账户 1 策略",
+        f"{sum(1 for _, s in strategies if s)} / 6",
+        "合约 5 (主4+子1) + 现货 1",
     )
 
     st.subheader("📊 各实盘策略独立收益对比")
@@ -2398,18 +2688,22 @@ def _render_live_overview_body(
         elif label.startswith("📉"):
             pos_desc = ", ".join(p["symbol"] for p in s["open_positions"]) if s["open_positions"] else "空仓"
             unreal_str = f"{s['est_unreal_pnl_usd']:+.2f}" if s["open_count"] else "0.00"
+        elif label.startswith("🪙"):
+            pos_desc = ", ".join(p["coin"] for p in s["positions"] if p["quantity"] > 0) or "空仓"
+            unreal_str = f"{s['est_unreal_pnl_usd']:+.2f}" if s["open_count"] else "0.00"
         else:
             pos_desc = ", ".join(t["symbol"] for t in s["open_trades"]) if s["open_trades"] else "空仓"
             unreal_str = "见详情" if s["open_count"] else "0.00"
 
+        is_spot_vhb = label.startswith("🪙")
         comp_rows.append(
             {
                 "实盘策略": label,
                 "快照状态": f"同步于 {fmt_ts(s['mtime_ms'], with_sec=False)}",
-                "当前持仓": f"{s['open_count']} 笔 ({pos_desc})",
+                "当前持仓": f"{s['open_count']} 币 ({pos_desc})" if is_spot_vhb else f"{s['open_count']} 笔 ({pos_desc})",
                 "已平仓笔数": s["closed_count"],
-                "胜率": f"{s['win_rate']*100:.1f}%" if s["closed_count"] else "—",
-                "PF": f"{s['pf']:.2f}" if s["closed_count"] else "—",
+                "胜率": f"{s['return_pct']:+.1f}%" if is_spot_vhb else (f"{s['win_rate']*100:.1f}%" if s["closed_count"] else "—"),
+                "PF": "现货" if is_spot_vhb else (f"{s['pf']:.2f}" if s["closed_count"] else "—"),
                 "已实现净利(U)": round(s["realized_pnl_usd"], 2),
                 "参考浮盈(U)": unreal_str,
                 "最大回撤(U)": round(s["max_dd_usd"], 2),
@@ -2542,10 +2836,29 @@ def _render_live_overview_body(
                     "开仓时间": _fmt_iso_bj(str(p.get("opened_at") or "")),
                 }
             )
+    if sv_sum:
+        for p in sv_sum["positions"]:
+            if p["quantity"] <= 0:
+                continue
+            all_open_rows.append(
+                {
+                    "实盘策略": "🪙 现货价值维持",
+                    "币种": p["symbol"],
+                    "方向": "🟢 现货",
+                    "数量": f"{p['quantity']:.6g}",
+                    "名义(U)": round(p["market_value"], 1),
+                    "保证金(U)": round(p["market_value"], 1),
+                    "开仓价": f"{p['avg_cost']:.6g}",
+                    "参考价": f"{p['ref_price']:.6g}",
+                    "参考浮盈(U)": f"{p['unrealized_pnl_usd']:+.2f}",
+                    "止损 / 止盈": f"目标 {p['target']:.0f}U · 账面现金 {p['cash']:.1f}U",
+                    "开仓时间": fmt_ts(p["last_signal_ms"], with_sec=False) if p["last_signal_ms"] else "—",
+                }
+            )
     if all_open_rows:
         st.dataframe(all_open_rows, use_container_width=True, hide_index=True)
     else:
-        st.caption("当前 5 条实盘策略均为空仓等待信号。")
+        st.caption("当前 6 条实盘策略均为空仓等待信号。")
 
     # 全实盘最新开平仓记录汇总
     st.subheader("🧾 全实盘最新开平仓记录（按时间倒序，可切上方单策略看完整明细）")
@@ -2706,12 +3019,139 @@ def _render_live_overview_body(
                     },
                 )
             )
+    if sv_sum:
+        for ev in sv_sum["trade_events"][:30]:
+            feed_rows.append(
+                (
+                    ev["ts_sec"],
+                    {
+                        "时间": ev["time_bj"],
+                        "实盘策略": "🪙 现货价值维持",
+                        "币种": ev["symbol"],
+                        "动作": ev["action"],
+                        "数量": f"{ev['quantity']:.6g}" if ev["quantity"] > 0 else "—",
+                        "成交价": f"{ev['price']:.6g}" if ev["price"] > 0 else "—",
+                        "名义(U)": round(ev["notional_usd"], 1),
+                        "净盈亏(U)": ev["pnl_text"],
+                        "原因 / 备注": ev["note"],
+                    },
+                )
+            )
 
     feed_rows.sort(key=lambda item: item[0], reverse=True)
     if feed_rows:
         st.dataframe([r for _, r in feed_rows[:60]], use_container_width=True, hide_index=True)
     else:
         st.caption("暂无实盘开平仓记录。")
+
+
+def _render_spot_vhb_live_body(mirror_db: Path, local_db: Path) -> None:
+    """🪙 现货 1D 水位分档价值维持（ETH/SOL · honey 独立现货账户）专属收益与账本视图。"""
+    db_path = mirror_db if mirror_db.is_file() else local_db
+    source_tag = "🇸🇬 新加坡镜像" if db_path == mirror_db else "💻 本地实盘库"
+    data = load_spot_vhb_live_summary(db_path, fetch_live=True)
+    if data is None:
+        st.info(
+            "尚未检测到「现货价值维持·实盘」镜像库，请点击右上角「🔄 同步新加坡数据」拉取最新只读快照。"
+        )
+        return
+
+    sv_cfg = load_spot_vhb_config()
+    st.caption(
+        f"数据来源：{source_tag}（同步于 {fmt_ts(data['mtime_ms'])}） · 现货账户：`{data['account']}` · "
+        f"每日触发：`{sv_cfg.schedule_time} (北京时间)` · 标的：`ETH / SOL`（原 BNB 已清仓并将亏损并入 SOL）"
+    )
+
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric(
+        "现货总权益（持仓+账面现金）",
+        f"{data['total_equity_usd']:.2f} U",
+        f"持仓市值 {data['total_market_value_usd']:.2f} U + 账面现金 {data['total_cash_usd']:.2f} U",
+    )
+    c2.metric(
+        "累计投入本金",
+        f"{data['total_capital_usd']:.2f} U",
+        f"累计手续费 {data['total_fee_usd']:.2f} U",
+    )
+    c3.metric(
+        "资产总盈亏 / 收益率",
+        f"{data['total_pnl_usd']:+.2f} U",
+        f"{data['return_pct']:+.2f}%",
+    )
+    c4.metric(
+        "累计已兑现损益",
+        f"{data['realized_pnl_usd']:+.2f} U",
+        f"当前浮盈 {data['est_unreal_pnl_usd']:+.2f} U",
+    )
+    c5.metric(
+        "累计成交 / 待核对",
+        f"{data['closed_count']} 笔",
+        f"待核对 {len(data['pending_orders'])} 笔",
+    )
+
+    if data["pending_orders"]:
+        st.warning(f"存在 {len(data['pending_orders'])} 笔待核对订单，下一轮执行将优先查询原订单结果，不会重复下单。")
+
+    st.subheader("🪙 分币种持仓与收益明细")
+    pos_table = []
+    for p in data["positions"]:
+        cyc = p["cycle"]
+        cyc_str = (
+            f"第{cyc.get('id')}轮·档位{int(cyc.get('nextStage', 0)) + 1}/5 (水位 {float(cyc.get('waterline', 0)):.2f})"
+            if isinstance(cyc, dict)
+            else "未触发低位分档"
+        )
+        pos_table.append(
+            {
+                "币种": p["coin"],
+                "永久目标(U)": round(p["target"], 2),
+                "持仓数量": f"{p['quantity']:.6f}",
+                "成本均价(U)": round(p["avg_cost"], 2),
+                "参考现价(U)": round(p["ref_price"], 2),
+                "持仓市值(U)": round(p["market_value"], 2),
+                "账面现金(U)": round(p["cash"], 2),
+                "累计本金(U)": round(p["total_contributed"], 2),
+                "已兑现(U)": round(p["realized_pnl_usd"], 2),
+                "当前浮盈(U)": round(p["unrealized_pnl_usd"], 2),
+                "总盈亏(U)": round(p["total_pnl_usd"], 2),
+                "收益率": f"{p['return_pct']:+.2f}%",
+                "水位周期": cyc_str,
+            }
+        )
+    st.dataframe(pos_table, use_container_width=True, hide_index=True)
+
+    col_l, col_r = st.columns([2.2, 1.0])
+    with col_l:
+        st.subheader("🧾 成交与账本变动流水")
+        if data["trade_events"]:
+            ev_table = [
+                {
+                    "时间": ev["time_bj"],
+                    "币种": ev["coin"],
+                    "动作": ev["action"],
+                    "数量": f"{ev['quantity']:.6g}" if ev["quantity"] > 0 else "—",
+                    "成交价(U)": f"{ev['price']:.4g}" if ev["price"] > 0 else "—",
+                    "成交额(U)": round(ev["notional_usd"], 2) if ev["notional_usd"] > 0 else "—",
+                    "损益 / 变动": ev["pnl_text"],
+                    "备注": ev["note"],
+                }
+                for ev in data["trade_events"][:50]
+            ]
+            st.dataframe(ev_table, use_container_width=True, hide_index=True)
+        else:
+            st.caption("暂无成交或并账记录。")
+    with col_r:
+        st.subheader("⚙️ 现货价值维持规则")
+        st.markdown(
+            f"""
+            - **独立现货账户**：`{data['account']}`，与主合约账户 API 物理隔离
+            - **每日定时评估**：北京时间 `{sv_cfg.schedule_time}`（UTC 00:03，日线收盘后 3 分钟）
+            - **水位线**：近 `365` 根连续已收盘日 K 收盘价中位数
+            - **低位分档加目标**：跌破水位线 `95%` 且已兑现利润为正时，分 5 档（`95%/85%/75%/65%/55%`）将 `50%` 利润再投入并永久提高目标
+            - **不对称卖出**：超目标且出现卖出反转（前阳后阴）时按涨幅阶梯降低卖出比例
+            - **现金核对保护**：现货 `USDT` 低于策略现金账面时暂停交易并提醒核对
+            """
+        )
 
 
 def _render_eth_pulse_live_body(mirror_db: Path, local_db: Path) -> None:
@@ -3052,7 +3492,7 @@ def main() -> None:
         st.write("")
         mode_choice = st.radio(
             "监控模式",
-            ["🔴 实盘监控 (5策略)", "🧪 模拟盘监控 (3策略)"],
+            ["🔴 实盘监控 (6策略)", "🧪 模拟盘监控 (3策略)"],
             horizontal=True,
             label_visibility="collapsed",
             key="dashboard_mode_choice",
@@ -3062,7 +3502,7 @@ def main() -> None:
     with col_btn:
         st.write("")
         if st.button("🔄 同步新加坡数据", use_container_width=True, type="primary"):
-            with st.spinner("正在一次同步新加坡全部 8 个策略快照（5实盘 + 3模拟）..."):
+            with st.spinner("正在一次同步新加坡全部 9 个策略快照（6实盘 + 3模拟）..."):
                 try:
                     sync_all_vps_snapshots(
                         VPS_MIRROR_DB,
@@ -3073,6 +3513,7 @@ def main() -> None:
                         ETH_PULSE_MIRROR_DB,
                         H3B_MR_MIRROR_DB,
                         CS_MOM_LIVE_MIRROR_DB,
+                        SPOT_VHB_MIRROR_DB,
                     )
                     st.rerun()
                 except Exception as exc:
@@ -3081,7 +3522,15 @@ def main() -> None:
     if is_live_mode:
         live_choice = st.radio(
             "实盘策略",
-            ["📋 实盘分策略总览", "📊 8h截面动量", "🔄 H3b 4h均值回归", "📉 1h破位纯空", "⚡ ETH 1m脉冲", "📡 极端资费反空"],
+            [
+                "📋 实盘分策略总览",
+                "📊 8h截面动量",
+                "🔄 H3b 4h均值回归",
+                "📉 1h破位纯空",
+                "⚡ ETH 1m脉冲",
+                "📡 极端资费反空",
+                "🪙 现货价值维持",
+            ],
             horizontal=True,
             label_visibility="collapsed",
             key="dashboard_live_strategy",
@@ -3097,6 +3546,8 @@ def main() -> None:
                 st.title("🔴 实盘 · 1h 破位纯空")
             elif live_choice.startswith("⚡"):
                 st.title("🔴 实盘 · ETH 1m 脉冲")
+            elif live_choice.startswith("🪙"):
+                st.title("🔴 实盘 · 现货价值维持")
             else:
                 st.title("🔴 实盘 · 极端资费反空")
 
@@ -3108,6 +3559,7 @@ def main() -> None:
                 VPS_MIRROR_DB,
                 CS_MOM_LIVE_MIRROR_DB,
                 DONCHIAN_MIRROR_DB,
+                SPOT_VHB_MIRROR_DB,
             )
         elif live_choice.startswith("📊"):
             _render_cs_mom_body(CS_MOM_LIVE_MIRROR_DB, is_live_view=True, local_db=CS_MOM_LIVE_LOCAL_DB)
@@ -3117,6 +3569,8 @@ def main() -> None:
             _render_donchian_short_body(DONCHIAN_MIRROR_DB, DONCHIAN_LOCAL_DB)
         elif live_choice.startswith("⚡"):
             _render_eth_pulse_live_body(ETH_PULSE_MIRROR_DB, ETH_PULSE_LOCAL_DB)
+        elif live_choice.startswith("🪙"):
+            _render_spot_vhb_live_body(SPOT_VHB_MIRROR_DB, SPOT_VHB_LOCAL_DB)
         else:
             _render_live_body(cfg, VPS_MIRROR_DB)
     else:

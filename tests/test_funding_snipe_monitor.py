@@ -562,3 +562,44 @@ def test_load_h3b_mr_live_summary_legacy_db_without_kv_state(tmp_path: Path) -> 
     assert h3["active_pool"] is None
     assert h3["open_count"] == 0
     assert h3["closed_count"] == 0
+
+
+def test_load_spot_vhb_live_summary(tmp_path: Path) -> None:
+    """验证监控面板能正确汇总 spot_vhb_live 持仓、收益与清仓并账流水。"""
+    import json
+    from funding_snipe_monitor.dashboard import load_spot_vhb_live_summary
+    from spot_vhb_live.storage import StateStore
+    from spot_vhb_live.strategy import initialize
+
+    db = tmp_path / "spot_vhb.sqlite3"
+    store = StateStore(db)
+    eth_st = initialize("1.0", "2000", "1500", 1_790_000_000_000)
+    eth_st["cash"] = "150"
+    eth_st["realizedProfit"] = "-50"
+    eth_st["totalContributed"] = "2200"
+    store.save("honey", "ETH", eth_st, "opening_mark")
+
+    sol_st = initialize("20", "100", "1500", 1_790_000_000_000)
+    sol_st["cash"] = "90"
+    sol_st["realizedProfit"] = "-300"
+    sol_st["totalContributed"] = "2390"
+    store.save("honey", "SOL", sol_st)
+    with store.connect() as conn:
+        conn.execute(
+            "INSERT INTO executions(account, coin, order_id) VALUES('honey', 'BNB', '999')"
+        )
+        conn.execute(
+            "INSERT INTO events(account, coin, kind, payload) VALUES('honey', 'SOL', 'absorb_retired_loss', ?)",
+            (json.dumps({"sourceCoin": "BNB", "transferredRealizedProfit": "-243.58"}),),
+        )
+
+    sv = load_spot_vhb_live_summary(db, live_prices={"ETHUSDT": 1600.0, "SOLUSDT": 60.0})
+    assert sv is not None
+    assert sv["account"] == "honey"
+    assert sv["open_count"] == 2
+    assert sv["closed_count"] == 1
+    assert abs(sv["realized_pnl_usd"] - (-350.0)) < 1e-6
+    assert abs(sv["est_unreal_pnl_usd"] - (-1200.0)) < 1e-6
+    assert abs(sv["total_pnl_usd"] - (-1550.0)) < 1e-6
+    assert abs(sv["total_cash_usd"] - 240.0) < 1e-6
+    assert any(ev["kind"] == "absorb_retired_loss" for ev in sv["trade_events"])
