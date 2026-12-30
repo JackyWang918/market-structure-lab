@@ -257,3 +257,77 @@ def test_dynamic_pool_refresh_cache_and_fallback(tmp_path: Path) -> None:
     client.should_fail = True
     assert engine2.resolve_active_symbols(force_refresh=True) == ("BTCUSDT", "SOLUSDT", "SUIUSDT")
     assert client.fetch_calls == 2
+
+
+def test_live_open_reapplies_symbol_settings_and_enforces_min_avail_usdt(tmp_path: Path) -> None:
+    prices = [100.0 + i * 0.5 for i in range(80)] + [140.0] * 19 + [135.0]
+    bars = _make_bars(prices, spread=0.012)
+
+    class _LiveFakeClient(_FakeClient):
+        def __init__(self, avail_usdt: float) -> None:
+            super().__init__({"SOLUSDT": bars}, {"SOLUSDT": 135.0})
+            self.avail_usdt = avail_usdt
+            self.settings_calls: list[tuple[str, str, int]] = []
+            self.market_orders: list[dict] = []
+
+        def get_exchange_position(self, symbol: str):
+            return None
+
+        def get_available_balance(self, asset: str = "USDT") -> float:
+            return self.avail_usdt
+
+        def ensure_symbol_settings(self, symbol: str, margin_type: str, leverage: int) -> None:
+            self.settings_calls.append((symbol, margin_type, leverage))
+
+        def place_market_order(self, **kwargs) -> dict:
+            self.market_orders.append(kwargs)
+            return {"order_id": "m1", "avg_price": 135.0, "executed_qty": kwargs["quantity"]}
+
+        def place_tp_limit_order(self, **kwargs) -> dict:
+            return {"order_id": "tp1", "tp_price": kwargs["tp_price"]}
+
+        def place_sl_stop_market(self, **kwargs) -> dict:
+            return {"order_id": "sl1", "stop_price": kwargs["stop_price"]}
+
+    storage = Storage(tmp_path / "test_h3b_live_guard.sqlite3")
+    cfg = RuntimeConfig(
+        mode="LIVE",
+        symbols=("SOLUSDT",),
+        risk_usd=15.0,
+        max_notional_usd=600.0,
+        max_slots=6,
+        leverage=10,
+        margin_type="CROSSED",
+        min_avail_usdt=120.0,
+    )
+
+    # Case 1: Available balance too low after margin deduction -> skipped before touching symbol settings or placing orders
+    low_client = _LiveFakeClient(avail_usdt=150.0)
+    engine = H3bEngine(cfg, storage=storage, client=low_client)
+    action, note = engine._open_position(
+        "SOLUSDT", "LONG", Decimal("4.44"), 135.0, 599.4, 0.025, 131.6, 140.0, "sig"
+    )
+    assert action == "SKIP_LOW_AVAIL"
+    assert "安全垫" in note
+    assert low_client.settings_calls == []
+    assert low_client.market_orders == []
+
+    # Case 2: Sufficient balance -> opens and calls ensure_symbol_settings EVERY time (no stale in-memory cache)
+    ok_client = _LiveFakeClient(avail_usdt=300.0)
+    engine2 = H3bEngine(cfg, storage=storage, client=ok_client)
+    action1, _ = engine2._open_position(
+        "SOLUSDT", "LONG", Decimal("2.0"), 135.0, 270.0, 0.025, 131.6, 140.0, "sig1"
+    )
+    assert action1 == "LIVE_OPEN_LONG"
+    assert ok_client.settings_calls == [("SOLUSDT", "CROSSED", 10)]
+
+    # Simulate position closed later (e.g. funding_snipe switched SOLUSDT to ISOLATED 5x in between)
+    pos = storage.get_open_position("SOLUSDT")
+    assert pos is not None
+    storage.close_position_record(pos, 140.0, 9.0, "tp", int(time.time() * 1000))
+
+    action2, _ = engine2._open_position(
+        "SOLUSDT", "LONG", Decimal("2.0"), 135.0, 270.0, 0.025, 131.6, 140.0, "sig2"
+    )
+    assert action2 == "LIVE_OPEN_LONG"
+    assert ok_client.settings_calls == [("SOLUSDT", "CROSSED", 10), ("SOLUSDT", "CROSSED", 10)]

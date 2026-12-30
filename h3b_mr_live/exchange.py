@@ -207,9 +207,18 @@ class BinanceFuturesClient:
         try:
             self._signed("/fapi/v1/marginType", method="POST", symbol=symbol, marginType=margin_type)
         except ExchangeApiError as exc:
-            if exc.code != -4046:  # No need to change margin type
+            # -4046: 已是目标模式; -4048/-4067: 存在持仓或挂单时无法切换
+            if exc.code not in (-4046, -4048, -4067):
                 raise
         self._signed("/fapi/v1/leverage", method="POST", symbol=symbol, leverage=str(leverage))
+
+    def get_available_balance(self, asset: str = "USDT") -> float:
+        """读取期货账户指定资产的可用余额（USDT）。"""
+        rows = self._signed("/fapi/v2/balance")
+        for r in rows:
+            if r.get("asset") == asset:
+                return float(r.get("availableBalance", 0.0))
+        return 0.0
 
     def get_exchange_position(self, symbol: str) -> dict | None:
         """读取该币种当前非零持仓，返回 {'side': 'LONG'|'SHORT', 'qty': Decimal, 'entry_price': float} 或 None。"""

@@ -39,7 +39,6 @@ class H3bEngine:
         self.cfg = cfg
         self.storage = storage or Storage()
         self.client = client or BinanceFuturesClient(cfg.binance_api_key, cfg.binance_api_secret)
-        self._settings_initialized: set[str] = set()
         self._active_symbols: tuple[str, ...] = cfg.symbols
         self._pool_refreshed_at_ms: int = 0
 
@@ -283,16 +282,27 @@ class H3bEngine:
             self.storage.save_open_position(pos)
             return f"DRY_OPEN_{side}", f"{signal_note} | 模拟开仓 qty={qty} 名义={notional:.1f}U TP={tp_price:.4g} SL={sl_price:.4g}"
 
-        # LIVE 模式安全检查：若交易所已有非本策略持仓，绝不撞单
+        # LIVE 模式安全检查 1：若交易所已有非本策略持仓，绝不撞单
         ex_pos = self.client.get_exchange_position(symbol)
         if ex_pos is not None:
             msg = f"交易所 {symbol} 已存在外部持仓({ex_pos['side']} {ex_pos['qty']})，为防冲突已跳过"
             send_wecom(self.cfg.wecom_webhook_url, f"{symbol} 跳过开仓（外部持仓冲突）", [msg])
             return "SKIP_EXTERNAL_POS", msg
 
-        if symbol not in self._settings_initialized:
-            self.client.ensure_symbol_settings(symbol, self.cfg.margin_type, self.cfg.leverage)
-            self._settings_initialized.add(symbol)
+        # LIVE 模式安全检查 2：可用余额安全垫（防止吃穿主账户公共保证金池）
+        if self.cfg.min_avail_usdt > 0:
+            avail_usdt = self.client.get_available_balance("USDT")
+            est_margin = notional / max(1, self.cfg.leverage)
+            if avail_usdt - est_margin < self.cfg.min_avail_usdt:
+                msg = (
+                    f"可用余额 {avail_usdt:.2f}U 扣预计保证金 {est_margin:.1f}U 后"
+                    f"低于安全垫 {self.cfg.min_avail_usdt:.0f}U，已跳过 {symbol} {side}"
+                )
+                send_wecom(self.cfg.wecom_webhook_url, f"{symbol} 跳过开仓（可用余额不足）", [msg])
+                return "SKIP_LOW_AVAIL", msg
+
+        # 每次实盘开仓前重新确保保证金模式与杠杆（防止空仓期间被其他策略如 funding_snipe 改为逐仓 5x）
+        self.client.ensure_symbol_settings(symbol, self.cfg.margin_type, self.cfg.leverage)
 
         order_side = "BUY" if side == "LONG" else "SELL"
         ts_sec = now_ms // 1000
@@ -342,14 +352,15 @@ class H3bEngine:
         )
         self._log(
             f"启动 H3b 守护进程 | {pool_mode} 标的={','.join(active_symbols)} | "
-            f"R={self.cfg.risk_usd}U 上限={self.cfg.max_notional_usd}U max_slots={self.cfg.max_slots} ({side_desc}) {self.cfg.leverage}x"
+            f"R={self.cfg.risk_usd}U 上限={self.cfg.max_notional_usd}U max_slots={self.cfg.max_slots} ({side_desc}) "
+            f"{self.cfg.margin_type} {self.cfg.leverage}x 留底={self.cfg.min_avail_usdt:.0f}U"
         )
         send_wecom(
             self.cfg.wecom_webhook_url,
             f"服务已启动（{self.cfg.mode}）",
             [
                 f"标的池（{pool_mode}）：{', '.join(active_symbols)}",
-                f"仓位：R={self.cfg.risk_usd}U | 名义上限={self.cfg.max_notional_usd}U | 总槽位 {self.cfg.max_slots}（{side_desc}）| {self.cfg.leverage}x",
+                f"仓位：R={self.cfg.risk_usd}U | 名义上限={self.cfg.max_notional_usd}U | 总槽位 {self.cfg.max_slots}（{side_desc}）| {self.cfg.margin_type} {self.cfg.leverage}x | 留底 {self.cfg.min_avail_usdt:.0f}U",
             ],
         )
         # 启动时先评估一次最新已收盘 4h K 线

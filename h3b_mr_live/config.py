@@ -64,6 +64,7 @@ DEFAULT_DYNAMIC_TOP_N = 12            # 滚动 30d 成交额动态 Top 12（设�
 DEFAULT_MIN_DAILY_VOL_USD = 100_000_000.0  # 30d 日均成交额底线 >= 1 亿 U
 DEFAULT_MIN_LISTING_DAYS = 30         # 至少上市满 30 天
 DEFAULT_POOL_REFRESH_HOURS = 24       # 每 24 小时刷新一次动态币池
+DEFAULT_MIN_AVAIL_USDT = 120.0        # 实盘可用保证金安全垫下限（防吃穿主账户公共余额池）
 
 # 调度与网络参数
 CLOSE_DELAY = timedelta(seconds=25)   # 4h 收盘后延迟 25s（与 eth_pulse_live 的 +12s 错峰并避开整点瞬时拥堵）
@@ -89,6 +90,7 @@ class RuntimeConfig:
     exclude_symbols: tuple[str, ...] = DEFAULT_EXCLUDE_SYMBOLS
     leverage: int = LEVERAGE
     margin_type: str = MARGIN_TYPE
+    min_avail_usdt: float = DEFAULT_MIN_AVAIL_USDT
     binance_api_key: str = ""
     binance_api_secret: str = ""
     wecom_webhook_url: str = ""
@@ -142,6 +144,14 @@ def load_config(mode_override: str | None = None, env_path: Path = ENV_PATH) -> 
         except ValueError:
             return default
 
+    def get_nonneg_float(name: str, default: float) -> float:
+        raw = get(name, "")
+        try:
+            v = float(raw)
+            return v if v >= 0 else default
+        except ValueError:
+            return default
+
     raw_excl = get("H3B_EXCLUDE_SYMBOLS", "")
     if raw_excl:
         extra = tuple(s.strip().upper() for s in raw_excl.split(",") if s.strip())
@@ -166,6 +176,7 @@ def load_config(mode_override: str | None = None, env_path: Path = ENV_PATH) -> 
         exclude_symbols=exclude_symbols,
         leverage=get_int("H3B_LEVERAGE", LEVERAGE),
         margin_type=get("H3B_MARGIN_TYPE", MARGIN_TYPE).upper() or MARGIN_TYPE,
+        min_avail_usdt=get_nonneg_float("H3B_MIN_AVAIL_USDT", DEFAULT_MIN_AVAIL_USDT),
         binance_api_key=get("BINANCE_API_KEY"),
         binance_api_secret=get("BINANCE_API_SECRET"),
         wecom_webhook_url=get("WECOM_WEBHOOK_URL"),
