@@ -1,0 +1,16 @@
+[Unit]
+Description=Multi-Coin Lightweight CVD Market-Making Paper Simulator (6-Coin Golden Basket)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/srv/market-structure-lab
+ExecStart=/srv/market-structure-lab/.venv/bin/python -X utf8 -m multi_mm_sim run --log-interval 60 --snapshot-interval 300
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
