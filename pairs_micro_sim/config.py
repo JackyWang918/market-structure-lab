@@ -59,9 +59,9 @@ class PairsSimConfig:
     entry_z: float = 3.5              # Z >= 3.5 gives ~2-4 signals/day across 12 pairs
     exit_z: float = 0.0               # Revert to spread mean
     min_expected_move: float = 0.006  # Min gross return >= 0.60% on 1,000 U
-    hard_stop_pct: float = 0.020      # -2.0% hard stop on 1,000 U gross (-20 U)
-    max_hold_sec: float = 86400.0     # 24h time stop
-    cooldown_sec: float = 1800.0      # 30m cooldown after stop-loss
+    hard_stop_pct: float = 0.012      # -1.2% hard stop on 1,000 U gross (-12 U, down from -20 U)
+    max_hold_sec: float = 28800.0     # 8h time stop (avoids 12h+ rolling-mean drift fake TP)
+    cooldown_sec: float = 7200.0      # 2h cooldown after stop-loss / time-stop / mean-drift exit
     maker_timeout_sec: float = 30.0   # Cancel unfilled Post-Only Maker after 30s
     maker_cancel_z_drop: float = 0.5  # Cancel entry Maker if |z_live| drops below entry_z - 0.5
     hedge_delay_ms: int = 400         # 400ms realistic delay between Maker fill & Taker hedge

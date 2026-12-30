@@ -203,7 +203,9 @@ class _BasePairsLedger:
         self.trades_count += 1
         if net_pnl > 0:
             self.wins_count += 1
-        if reason == "PNL_STOP":
+        if reason in ("TP", "TP_TAKER_FALLBACK") and price_pnl < 0:
+            reason = "TP_MEAN_DRIFT"
+        if reason in ("PNL_STOP", "TIME_STOP", "TP_MEAN_DRIFT"):
             self.cooldown_until_ms[pos.pair_key] = ts_ms + int(self.cfg.cooldown_sec * 1000)
 
         self.positions.pop(pos.pair_key, None)

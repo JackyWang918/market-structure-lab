@@ -187,6 +187,13 @@ def test_ledger_b_kline_taker_entry_hard_stop_and_cooldown() -> None:
     assert ledger_b.cooldown_until_ms[pk] == ts + 10_000 + 1_800_000
 
 
+def test_default_optimized_risk_params() -> None:
+    cfg = PairsSimConfig()
+    assert cfg.hard_stop_pct == 0.012
+    assert cfg.max_hold_sec == 28800.0
+    assert cfg.cooldown_sec == 7200.0
+
+
 def test_storage_roundtrip(tmp_path: Path) -> None:
     db_path = tmp_path / "pairs_test.sqlite3"
     init_db(db_path)
