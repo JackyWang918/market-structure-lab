@@ -24,6 +24,7 @@ class RebalanceDecision:
     to_open: tuple[tuple[str, str], ...]         # (symbol, new_side)
     to_hold: tuple[tuple[str, str], ...]         # (symbol, side)
     skipped_funding_shorts: tuple[str, ...]
+    skipped_overheat_longs: tuple[str, ...] = ()
 
 
 def select_rebalance_actions(
@@ -32,12 +33,13 @@ def select_rebalance_actions(
     k_legs: int = 5,
     rank_buffer: int = 5,
     short_min_funding_8h: float = -0.001,
+    max_long_entry_mom_14d: float | None = None,
 ) -> RebalanceDecision:
-    """按 14d 收益率截面排序 + 排名缓冲带 + 空头负资费屏蔽生成调仓指令。"""
+    """按 14d 收益率截面排序 + 排名缓冲带 + 新多过热过滤 + 空头负资费屏蔽生成调仓指令。"""
     entry_candidates = [c for c in candidates if c.in_entry_pool]
     if len(entry_candidates) < 2 * k_legs:
         to_close = tuple((sym, side, "INSUFFICIENT_POOL") for sym, side in sorted(active_positions.items()))
-        return RebalanceDecision((), (), to_close, (), (), ())
+        return RebalanceDecision((), (), to_close, (), (), (), ())
 
     desc = sorted(candidates, key=lambda c: c.mom_14d, reverse=True)
     asc = list(reversed(desc))
@@ -50,12 +52,22 @@ def select_rebalance_actions(
     prev_longs = [s for s, sd in active_positions.items() if sd == "LONG"]
     prev_shorts = [s for s, sd in active_positions.items() if sd == "SHORT"]
 
-    # 1. 多头：先保留仍在缓冲带内的老仓（含 30d 出池缓冲带内老仓），再按最新 14d 涨幅从入池标的中补齐
+    # 1. 多头：先保留仍在缓冲带内的老仓（含 30d 出池缓冲带内老仓，老仓不受新开过热上限约束），再按最新 14d 涨幅从入池标的中补齐
+    skipped_overheat: list[str] = []
+    overheat_cap = (
+        max_long_entry_mom_14d
+        if (max_long_entry_mom_14d is not None and max_long_entry_mom_14d > 0)
+        else None
+    )
     new_longs: list[str] = [s for s in prev_longs if s in top_keep][:k_legs]
     for c in desc:
         if len(new_longs) >= k_legs:
             break
         if c.in_entry_pool and c.symbol not in new_longs:
+            if overheat_cap is not None and c.mom_14d > overheat_cap:
+                if c.symbol not in skipped_overheat:
+                    skipped_overheat.append(c.symbol)
+                continue
             new_longs.append(c.symbol)
 
     # 2. 空头：屏蔽极端负资费（<= short_min_funding_8h），先保留老仓再从入池标的由弱到强补齐
@@ -114,7 +126,25 @@ def select_rebalance_actions(
         to_open=tuple(to_open),
         to_hold=tuple(to_hold),
         skipped_funding_shorts=tuple(skipped_funding),
+        skipped_overheat_longs=tuple(skipped_overheat),
     )
+
+
+def compute_long_trim_qty(
+    side: str,
+    current_qty: float,
+    mark_price: float,
+    base_notional_usd: float,
+    trigger_mult: float,
+) -> float:
+    """当多头持仓当前市值 >= base_notional_usd * trigger_mult 时，返回需平掉的超额数量（留 base_notional_usd 底仓）。"""
+    if side != "LONG" or trigger_mult <= 1.0 or base_notional_usd <= 0 or mark_price <= 0 or current_qty <= 0:
+        return 0.0
+    current_notional = current_qty * mark_price
+    if current_notional < base_notional_usd * trigger_mult:
+        return 0.0
+    target_qty = base_notional_usd / mark_price
+    return max(0.0, current_qty - target_qty)
 
 
 def compute_stop_price(side: str, entry_price: float, leg_stop_pct: float) -> float:

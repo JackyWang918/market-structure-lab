@@ -297,7 +297,13 @@ class _FakeLiveClient:
     def place_market_close(self, *, symbol: str, side: str, quantity, client_order_id: str) -> dict:
         self._oid += 1
         px = self.close_prices.get(symbol, 10.5)
-        self.positions.pop((symbol, side), None)
+        pos = self.positions.get((symbol, side))
+        if pos is not None:
+            rem = pos["qty"] - quantity
+            if rem > 0:
+                pos["qty"] = rem
+            else:
+                self.positions.pop((symbol, side), None)
         rec = {"symbol": symbol, "side": side, "qty": quantity, "avg_price": px, "order_id": str(self._oid)}
         self.closed.append(rec)
         return {"order_id": str(self._oid), "avg_price": px, "executed_qty": quantity}
@@ -467,6 +473,167 @@ def test_live_poll_exchange_stop_loss_and_backfill_sl(tmp_path: Path, monkeypatc
 
     summary = get_realized_summary(db_file)
     assert summary["count"] == 2.0
+
+
+def test_long_entry_overheat_cap_skips_new_but_keeps_held() -> None:
+    cands = _make_candidates(16)
+    # S00USDT 已持多头且 14d 涨幅飙到 +800%（老仓不受 CAP 约束，继续持有）
+    cands[0] = CoinCandidate("S00USDT", 15, 1e8, 8.0, 10.0, 0.0001)
+    # S01USDT 未持仓但 14d 涨幅 +350% > +200%（新开多应被屏蔽，顺延选 S02~S05）
+    cands[1] = CoinCandidate("S01USDT", 16, 1e8, 3.5, 10.0, 0.0001)
+
+    dec = select_rebalance_actions(
+        cands,
+        active_positions={"S00USDT": "LONG"},
+        k_legs=5,
+        rank_buffer=5,
+        max_long_entry_mom_14d=2.0,
+    )
+    assert "S00USDT" in dec.target_longs
+    assert ("S00USDT", "LONG") in dec.to_hold
+    assert "S01USDT" not in dec.target_longs
+    assert "S01USDT" in dec.skipped_overheat_longs
+    assert "S05USDT" in dec.target_longs
+
+
+def test_compute_long_trim_qty_and_storage_conservation(tmp_path: Path) -> None:
+    from cs_mom_live.storage import trim_leg_and_record
+    from cs_mom_live.strategy import compute_long_trim_qty
+
+    # 未到 2x（190U < 200U）不触发
+    assert compute_long_trim_qty("LONG", 10.0, 19.0, 100.0, 2.0) == 0.0
+    # 空头不触发
+    assert compute_long_trim_qty("SHORT", 10.0, 25.0, 100.0, 2.0) == 0.0
+    # 涨到 2.5x（10 枚 * 25U = 250U >= 200U），保留 100U/25U = 4 枚，减仓 6 枚
+    trim_qty = compute_long_trim_qty("LONG", 10.0, 25.0, 100.0, 2.0)
+    assert abs(trim_qty - 6.0) < 1e-9
+
+    db_file = tmp_path / "trim_test.sqlite3"
+    leg = OpenLeg(
+        symbol="MAGMAUSDT",
+        side="LONG",
+        entry_price=10.0,
+        stop_price=8.0,
+        notional_usd=100.0,
+        qty=10.0,
+        opened_at="2026-12-29T08:00:00+00:00",
+        entry_mom_14d=1.2,
+        entry_vol_rank=20,
+        leverage=10,
+        margin_usd=10.0,
+        funding_pnl_usd=-1.0,
+        last_mark_price=25.0,
+        unrealized_pnl_usd=150.0,
+        sl_order_id="algo_old",
+    )
+    upsert_open_leg(leg, path=db_file)
+
+    net = trim_leg_and_record(
+        leg,
+        trim_qty=6.0,
+        exit_price=25.0,
+        closed_at="2026-12-30T00:00:00+00:00",
+        taker_fee_rate=0.0005,
+        reason="PROFIT_TRIM_2X",
+        new_sl_order_id="algo_new",
+        path=db_file,
+    )
+    # gross = (25-10)*6 = 90.0; funding = -1.0 * 0.6 = -0.6; fee = (10+25)*6*0.0005 = 0.105 -> net = 89.295
+    assert abs(net - 89.295) < 1e-6
+
+    reloaded = load_open_legs(db_file)["MAGMAUSDT"]
+    assert abs(reloaded.qty - 4.0) < 1e-9
+    assert abs(reloaded.notional_usd - 40.0) < 1e-9
+    assert abs(reloaded.funding_pnl_usd - (-0.4)) < 1e-9
+    assert abs(reloaded.unrealized_pnl_usd - 60.0) < 1e-9
+    assert reloaded.entry_price == 10.0
+    assert reloaded.stop_price == 8.0
+    assert reloaded.sl_order_id == "algo_new"
+
+    # 总盈亏守恒校验：抽利前 150 - 1 = 149；抽利后 realized(89.295) + unreal(60) + rem_funding(-0.4) + fee(0.105) = 149.0
+    summary = get_realized_summary(db_file)
+    assert abs((summary["net"] + reloaded.unrealized_pnl_usd + reloaded.funding_pnl_usd + summary["fee"]) - 149.0) < 1e-6
+
+
+def test_live_rebalance_trims_overgrown_long_and_replaces_sl(tmp_path: Path, monkeypatch) -> None:
+    from decimal import Decimal
+    from cs_mom_live.config import RuntimeConfig
+    from cs_mom_live.engine import run_rebalance_cycle
+
+    db_file = tmp_path / "cs_mom_real_trim.sqlite3"
+    # 已持多头 S00USDT：原 10 枚 @ 10U（100U），现涨至 25U（250U >= 2.0x），应平掉 6 枚落袋并重挂 4 枚止损
+    upsert_open_leg(
+        OpenLeg(
+            symbol="S00USDT",
+            side="LONG",
+            entry_price=10.0,
+            stop_price=8.0,
+            notional_usd=100.0,
+            qty=10.0,
+            opened_at="2026-12-29T00:00:00+00:00",
+            entry_mom_14d=0.5,
+            entry_vol_rank=15,
+            leverage=10,
+            margin_usd=10.0,
+            sl_order_id="algo_s00_old",
+        ),
+        path=db_file,
+    )
+
+    cands = _make_candidates(16)
+    cands[0] = CoinCandidate("S00USDT", 15, 1e8, 3.5, 25.0, 0.0001)  # 老仓 14d=+350% 继续持有并抽利
+    cands[1] = CoinCandidate("S01USDT", 16, 1e8, 2.8, 10.0, 0.0001)  # 未持仓 +280% > +200% 应被过热屏蔽
+
+    monkeypatch.setattr("cs_mom_live.engine.fetch_ranked_candidates", lambda cfg, active_symbols=None: cands)
+    monkeypatch.setattr(
+        "cs_mom_live.engine.fetch_premium_index_map",
+        lambda: {c.symbol: (c.mark_price, c.last_funding_rate) for c in cands},
+    )
+    monkeypatch.setattr("cs_mom_live.engine.send_wecom", lambda *a, **kw: False)
+
+    fake = _FakeLiveClient(
+        avail_usdt=800.0,
+        initial_positions={
+            ("S00USDT", "LONG"): {
+                "symbol": "S00USDT",
+                "side": "LONG",
+                "qty": Decimal("10.0"),
+                "entry_price": 10.0,
+                "mark_price": 25.0,
+                "unrealized_pnl": 150.0,
+            }
+        },
+    )
+    fake.close_prices["S00USDT"] = 25.0
+
+    cfg = RuntimeConfig(
+        mode="LIVE",
+        k_legs=3,
+        leg_notional_usd=100.0,
+        max_long_entry_mom_14d=2.0,
+        long_trim_trigger_mult=2.0,
+        db_path=db_file,
+    )
+
+    res = run_rebalance_cycle(cfg, force=True, live_client=fake)
+    assert res["trimmed"] == 1
+    assert "S01USDT" in res["skipped_overheat"]
+    assert "algo_s00_old" in fake.sl_canceled
+    # 确认 S00USDT 市价减仓 6.0 枚，并重挂了 4.0 枚的新止损单（止损价仍为 8.0）
+    s00_closes = [c for c in fake.closed if c["symbol"] == "S00USDT"]
+    assert len(s00_closes) == 1
+    assert abs(float(s00_closes[0]["qty"]) - 6.0) < 1e-9
+    s00_sls = [s for s in fake.sl_placed if s["symbol"] == "S00USDT"]
+    assert len(s00_sls) == 1
+    assert abs(float(s00_sls[0]["qty"]) - 4.0) < 1e-9
+    assert abs(float(s00_sls[0]["stop_price"]) - 8.0) < 1e-9
+
+    legs = load_open_legs(db_file)
+    assert "S01USDT" not in legs
+    assert abs(legs["S00USDT"].qty - 4.0) < 1e-9
+    assert legs["S00USDT"].sl_order_id != "" and legs["S00USDT"].sl_order_id != "algo_s00_old"
+    assert get_realized_summary(db_file)["count"] == 1.0
+
 
 
 

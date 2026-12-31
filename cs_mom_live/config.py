@@ -55,6 +55,8 @@ DEFAULT_MARGIN_TYPE = "CROSSED"         # 实盘默认全仓（避免 10x 逐仓
 DEFAULT_MIN_AVAIL_USDT = 50.0           # 主账户 P1 最高优先级：仅留 50U 极底缓冲，优先保障 8h 调仓
 DEFAULT_LEG_STOP_PCT = 0.20             # 单腿 -20% 灾备硬止损
 DEFAULT_SHORT_MIN_FUNDING_8H = -0.001   # 空头屏蔽最近 8h 资金费率 <= -0.10%
+DEFAULT_MAX_LONG_ENTRY_MOM_14D = 2.0    # 新开多 14d 涨幅过热上限（+200%，已持老仓不受限；<=0 表示关闭）
+DEFAULT_LONG_TRIM_TRIGGER_MULT = 2.0    # 多头翻倍抽利触发倍数（当前市值 >= 2.0x 初始名义时减回底仓；<=1.0 表示关闭）
 DEFAULT_TAKER_FEE_RATE = 0.0005         # 模拟单边手续费 0.05%
 
 REBALANCE_UTC_HOURS: tuple[int, ...] = (0, 8, 16)
@@ -81,6 +83,8 @@ class RuntimeConfig:
     min_avail_usdt: float = DEFAULT_MIN_AVAIL_USDT
     leg_stop_pct: float = DEFAULT_LEG_STOP_PCT
     short_min_funding_8h: float = DEFAULT_SHORT_MIN_FUNDING_8H
+    max_long_entry_mom_14d: float = DEFAULT_MAX_LONG_ENTRY_MOM_14D
+    long_trim_trigger_mult: float = DEFAULT_LONG_TRIM_TRIGGER_MULT
     taker_fee_rate: float = DEFAULT_TAKER_FEE_RATE
     exclude_symbols: tuple[str, ...] = DEFAULT_EXCLUDE_SYMBOLS
     binance_api_key: str = ""
@@ -152,6 +156,8 @@ def load_config(mode_override: str | None = None, env_path: Path = ENV_PATH) -> 
         min_avail_usdt=max(0.0, get_float("CS_MOM_MIN_AVAIL_USDT", DEFAULT_MIN_AVAIL_USDT)),
         leg_stop_pct=get_float("CS_MOM_LEG_STOP_PCT", DEFAULT_LEG_STOP_PCT),
         short_min_funding_8h=get_float("CS_MOM_SHORT_MIN_FUNDING_8H", DEFAULT_SHORT_MIN_FUNDING_8H),
+        max_long_entry_mom_14d=get_float("CS_MOM_MAX_LONG_ENTRY_MOM_14D", DEFAULT_MAX_LONG_ENTRY_MOM_14D),
+        long_trim_trigger_mult=get_float("CS_MOM_LONG_TRIM_TRIGGER_MULT", DEFAULT_LONG_TRIM_TRIGGER_MULT),
         taker_fee_rate=get_float("CS_MOM_TAKER_FEE_RATE", DEFAULT_TAKER_FEE_RATE),
         exclude_symbols=exclude_symbols,
         binance_api_key=get("CS_MOM_BINANCE_API_KEY") or get("BINANCE_API_KEY"),

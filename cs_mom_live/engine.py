@@ -33,10 +33,12 @@ from .storage import (
     load_open_legs,
     record_rebalance_log,
     set_state,
+    trim_leg_and_record,
     upsert_open_leg,
 )
 from .strategy import (
     calc_unrealized_pnl,
+    compute_long_trim_qty,
     compute_stop_price,
     is_stop_triggered,
     select_rebalance_actions,
@@ -72,6 +74,8 @@ def _persist_runtime_meta(cfg: RuntimeConfig, now_iso: str) -> None:
         "target_leverage": cfg.target_leverage,
         "margin_type": cfg.margin_type,
         "leg_stop_pct": cfg.leg_stop_pct,
+        "max_long_entry_mom_14d": cfg.max_long_entry_mom_14d,
+        "long_trim_trigger_mult": cfg.long_trim_trigger_mult,
         "min_avail_usdt": cfg.min_avail_usdt,
         "updated_at": now_iso,
     }
@@ -160,6 +164,78 @@ def _close_leg_live(
     return True, exit_px, net
 
 
+def _trim_long_leg_live(
+    cfg: RuntimeConfig,
+    client: CsMomFuturesClient,
+    leg: OpenLeg,
+    trim_qty: float,
+    exch_positions: dict[tuple[str, str], dict],
+    mark_price: float,
+    now_iso: str,
+    reason: str,
+) -> tuple[bool, float, float, float]:
+    """实盘多头利润抽离：撤旧止损 -> 市价减掉超额利润仓位 -> 按剩余底仓重挂 -20% Algo 止损单 -> 记账。"""
+    exch_pos = exch_positions.get((leg.symbol, "LONG"))
+    if exch_pos is None:
+        return False, 0.0, mark_price, 0.0
+    exch_qty = Decimal(str(exch_pos["qty"]))
+    if exch_qty <= 0:
+        return False, 0.0, mark_price, 0.0
+
+    sf = client.get_symbol_filter(leg.symbol)
+    trim_qty_dec = round_qty_down(min(trim_qty, float(exch_qty)), sf.step_size)
+    rem_qty_dec = exch_qty - trim_qty_dec
+    if (
+        trim_qty_dec < sf.min_qty
+        or rem_qty_dec < sf.min_qty
+        or float(trim_qty_dec) * mark_price < sf.min_notional
+    ):
+        return False, 0.0, mark_price, 0.0
+
+    if leg.sl_order_id:
+        try:
+            client.cancel_algo_order(leg.sl_order_id)
+        except ExchangeApiError as exc:
+            print(f"  [WARN][LIVE] 抽利前撤销旧止损单失败 {leg.symbol} ({leg.sl_order_id}): {exc}", flush=True)
+
+    res = client.place_market_close(
+        symbol=leg.symbol,
+        side="LONG",
+        quantity=trim_qty_dec,
+        client_order_id=_new_cid("tr", leg.symbol),
+    )
+    exec_trim_qty = float(res.get("executed_qty") or trim_qty_dec)
+    exit_px = float(res.get("avg_price") or mark_price)
+    new_rem_dec = round_qty_down(max(0.0, float(exch_qty) - exec_trim_qty), sf.step_size)
+
+    new_sl_oid = ""
+    if new_rem_dec >= sf.min_qty and leg.stop_price > 0:
+        try:
+            sl_res = client.place_sl_stop_market(
+                symbol=leg.symbol,
+                side="LONG",
+                quantity=new_rem_dec,
+                stop_price=leg.stop_price,
+                client_order_id=_new_cid("sl", leg.symbol),
+            )
+            new_sl_oid = str(sl_res.get("order_id") or "")
+        except ExchangeApiError as sl_exc:
+            print(f"  [WARN][LIVE] {leg.symbol} 抽利后重挂止损失败（将在 60s 轮询补挂）: {sl_exc}", flush=True)
+
+    net = trim_leg_and_record(
+        leg,
+        exec_trim_qty,
+        exit_px,
+        now_iso,
+        cfg.taker_fee_rate,
+        reason=reason,
+        new_sl_order_id=new_sl_oid,
+        path=cfg.db_path,
+    )
+    exch_pos["qty"] = new_rem_dec
+    return True, exec_trim_qty, exit_px, net
+
+
 def run_rebalance_cycle(
     cfg: RuntimeConfig,
     force: bool = False,
@@ -200,6 +276,7 @@ def run_rebalance_cycle(
         k_legs=cfg.k_legs,
         rank_buffer=cfg.rank_buffer,
         short_min_funding_8h=cfg.short_min_funding_8h,
+        max_long_entry_mom_14d=cfg.max_long_entry_mom_14d,
     )
 
     prem_map = fetch_premium_index_map()
@@ -234,6 +311,50 @@ def run_rebalance_cycle(
         closed_strs.append(f"{sym}({old_side},{reason},{net:+.2f}U)")
         print(f"  [平仓] {sym:12s} {old_side:5s} @ {exit_px:.6g} | reason={reason} | net={net:+.2f} U", flush=True)
 
+    # 1.5 阶段：多头利润抽离（TRIM：当前名义 >= trigger_mult * base_notional 时平掉超额利润仓位，留底仓继续跑）
+    trimmed_strs: list[str] = []
+    if cfg.long_trim_trigger_mult > 1.0:
+        trim_reason = f"PROFIT_TRIM_{cfg.long_trim_trigger_mult:g}X"
+        for sym, hold_side in decision.to_hold:
+            if hold_side != "LONG":
+                continue
+            leg = open_legs.get(sym)
+            if leg is None or leg.qty <= 0:
+                continue
+            mp = (
+                cand_map[sym].mark_price
+                if sym in cand_map and cand_map[sym].mark_price > 0
+                else prem_map.get(sym, (leg.last_mark_price or leg.entry_price, 0.0))[0]
+            )
+            trim_qty = compute_long_trim_qty(
+                "LONG", leg.qty, mp, cfg.leg_notional_usd, cfg.long_trim_trigger_mult
+            )
+            if trim_qty <= 0:
+                continue
+            cur_mult = (leg.qty * mp) / cfg.leg_notional_usd if cfg.leg_notional_usd > 0 else 0.0
+            if cfg.is_live and client is not None:
+                try:
+                    ok, exec_trim, exit_px, net = _trim_long_leg_live(
+                        cfg, client, leg, trim_qty, exch_positions, mp, now_iso, trim_reason
+                    )
+                    if not ok:
+                        continue
+                except ExchangeApiError as exc:
+                    print(f"  [ERROR][LIVE] 抽利失败 {sym}: {exc}", flush=True)
+                    continue
+            else:
+                exec_trim = trim_qty
+                exit_px = mp
+                net = trim_leg_and_record(
+                    leg, exec_trim, exit_px, now_iso, cfg.taker_fee_rate, reason=trim_reason, path=cfg.db_path
+                )
+            trimmed_strs.append(f"{sym}({cur_mult:.2f}x->1.0x,{net:+.2f}U)")
+            print(
+                f"  [抽利] {sym:12s} LONG  @ {exit_px:.6g} | {cur_mult:.2f}x->1.0x | "
+                f"减仓={exec_trim:g} 留底仓={leg.qty:g} | 落袋={net:+.2f} U",
+                flush=True,
+            )
+
     # 第二阶段：开新腿（LIVE 刷新真实持仓防撞 + 可用余额保护 + 自动挂交易所端 -20% Algo 止损单）
     opened_strs: list[str] = []
     skipped_collision: list[str] = []
@@ -241,7 +362,7 @@ def run_rebalance_cycle(
     skipped_errors: list[str] = []
     avail_usdt = 0.0
     if cfg.is_live and client is not None:
-        if closed_strs:
+        if closed_strs or trimmed_strs:
             exch_positions = client.get_all_positions()
         acct = client.get_account_summary()
         avail_usdt = float(acct.get("available_balance", 0.0))
@@ -386,12 +507,13 @@ def run_rebalance_cycle(
         total_unreal += leg.unrealized_pnl_usd + leg.funding_pnl_usd
 
     realized = get_realized_summary(cfg.db_path)["net"]
+    closed_detail_all = ", ".join(closed_strs + trimmed_strs)
     record_rebalance_log(
         run_at=now_iso,
         slot_key=slot,
         pool_size=entry_pool_size,
         opened_detail=", ".join(opened_strs),
-        closed_detail=", ".join(closed_strs),
+        closed_detail=closed_detail_all,
         opened_count=len(opened_strs),
         closed_count=len(closed_strs),
         held_count=len(decision.to_hold),
@@ -403,19 +525,23 @@ def run_rebalance_cycle(
     set_state("last_rebalance_slot", slot, path=cfg.db_path)
     total_pnl = realized + total_unreal
     print(
-        f"[{_fmt_bj(now_utc)}] 调仓完成 [{mode_tag}] | 池={entry_pool_size}币 | 开={len(opened_strs)} 平={len(closed_strs)} 持={len(decision.to_hold)} | "
+        f"[{_fmt_bj(now_utc)}] 调仓完成 [{mode_tag}] | 池={entry_pool_size}币 | 开={len(opened_strs)} 平={len(closed_strs)} 抽利={len(trimmed_strs)} 持={len(decision.to_hold)} | "
         f"已实现={realized:+.2f}U | 浮动(含资费)={total_unreal:+.2f}U",
         flush=True,
     )
     notify_lines = [
         f"时间：`{_fmt_bj(now_utc)}`（slot `{slot}`，Rank `{cfg.rank_min}~{cfg.rank_max}` 池 `{entry_pool_size}` 币）",
-        f"动作：开 `{len(opened_strs)}` / 平 `{len(closed_strs)}` / 持 `{len(decision.to_hold)}`",
+        f"动作：开 `{len(opened_strs)}` / 平 `{len(closed_strs)}` / 抽利 `{len(trimmed_strs)}` / 持 `{len(decision.to_hold)}`",
         f"盈亏：已实现 `{realized:+.2f} U` | 浮动(含资费) `{total_unreal:+.2f} U` | 合计 **`{total_pnl:+.2f} U`**",
     ]
     if opened_strs:
         notify_lines.append(f"新开：{', '.join(opened_strs)}")
     if closed_strs:
         notify_lines.append(f"平仓：{', '.join(closed_strs)}")
+    if trimmed_strs:
+        notify_lines.append(f"抽利落袋：{', '.join(trimmed_strs)}")
+    if decision.skipped_overheat_longs:
+        notify_lines.append(f"过热屏蔽新多(>{cfg.max_long_entry_mom_14d*100:.0f}%)：{', '.join(decision.skipped_overheat_longs)}")
     if decision.skipped_funding_shorts:
         notify_lines.append(f"资费屏蔽空头：{', '.join(decision.skipped_funding_shorts)}")
     if skipped_collision:
@@ -430,7 +556,9 @@ def run_rebalance_cycle(
         "slot": slot,
         "opened": len(opened_strs),
         "closed": len(closed_strs),
+        "trimmed": len(trimmed_strs),
         "held": len(decision.to_hold),
+        "skipped_overheat": list(decision.skipped_overheat_longs),
         "skipped_collision": skipped_collision,
         "skipped_margin": skipped_margin,
         "skipped_errors": skipped_errors,
@@ -607,7 +735,8 @@ def run_daemon(cfg: RuntimeConfig) -> None:
         f"配置: Rank {cfg.rank_min}~{cfg.rank_max} (出池缓冲 {cfg.pool_exit_rank_min}~{cfg.pool_exit_rank_max}, 预筛Top{cfg.prefilter_top_n}) | "
         f"14d动量 | 多{cfg.k_legs}空{cfg.k_legs} | "
         f"缓冲buf={cfg.rank_buffer} | 每腿={cfg.leg_notional_usd:.0f}U | 目标杠杆={cfg.target_leverage}x(自动钳位) | "
-        f"灾备硬损=-{cfg.leg_stop_pct*100:.0f}% | 安全垫={cfg.min_avail_usdt:.0f}U | 库={cfg.db_path}",
+        f"灾备硬损=-{cfg.leg_stop_pct*100:.0f}% | 新多过热上限=+{cfg.max_long_entry_mom_14d*100:.0f}% | "
+        f"多头抽利={cfg.long_trim_trigger_mult:g}x | 安全垫={cfg.min_avail_usdt:.0f}U | 库={cfg.db_path}",
         flush=True,
     )
     _persist_runtime_meta(cfg, datetime.now(UTC).isoformat())

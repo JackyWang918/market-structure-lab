@@ -198,6 +198,69 @@ def close_leg_and_record(
     return net
 
 
+def trim_leg_and_record(
+    leg: OpenLeg,
+    trim_qty: float,
+    exit_price: float,
+    closed_at: str,
+    taker_fee_rate: float,
+    reason: str = "PROFIT_TRIM_2X",
+    new_sl_order_id: str | None = None,
+    path: Path = DB_PATH,
+) -> float:
+    """多头利润抽离记账：按比例拆分已实现盈亏与资费写入 closed_trades，并缩减 open_legs 持仓数量至底仓。"""
+    if trim_qty <= 0 or leg.qty <= 0:
+        return 0.0
+    actual_trim = min(trim_qty, leg.qty)
+    ratio = actual_trim / leg.qty
+    trim_cost_notional = leg.notional_usd * ratio
+    trim_funding = leg.funding_pnl_usd * ratio
+    gross = (exit_price - leg.entry_price) * actual_trim if leg.side == "LONG" else (leg.entry_price - exit_price) * actual_trim
+    fee = (leg.entry_price + exit_price) * actual_trim * taker_fee_rate
+    net = gross + trim_funding - fee
+    net_pct = net / trim_cost_notional if trim_cost_notional > 0 else 0.0
+
+    rem_qty = max(0.0, leg.qty - actual_trim)
+    rem_notional = max(0.0, leg.notional_usd - trim_cost_notional)
+    rem_margin = rem_notional / max(1, leg.leverage)
+    rem_funding = leg.funding_pnl_usd - trim_funding
+    rem_unreal = (exit_price - leg.entry_price) * rem_qty if leg.side == "LONG" else (leg.entry_price - exit_price) * rem_qty
+    sl_oid = leg.sl_order_id if new_sl_order_id is None else new_sl_order_id
+
+    with closing(open_db(path)) as db:
+        db.execute(
+            """
+            INSERT INTO closed_trades
+            (symbol, side, entry_price, exit_price, notional_usd, qty, opened_at, closed_at,
+             gross_pnl_usd, funding_pnl_usd, fee_usd, net_pnl_usd, net_pnl_pct, reason)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                leg.symbol, leg.side, leg.entry_price, exit_price, trim_cost_notional, actual_trim,
+                leg.opened_at, closed_at, gross, trim_funding, fee, net, net_pct, reason,
+            ),
+        )
+        db.execute(
+            """
+            UPDATE open_legs
+            SET notional_usd = ?, qty = ?, margin_usd = ?, funding_pnl_usd = ?,
+                last_mark_price = ?, unrealized_pnl_usd = ?, sl_order_id = ?
+            WHERE symbol = ?
+            """,
+            (rem_notional, rem_qty, rem_margin, rem_funding, exit_price, rem_unreal, sl_oid, leg.symbol),
+        )
+        db.commit()
+
+    leg.notional_usd = rem_notional
+    leg.qty = rem_qty
+    leg.margin_usd = rem_margin
+    leg.funding_pnl_usd = rem_funding
+    leg.last_mark_price = exit_price
+    leg.unrealized_pnl_usd = rem_unreal
+    leg.sl_order_id = sl_oid
+    return net
+
+
 def get_realized_summary(path: Path = DB_PATH) -> dict[str, float]:
     with closing(open_db(path)) as db:
         row = db.execute(
