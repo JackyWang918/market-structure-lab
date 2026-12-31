@@ -3021,6 +3021,11 @@ def _render_spot_vhb_live_body(mirror_db: Path, local_db: Path) -> None:
     )
 
     net_capital_usd = data["total_capital_usd"] - data["total_cash_usd"]
+    cap_sub = (
+        f"累计投入 {data['total_capital_usd']:.2f} U − 卖回 {data['total_cash_usd']:.2f} U"
+        if data["total_cash_usd"] > 0.01
+        else f"累计手续费 {data['total_fee_usd']:.2f} U（前期卖回已并账）"
+    )
     c1, c2, c3, c4 = st.columns(4)
     c1.metric(
         "当前持仓总市值",
@@ -3029,9 +3034,9 @@ def _render_spot_vhb_live_body(mirror_db: Path, local_db: Path) -> None:
         delta_color="off",
     )
     c2.metric(
-        "当前净投入本金",
+        "总投入本金",
         f"{net_capital_usd:.2f} U",
-        f"累计投入 {data['total_capital_usd']:.2f} U − 卖回 {data['total_cash_usd']:.2f} U",
+        cap_sub,
         delta_color="off",
     )
     c3.metric(
