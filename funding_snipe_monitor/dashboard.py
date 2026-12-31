@@ -697,6 +697,9 @@ def _render_multi_mm_sim_body(db_path: Path, local_db: Path | None = None) -> No
     total_trades = sum(int(v["trades_count"]) for v in latest_by_sym.values())
     total_stops = sum(int(trade_agg.get(sym, {}).get("stops") or 0) for sym in symbols)
     total_abs_inv = sum(abs(int(v["inv_units"])) for v in latest_by_sym.values())
+    total_notional = sum(abs(float(v["notional"])) for v in latest_by_sym.values())
+    margin_2x = total_notional / 2.0
+    margin_util_pct = (margin_2x / total_eq * 100.0) if total_eq > 0 else 0.0
 
     ranked_syms = sorted(
         symbols,
@@ -709,11 +712,20 @@ def _render_multi_mm_sim_body(db_path: Path, local_db: Path | None = None) -> No
     worst_ret = (float(latest_by_sym[worst_sym]["equity"]) - base_per_coin) / base_per_coin * 100.0
 
     mtime_ms = int(active_db.stat().st_mtime * 1000)
+    st.caption(
+        f"数据源：🇸🇬 新加坡镜像（`{active_db.name}`）｜同步于 `{fmt_ts(mtime_ms)}`｜"
+        f"组合初始本金 `{total_init:.0f} U`（{n_syms} 币 × {base_per_coin:.0f} U，2x 上限）"
+    )
     c1, c2, c3, c4, c5, c6 = st.columns(6)
     with c1:
-        st.metric("新加坡镜像快照", f"🇸🇬 6币模拟只读", f"同步于 {fmt_ts(mtime_ms)}")
-    with c2:
         st.metric("组合总净值", f"{total_eq:.2f} U", f"{total_pnl:+.2f} U ｜ {total_ret_pct:+.2f}%")
+    with c2:
+        st.metric(
+            "当前实际占用资金",
+            f"{total_notional:.2f} U",
+            f"2x保证金 {margin_2x:.1f}U ({margin_util_pct:.1f}%) · {total_abs_inv}份",
+            delta_color="off",
+        )
     with c3:
         st.metric("当前持仓浮盈", f"{total_upnl:+.2f} U", f"合计在仓 {total_abs_inv} 份 (100U/份)")
     with c4:
@@ -806,6 +818,7 @@ def _render_multi_mm_sim_body(db_path: Path, local_db: Path | None = None) -> No
                     "手续费(U)": round(-float(last["total_fees"]), 2),
                     "最大回撤": f"{float(last['max_dd_pct']):.2f}%",
                     "当前仓位": f"{int(last['inv_units']):+d} 份",
+                    "占用名义(U)": round(abs(float(last["notional"])), 1),
                     "成交": int(last["trades_count"]),
                     "硬止损": int(ag.get("stops") or 0),
                 }
