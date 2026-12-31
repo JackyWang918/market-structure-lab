@@ -3215,16 +3215,120 @@ def _render_eth_pulse_live_body(mirror_db: Path, local_db: Path) -> None:
     with t2:
         ap = data["active_pos"]
         if ap:
-            st.subheader("🔴 当前 ETHUSDT 实盘持仓")
-            st.json(ap)
+            side_raw = str(ap.get("side") or ap.get("direction") or "").upper()
+            is_long = side_raw in ("LONG", "BUY", "做多")
+            side_badge = "🟢 做多 (LONG)" if is_long else "🔴 做空 (SHORT)"
+            qty = float(ap.get("quantity") or 0.0)
+            entry_px = float(ap.get("entry_price") or 0.0)
+            ref_px = float(data["last_price"] or 0.0)
+            notional = entry_px * qty
+            unreal = float(data["est_unreal_pnl_usd"] or 0.0)
+            ret_pct = (unreal / notional * 100.0) if notional > 0 else 0.0
+            entry_fee = float(ap.get("entry_fee") or 0.0)
+            invalidation = ap.get("invalidation")
+            inv_px = float(invalidation) if invalidation is not None else None
+            stop_px_raw = ap.get("disaster_stop_price")
+            stop_px = float(stop_px_raw) if stop_px_raw is not None else None
+            stop_oid = ap.get("disaster_stop_order_id") or None
+            tp_px_raw = ap.get("partial_tp_price")
+            tp_px = float(tp_px_raw) if tp_px_raw is not None else None
+            tp_oid = ap.get("partial_tp_order_id") or None
+            tp_qty_raw = ap.get("partial_tp_quantity")
+            tp_qty = float(tp_qty_raw) if tp_qty_raw is not None else None
+            tp_filled = bool(ap.get("partial_tp_filled", False))
+            be_armed = bool(ap.get("breakeven_armed", False))
+            opened_at_str = str(ap.get("opened_at") or "")
+            dt_open = _parse_iso_dt(opened_at_str)
+            hold_hours = (
+                max(0.0, (datetime.now(UTC) - dt_open).total_seconds() / 3600.0)
+                if dt_open
+                else None
+            )
+            hold_txt = f"{hold_hours:.1f}h" if hold_hours is not None else "—"
+
+            def _dist_txt(target_px: float | None) -> str:
+                if target_px is None or ref_px <= 0:
+                    return "—"
+                return f"距现价 {(target_px - ref_px) / ref_px * 100:+.2f}%"
+
+            st.subheader(f"{'🟢' if is_long else '🔴'} 当前 ETHUSDT 实盘持仓")
+
+            with st.container(border=True):
+                m1, m2, m3, m4, m5 = st.columns(5)
+                m1.metric("方向与仓位", f"{'做多' if is_long else '做空'} {qty:g} ETH", f"名义 {notional:,.1f} U", delta_color="off")
+                m2.metric("开仓均价", f"{entry_px:.2f} U", f"开仓 {_fmt_iso_bj(opened_at_str)} · {hold_txt}", delta_color="off")
+                m3.metric(
+                    "参考浮盈",
+                    f"{unreal:+.2f} U",
+                    f"{ret_pct:+.2f}% · 现价 {ref_px:.2f} U" if ref_px > 0 else "—",
+                )
+                m4.metric(
+                    "结构失效位",
+                    f"{inv_px:.2f} U" if inv_px is not None else "—",
+                    _dist_txt(inv_px),
+                    delta_color="off",
+                )
+                m5.metric(
+                    "保本止损价" if be_armed else "灾难硬止损",
+                    f"{stop_px:.2f} U" if stop_px is not None else "未设置",
+                    _dist_txt(stop_px) if stop_px is not None else "未挂单",
+                    delta_color="off",
+                )
+
+            col_info, col_orders = st.columns([1.2, 2.0])
+            with col_info:
+                st.markdown("**📌 持仓与信号明细**")
+                info_rows = [
+                    {"项目": "方向", "数值": side_badge},
+                    {"项目": "开仓信号", "数值": str(ap.get("reason") or "—")},
+                    {"项目": "开仓时间 (北京)", "数值": f"{_fmt_iso_bj(opened_at_str)}（已持仓 {hold_txt}）"},
+                    {"项目": "开仓手续费", "数值": f"{entry_fee:.4f} U"},
+                    {"项目": "保本止损状态", "数值": "✅ 已上移保本" if be_armed else "⏳ 未激活"},
+                ]
+                st.dataframe(info_rows, use_container_width=True, hide_index=True)
+
+            with col_orders:
+                st.markdown("**🛡️ 交易所保护单与分批止盈**")
+                if tp_filled:
+                    tp_status = "✅ 已成交"
+                elif tp_oid:
+                    tp_status = "⏳ 挂单中"
+                else:
+                    tp_status = "— 未挂单"
+                protect_rows = [
+                    {
+                        "类型": "保本止损单" if be_armed else "灾难硬止损 (STOP_MARKET)",
+                        "触发/目标价": f"{stop_px:.2f} U" if stop_px is not None else "—",
+                        "距现价": _dist_txt(stop_px).replace("距现价 ", ""),
+                        "数量(ETH)": f"{qty:g}",
+                        "状态": "✅ 已挂单" if stop_oid else "— 未挂单",
+                        "币安订单号": str(stop_oid) if stop_oid else "—",
+                    },
+                    {
+                        "类型": "分批止盈 (半仓)",
+                        "触发/目标价": f"{tp_px:.2f} U" if tp_px is not None else "—",
+                        "距现价": _dist_txt(tp_px).replace("距现价 ", ""),
+                        "数量(ETH)": f"{tp_qty:g}" if tp_qty is not None else "—",
+                        "状态": tp_status,
+                        "币安订单号": str(tp_oid) if tp_oid else "—",
+                    },
+                ]
+                st.dataframe(protect_rows, use_container_width=True, hide_index=True)
+
+            with st.expander("🔍 查看原始持仓 JSON", expanded=False):
+                st.json(ap)
         else:
             st.info("当前 ETHUSDT 空仓，等待整点 1h 结构信号 + 1m 脉冲确认与 DVOL 排雷放行。")
 
-        if data["worker_info"]:
-            st.caption(
-                f"Worker 信息：模式 `{data['worker_info'].get('mode')}` ｜ "
-                f"PID `{data['worker_info'].get('pid')}` ｜ 启动于 `{_fmt_iso_bj(str(data['worker_info'].get('started_at', '')))}`"
-            )
+        if data["worker_info"] or hb:
+            st.markdown("**⚙️ Worker 运行状态**")
+            with st.container(border=True):
+                w1, w2, w3, w4 = st.columns(4)
+                wi = data["worker_info"] or {}
+                w1.metric("运行模式", str(wi.get("mode") or "—"))
+                w2.metric("进程 PID", str(wi.get("pid") or "—"))
+                w3.metric("启动时间", _fmt_iso_bj(str(wi.get("started_at") or "")) if wi.get("started_at") else "—")
+                w4.metric("最近心跳", _fmt_iso_bj(str(hb.get("time") or "")) if hb.get("time") else "—")
 
     with t3:
         col_l, col_r = st.columns([3.2, 1.8])
