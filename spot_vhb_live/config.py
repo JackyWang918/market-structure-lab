@@ -24,7 +24,7 @@ DISPLAY_ZONE = ZoneInfo("Asia/Shanghai")
 
 MANAGED_COINS: tuple[str, ...] = ("ETH", "SOL", "BNB")
 DEFAULT_ACCOUNT = "honey"
-DEFAULT_COINS_SPEC = "ETH:2000,SOL:2000"
+DEFAULT_COINS_SPEC = "ETH:1800,SOL:1800"
 DEFAULT_SCHEDULE_TIME = "08:03"  # 北京时间 08:03 = UTC 00:03（日线收盘后 3 分钟）
 
 DEFAULT_WATERLINE_DAYS = 365
@@ -32,6 +32,7 @@ DEFAULT_REINVESTMENT_RATE = Decimal("0")
 DEFAULT_ALLOW_SELL = False
 DEFAULT_QUOTE_FEE_BUFFER_RATE = Decimal("0.001")
 DEFAULT_MIN_TRADE_USDT = Decimal("5")
+DEFAULT_BUY_TRIGGER_GAP_USDT = Decimal("200")
 DEFAULT_MIN_USDT_RESERVE = Decimal("0")
 DEFAULT_MIN_HOLD_QUANTITY = Decimal("0")
 DEFAULT_REQUIRE_SELL_REVERSAL = True
@@ -57,6 +58,7 @@ class CoinConfig:
     reinvestment_rate: Decimal = DEFAULT_REINVESTMENT_RATE
     quote_fee_buffer_rate: Decimal = DEFAULT_QUOTE_FEE_BUFFER_RATE
     min_trade_usdt: Decimal = DEFAULT_MIN_TRADE_USDT
+    buy_trigger_gap_usdt: Decimal = DEFAULT_BUY_TRIGGER_GAP_USDT
     min_usdt_reserve: Decimal = DEFAULT_MIN_USDT_RESERVE
     min_hold_quantity: Decimal = DEFAULT_MIN_HOLD_QUANTITY
     require_sell_reversal: bool = DEFAULT_REQUIRE_SELL_REVERSAL
@@ -78,6 +80,7 @@ class CoinConfig:
             "reinvestmentRate": self.reinvestment_rate,
             "quoteFeeBufferRate": self.quote_fee_buffer_rate,
             "minTradeUsdt": self.min_trade_usdt,
+            "buyTriggerGapUsdt": self.buy_trigger_gap_usdt,
             "minUsdtReserve": self.min_usdt_reserve,
             "minHoldQuantity": self.min_hold_quantity,
             "requireSellReversal": self.require_sell_reversal,
@@ -150,6 +153,7 @@ def parse_coins_spec(
     reinvestment_rate: Decimal = DEFAULT_REINVESTMENT_RATE,
     quote_fee_buffer_rate: Decimal = DEFAULT_QUOTE_FEE_BUFFER_RATE,
     min_trade_usdt: Decimal = DEFAULT_MIN_TRADE_USDT,
+    buy_trigger_gap_usdt: Decimal = DEFAULT_BUY_TRIGGER_GAP_USDT,
     min_usdt_reserve: Decimal = DEFAULT_MIN_USDT_RESERVE,
     min_hold_quantity: Decimal = DEFAULT_MIN_HOLD_QUANTITY,
     require_sell_reversal: bool = DEFAULT_REQUIRE_SELL_REVERSAL,
@@ -183,6 +187,7 @@ def parse_coins_spec(
                 reinvestment_rate=reinvestment_rate,
                 quote_fee_buffer_rate=quote_fee_buffer_rate,
                 min_trade_usdt=min_trade_usdt,
+                buy_trigger_gap_usdt=buy_trigger_gap_usdt,
                 min_usdt_reserve=min_usdt_reserve,
                 min_hold_quantity=min_hold_quantity,
                 require_sell_reversal=require_sell_reversal,
@@ -216,6 +221,7 @@ def load_config(mode_override: str | None = None, env_path: Path = ENV_PATH) -> 
     reinvestment_rate = get_dec("SPOT_VHB_REINVESTMENT_RATE", DEFAULT_REINVESTMENT_RATE)
     quote_fee_buffer_rate = get_dec("SPOT_VHB_QUOTE_FEE_BUFFER_RATE", DEFAULT_QUOTE_FEE_BUFFER_RATE)
     min_trade_usdt = get_dec("SPOT_VHB_MIN_TRADE_USDT", DEFAULT_MIN_TRADE_USDT)
+    buy_trigger_gap_usdt = get_dec("SPOT_VHB_BUY_TRIGGER_GAP_USDT", DEFAULT_BUY_TRIGGER_GAP_USDT)
     min_usdt_reserve = get_dec("SPOT_VHB_MIN_USDT_RESERVE", DEFAULT_MIN_USDT_RESERVE)
     min_hold_quantity = get_dec("SPOT_VHB_MIN_HOLD_QUANTITY", DEFAULT_MIN_HOLD_QUANTITY)
     require_sell_reversal = _parse_bool(get("SPOT_VHB_REQUIRE_SELL_REVERSAL", ""), DEFAULT_REQUIRE_SELL_REVERSAL)
@@ -227,6 +233,7 @@ def load_config(mode_override: str | None = None, env_path: Path = ENV_PATH) -> 
         reinvestment_rate=reinvestment_rate,
         quote_fee_buffer_rate=quote_fee_buffer_rate,
         min_trade_usdt=min_trade_usdt,
+        buy_trigger_gap_usdt=buy_trigger_gap_usdt,
         min_usdt_reserve=min_usdt_reserve,
         min_hold_quantity=min_hold_quantity,
         require_sell_reversal=require_sell_reversal,

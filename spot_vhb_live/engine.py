@@ -380,11 +380,12 @@ class SpotVhbEngine:
 
         if proposal is None:
             m = metrics(state, price)
+            gap = dec(state["target"]) - quantity * price
             self.notify(
                 account,
                 coin,
-                f"等待补仓条件：现价 {price}U，恒定目标 {dec(state['target']):.2f}U（高于不卖出）。\n"
-                f"当前持仓: {quantity} {coin} / 市值 {quantity * price:.2f}U\n"
+                f"等待补仓条件：现价 {price}U，恒定目标 {dec(state['target']):.2f}U（缺口≥{coin_cfg.buy_trigger_gap_usdt:.0f}U 且前阴后阳补仓，高于不卖）。\n"
+                f"当前持仓: {quantity} {coin} / 市值 {quantity * price:.2f}U（距目标缺口 {gap:+.2f}U）\n"
                 f"累计本金: {m['capital']:.2f}U | 资产总盈亏: {m['profit']:+.2f}U / {m['returnPct']:+.2f}%",
             )
             return CoinRunResult(account, coin, "hold", "未触发交易条件")

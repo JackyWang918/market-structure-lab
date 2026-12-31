@@ -177,8 +177,9 @@ def plan(
     if not 0 <= rate <= 1:
         raise ValueError("reinvestmentRate must be between 0 and 1")
     minimum = dec(raw.get("minTradeUsdt", 5))
+    buy_trigger_gap = dec(raw.get("buyTriggerGapUsdt", minimum))
     reserve = dec(raw.get("minUsdtReserve", 0))
-    if minimum < 0 or reserve < 0:
+    if minimum < 0 or buy_trigger_gap < 0 or reserve < 0:
         raise ValueError("Trade threshold/reserve cannot be negative")
 
     if rate == 0:
@@ -235,7 +236,8 @@ def plan(
     side: str | None = None
     amount = Decimal(0)
     allow_sell = bool(raw.get("allowSell", False))
-    if deviation < -minimum and buy_reversal:
+    buy_threshold = max(minimum, buy_trigger_gap)
+    if -deviation >= buy_threshold and -deviation > minimum and buy_reversal:
         side, amount = "BUY", cents(-deviation)
     elif allow_sell and quantity * price_d - target > minimum:
         if not raw.get("requireSellReversal", True) or sell_reversal:

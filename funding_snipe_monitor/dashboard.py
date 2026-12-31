@@ -2994,16 +2994,23 @@ def _render_spot_vhb_live_body(mirror_db: Path, local_db: Path) -> None:
         return
 
     sv_cfg = load_spot_vhb_config()
+    cfg_target_map = {c.coin: float(c.maintain_val) for c in sv_cfg.coins}
+    cfg_gap_map = {c.coin: float(c.buy_trigger_gap_usdt) for c in sv_cfg.coins}
+    default_trigger_gap = float(sv_cfg.coins[0].buy_trigger_gap_usdt) if sv_cfg.coins else 200.0
+    coins_label = " / ".join(c.coin for c in sv_cfg.coins) if sv_cfg.coins else "ETH / SOL"
+    total_target = sum(cfg_target_map.get(p["coin"], p["target"]) for p in data["positions"])
+
     st.caption(
         f"数据来源：{source_tag}（同步于 {fmt_ts(data['mtime_ms'])}） · 现货账户：`{data['account']}` · "
-        f"每日触发：`{sv_cfg.schedule_time} (北京时间)` · 标的：`ETH / SOL`（原 BNB 已清仓并将亏损并入 SOL）"
+        f"每日触发：`{sv_cfg.schedule_time} (北京时间)` · 标的：`{coins_label}` · "
+        f"补仓门槛：`缺口 ≥ {default_trigger_gap:.0f} U`"
     )
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric(
-        "现货总权益（持仓+账面现金）",
-        f"{data['total_equity_usd']:.2f} U",
-        f"持仓市值 {data['total_market_value_usd']:.2f} U + 账面现金 {data['total_cash_usd']:.2f} U",
+        "当前持仓总市值",
+        f"{data['total_market_value_usd']:.2f} U",
+        f"恒定目标合计 {total_target:.0f} U · {len(data['positions'])} 币",
         delta_color="off",
     )
     c2.metric(
@@ -3030,15 +3037,25 @@ def _render_spot_vhb_live_body(mirror_db: Path, local_db: Path) -> None:
     st.subheader("🪙 分币种持仓与收益明细")
     pos_table = []
     for p in data["positions"]:
+        eff_target = cfg_target_map.get(p["coin"], p["target"])
+        trigger_gap = cfg_gap_map.get(p["coin"], default_trigger_gap)
+        gap = eff_target - p["market_value"]
+        if gap >= trigger_gap:
+            status_txt = f"🟡 达标待反转 (≥{trigger_gap:.0f}U)"
+        elif gap > 0:
+            status_txt = f"⚪ 未达门槛 (<{trigger_gap:.0f}U)"
+        else:
+            status_txt = "🟢 高于目标 (不卖)"
         pos_table.append(
             {
                 "币种": p["coin"],
-                "恒定目标(U)": round(p["target"], 2),
+                "恒定目标(U)": round(eff_target, 2),
                 "持仓数量": f"{p['quantity']:.6f}",
                 "成本均价(U)": round(p["avg_cost"], 2),
                 "参考现价(U)": round(p["ref_price"], 2),
                 "持仓市值(U)": round(p["market_value"], 2),
-                "账面现金(U)": round(p["cash"], 2),
+                "距目标缺口(U)": round(gap, 2),
+                "补仓状态": status_txt,
                 "累计本金(U)": round(p["total_contributed"], 2),
                 "总盈亏(U)": round(p["total_pnl_usd"], 2),
                 "收益率": f"{p['return_pct']:+.2f}%",
@@ -3048,7 +3065,7 @@ def _render_spot_vhb_live_body(mirror_db: Path, local_db: Path) -> None:
 
     col_l, col_r = st.columns([2.2, 1.0])
     with col_l:
-        st.subheader("🧾 成交与账本变动流水")
+        st.subheader("🧾 成交流水")
         if data["trade_events"]:
             ev_table = [
                 {
@@ -3058,24 +3075,24 @@ def _render_spot_vhb_live_body(mirror_db: Path, local_db: Path) -> None:
                     "数量": f"{ev['quantity']:.6g}" if ev["quantity"] > 0 else "—",
                     "成交价(U)": f"{ev['price']:.4g}" if ev["price"] > 0 else "—",
                     "成交额(U)": round(ev["notional_usd"], 2) if ev["notional_usd"] > 0 else "—",
-                    "损益 / 变动": ev["pnl_text"],
-                    "备注": ev["note"],
                 }
                 for ev in data["trade_events"][:50]
             ]
             st.dataframe(ev_table, use_container_width=True, hide_index=True)
         else:
-            st.caption("暂无成交或并账记录。")
+            st.caption("暂无成交记录。")
     with col_r:
         st.subheader("⚙️ 现货价值维持规则")
+        sample_target = int(round(cfg_target_map.get("ETH", 1800.0)))
+        sample_trigger_mv = max(0, int(round(sample_target - default_trigger_gap)))
         st.markdown(
             f"""
             - **独立现货账户**：`{data['account']}`，与主合约账户 API 物理隔离
             - **每日定时评估**：北京时间 `{sv_cfg.schedule_time}`（UTC 00:03，日线收盘后 3 分钟）
-            - **恒定维持目标**：单币恒定价值维持（默认 `2,000 U`，不再动态上调目标）
-            - **低于补仓**：市值低于目标且差额 > `5 U`，并在日线出现「前阴后阳」反转确认时补齐差额
+            - **恒定维持目标**：单币恒定价值 `{sample_target:,} U`（不再动态上调目标）
+            - **低于补仓**：市值低于目标且 **缺口 ≥ `{default_trigger_gap:.0f} U`**（即市值 ≤ `{sample_trigger_mv:,} U`），并在日线出现「前阴后阳」反转确认时补齐至 `{sample_target:,} U`
             - **高于不卖出**：市值高于目标时只持有不卖出
-            - **单币总盈亏**：按全周期账本口径计算（`持仓市值 + 账面现金 - 累计投入本金`）
+            - **单币总盈亏**：按全周期账本口径计算
             """
         )
 

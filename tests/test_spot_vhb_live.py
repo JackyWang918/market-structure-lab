@@ -692,23 +692,31 @@ class TestConfigExchangeAndCli:
         assert "已兑现" not in out
 
     def test_simplified_constant_target_buy_only_behavior(self, tmp_path: Path, monkeypatch):
-        """默认配置：恒定 2000U、不提高目标、低于前阴后阳补仓、高于不卖出、通知无已兑现。"""
+        """默认配置：恒定 1800U、缺口≥200U 且前阴后阳补仓、高于不卖出、通知无已兑现。"""
         env_file = tmp_path / ".env"
         env_file.write_text("", encoding="utf-8")
-        for k in ("SPOT_VHB_COINS", "SPOT_VHB_REINVESTMENT_RATE", "SPOT_VHB_ALLOW_SELL"):
+        for k in (
+            "SPOT_VHB_COINS",
+            "SPOT_VHB_REINVESTMENT_RATE",
+            "SPOT_VHB_ALLOW_SELL",
+            "SPOT_VHB_BUY_TRIGGER_GAP_USDT",
+        ):
             monkeypatch.delenv(k, raising=False)
         default_cfg = load_config(env_path=env_file)
-        assert [(c.coin, c.maintain_val, c.reinvestment_rate, c.allow_sell) for c in default_cfg.coins] == [
-            ("ETH", Decimal("2000"), Decimal("0"), False),
-            ("SOL", Decimal("2000"), Decimal("0"), False),
+        assert [
+            (c.coin, c.maintain_val, c.buy_trigger_gap_usdt, c.reinvestment_rate, c.allow_sell)
+            for c in default_cfg.coins
+        ] == [
+            ("ETH", Decimal("1800"), Decimal("200"), Decimal("0"), False),
+            ("SOL", Decimal("1800"), Decimal("200"), Decimal("0"), False),
         ]
 
-        # 1) 高于目标 2000U 时不卖出（即使出现卖出反转）
+        # 1) 高于目标 1800U 时不卖出（即使出现卖出反转）
         sell_rows = make_daily_rows()
         sell_rows[-3][1], sell_rows[-3][4] = "90", "105"  # previous 阳线
         sell_rows[-2][1], sell_rows[-2][4] = "105", "95"  # current 阴线（卖出反转）
         sell_rows[-1][4] = "100"
-        coin_cfg = CoinConfig(coin="ETH", maintain_val=Decimal("2000"))
+        coin_cfg = CoinConfig(coin="ETH", maintain_val=Decimal("1800"))
         client_high = FakeSpotClient(quantity="25", cash="400", rows=sell_rows)
         engine_high, store_high, _, msgs_high = _make_engine(
             tmp_path / "high", client=client_high, coins=(coin_cfg,)
@@ -719,11 +727,23 @@ class TestConfigExchangeAndCli:
         res_high = engine_high.run_coin("honey", coin_cfg)
         assert res_high.status == "hold"
         assert client_high.calls == 0
-        assert store_high.read("honey", "ETH")["target"] == "2000"
+        assert store_high.read("honey", "ETH")["target"] == "1800"
         assert all("已兑现" not in m for m in msgs_high)
 
-        # 2) 低于目标 2000U 且前阴后阳时补仓至 2000U，目标保持恒定 2000U
-        client_low = FakeSpotClient(quantity="20", cash="500")  # 20 * 80 = 1600U < 2000U，缺口 400U
+        # 2) 低于目标但缺口 < 200U（21 * 80 = 1680U，缺口 120U < 200U），即使前阴后阳也不补仓
+        client_small_gap = FakeSpotClient(quantity="21", cash="500")
+        engine_small, store_small, _, _ = _make_engine(
+            tmp_path / "small_gap", client=client_small_gap, coins=(coin_cfg,)
+        )
+        old_st_small = funded_profit_state()
+        old_st_small["target"] = "1500"
+        store_small.save("honey", "ETH", old_st_small)
+        res_small = engine_small.run_coin("honey", coin_cfg)
+        assert res_small.status == "hold"
+        assert client_small_gap.calls == 0
+
+        # 3) 低于目标且缺口 >= 200U（20 * 80 = 1600U，缺口 200U）+ 前阴后阳 -> 补仓至 1800U，目标保持恒定 1800U
+        client_low = FakeSpotClient(quantity="20", cash="500")
         engine_low, store_low, _, msgs_low = _make_engine(
             tmp_path / "low", client=client_low, coins=(coin_cfg,)
         )
@@ -733,5 +753,5 @@ class TestConfigExchangeAndCli:
         res_low = engine_low.run_coin("honey", coin_cfg)
         assert res_low.status == "filled"
         assert client_low.calls == 1
-        assert store_low.read("honey", "ETH")["target"] == "2000"
+        assert store_low.read("honey", "ETH")["target"] == "1800"
         assert all("已兑现" not in m for m in msgs_low)
