@@ -55,6 +55,8 @@ load_eth_pulse_config = _eth_pulse_cfg_mod.load_config
 H3B_MR_LOCAL_DB = _h3b_mr_cfg_mod.DB_PATH
 load_h3b_mr_config = _h3b_mr_cfg_mod.load_config
 PAIRS_LOCAL_DB = _pairs_cfg_mod.DB_PATH
+PAIRS_UNIVERSE = _pairs_cfg_mod.PAIRS
+PAIRS_SYMBOLS = _pairs_cfg_mod.SYMBOLS
 PairsSimConfig = _pairs_cfg_mod.PairsSimConfig
 MULTI_MM_LOCAL_DB = _multi_mm_cfg_mod.DB_PATH
 MULTI_MM_INIT_CAP = float(_multi_mm_cfg_mod.INITIAL_CAPITAL_PER_COIN)
@@ -1341,9 +1343,11 @@ def _render_donchian_short_body(mirror_db: Path, local_db: Path) -> None:
 def _render_pairs_sim_body(mirror_db: Path, local_db: Path) -> None:
     db_path = mirror_db if mirror_db.is_file() else local_db
     source_tag = "🇸🇬 新加坡镜像" if db_path == mirror_db else "💻 本地模拟库"
+    n_pairs = len(PAIRS_UNIVERSE)
+    n_syms = len(PAIRS_SYMBOLS)
     if not db_path.is_file():
         st.info(
-            "尚未检测到「12对配对·SG模拟」数据库。请点击右上角「🔄 同步新加坡数据」拉取新加坡镜像，"
+            f"尚未检测到「{n_pairs}对配对·SG模拟」数据库。请点击右上角「🔄 同步新加坡数据」拉取新加坡镜像，"
             "或在本地运行 `uv run python -m pairs_micro_sim run`。"
         )
         return
@@ -1393,7 +1397,7 @@ def _render_pairs_sim_body(mirror_db: Path, local_db: Path) -> None:
     avg_lr = float(la_last.get("avg_leg_risk_bps", 0.0))
 
     st.caption(
-        f"数据源：{source_tag}（`{db_path.name}`）｜标的就绪：`{live.get('ready_symbols', '—')}/{live.get('total_symbols', 19)}`（`{live.get('total_pairs', 12)} 对`）"
+        f"数据源：{source_tag}（`{db_path.name}`）｜标的就绪：`{live.get('ready_symbols', '—')}/{live.get('total_symbols', n_syms)}`（`{live.get('total_pairs', n_pairs)} 对`）"
         f"｜累计推送：盘口 `{int(live.get('book_msgs', 0)):,}` · 5m收盘 `{int(live.get('kline_closes', 0)):,}`"
         f"｜最近快照：`{_fmt_iso_bj(rt_updated) if rt_updated else '—'}`"
     )
@@ -1425,7 +1429,7 @@ def _render_pairs_sim_body(mirror_db: Path, local_db: Path) -> None:
         f"A费 -{float(la_last.get('total_fees', 0.0)):.2f} U · B费 -{float(lb_last.get('total_fees', 0.0)):.2f} U",
     )
 
-    t1, t2, t3 = st.tabs(["📈 A/B 净值曲线与指标对比", "📡 12对实时偏离榜 & Maker 统计", "🧾 已平仓配对流水"])
+    t1, t2, t3 = st.tabs(["📈 A/B 净值曲线与指标对比", f"📡 {n_pairs}对实时偏离榜 & Maker 统计", "🧾 已平仓配对流水"])
 
     with t1:
         if la_snaps or lb_snaps:
@@ -1531,10 +1535,11 @@ def _render_pairs_sim_body(mirror_db: Path, local_db: Path) -> None:
                 st.dataframe(m_table, use_container_width=True, hide_index=True)
 
         with col_r:
-            st.subheader("⚙️ 12 对全池配对规则")
+            pairs_list_md = "、".join(f"`{a[:-4]}/{b[:-4]}`" for a, b, _ in PAIRS_UNIVERSE)
+            st.subheader(f"⚙️ {n_pairs} 对全池配对规则")
             st.markdown(
                 f"""
-                - **无偏 12 对全池**：Tier 1（`XRP/XLM`、`ARB/OP`、`SUI/APT`、`DOGE/1000SHIB`、`DOGE/1000PEPE`）+ Tier 2（`ETH/LDO`、`AAVE/UNI`、`ETH/SOL`、`BTC/ETH`、`SOL/SUI`、`AVAX/NEAR`、`WIF/1000BONK`）
+                - **{n_pairs} 对全池（{n_syms} 标的）**：{pairs_list_md}
                 - **信号与对冲**：`5m 12h`（`{p_cfg.window_bars}` 根）滚动 `vol_parity`（`β = σ_A/σ_B`），`Z ≥ {p_cfg.entry_z:.1f}` 且 `MinMove ≥ {p_cfg.min_expected_move*100:.2f}%`
                 - **资金与风控**：每账本 `{p_cfg.initial_capital:.0f} U`，单笔总名义 `{p_cfg.gross_notional:.0f} U`，最多 `{p_cfg.max_concurrent_pairs}` 对并发；无 `Z_STOP`，硬止损 **`-{p_cfg.hard_stop_pct*100:.1f}%`**（冷却 `{p_cfg.cooldown_sec/60:.0f}m`），最长持仓 **`{p_cfg.max_hold_sec/3600:.0f}h`**
                 - **盘口执行与性能**：高波腿 Post-Only Maker（对手价穿透成交，`{p_cfg.maker_timeout_sec:.0f}s` 超时或 Z 衰减撤单）→ 成交后 **`{p_cfg.hedge_delay_ms}ms`** 延迟对冲并记录腿险；空仓节流 `{p_cfg.flat_eval_throttle_ms}ms`（挂单/持仓 0 节流）
@@ -3657,9 +3662,10 @@ def main() -> None:
         else:
             _render_live_body(cfg, VPS_MIRROR_DB)
     else:
+        n_pairs = len(PAIRS_UNIVERSE)
         sim_choice = st.radio(
             "模拟策略",
-            ["📊 截面动量", "🔗 12对配对", "⚖️ 6币轻量做市"],
+            ["📊 截面动量", f"🔗 {n_pairs}对配对", "⚖️ 6币轻量做市"],
             horizontal=True,
             label_visibility="collapsed",
             key="dashboard_sim_strategy",
@@ -3668,7 +3674,7 @@ def main() -> None:
             if sim_choice.startswith("📊"):
                 st.title("🧪 模拟盘 · 截面动量")
             elif sim_choice.startswith("🔗"):
-                st.title("🧪 模拟盘 · 12 对配对")
+                st.title(f"🧪 模拟盘 · {n_pairs} 对配对")
             else:
                 st.title("🧪 模拟盘 · 6 币轻量做市")
 

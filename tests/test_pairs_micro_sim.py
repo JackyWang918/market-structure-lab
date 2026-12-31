@@ -49,9 +49,9 @@ def _seed_pair_tracker(
     return tracker, last_ts
 
 
-def test_universe_has_12_pairs_and_19_symbols() -> None:
-    assert len(PAIRS) == 12
-    assert len(SYMBOLS) == 19
+def test_universe_has_22_pairs_and_27_symbols() -> None:
+    assert len(PAIRS) == 22
+    assert len(SYMBOLS) == 27
 
 
 def test_tracker_vol_parity_signal_and_higher_vol_leg() -> None:
@@ -189,6 +189,7 @@ def test_ledger_b_kline_taker_entry_hard_stop_and_cooldown() -> None:
 
 def test_default_optimized_risk_params() -> None:
     cfg = PairsSimConfig()
+    assert cfg.max_concurrent_pairs == 6
     assert cfg.hard_stop_pct == 0.012
     assert cfg.max_hold_sec == 28800.0
     assert cfg.cooldown_sec == 7200.0

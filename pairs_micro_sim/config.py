@@ -1,4 +1,4 @@
-"""Configuration for 12-pair real-time orderbook Maker pairs simulator."""
+"""Configuration for 22-pair real-time orderbook Maker pairs simulator."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ FAPI_BASE = "https://fapi.binance.com"
 WS_PUBLIC_BASE = "wss://fstream.binance.com/public/stream"
 WS_MARKET_BASE = "wss://fstream.binance.com/market/stream"
 
-# Full 12-pair unbiased universe (Tier 1 + Tier 2, zero survivor cherry-picking)
+# Full 22-pair universe (12 baseline + 10 screened high-liquidity fast-reverting pairs)
 PAIRS: tuple[tuple[str, str, str], ...] = (
     ("XRPUSDT", "XLMUSDT", "Payment"),
     ("ARBUSDT", "OPUSDT", "ETH_L2"),
@@ -27,6 +27,16 @@ PAIRS: tuple[tuple[str, str, str], ...] = (
     ("SOLUSDT", "SUIUSDT", "Next_L1"),
     ("AVAXUSDT", "NEARUSDT", "Alt_L1"),
     ("WIFUSDT", "1000BONKUSDT", "Sol_Meme"),
+    ("BNBUSDT", "ETHUSDT", "Exchange_L1"),
+    ("LINKUSDT", "AAVEUSDT", "DeFi_Blue"),
+    ("LINKUSDT", "AVAXUSDT", "Infra_L1"),
+    ("AVAXUSDT", "DOTUSDT", "Old_L1_B"),
+    ("ADAUSDT", "DOTUSDT", "Old_L1_A"),
+    ("ADAUSDT", "XRPUSDT", "Old_Cap"),
+    ("INJUSDT", "SEIUSDT", "Orderbook_L1"),
+    ("SEIUSDT", "SUIUSDT", "Fast_L1"),
+    ("SOLUSDT", "AVAXUSDT", "Alt_Major"),
+    ("LTCUSDT", "BCHUSDT", "POW_Pay"),
 )
 
 SYMBOLS: tuple[str, ...] = tuple(sorted({s for a, b, _ in PAIRS for s in (a, b)}))
@@ -54,9 +64,9 @@ class PairsSimConfig:
 
     initial_capital: float = INITIAL_CAPITAL
     gross_notional: float = GROSS_NOTIONAL
-    max_concurrent_pairs: int = 3
+    max_concurrent_pairs: int = 6
     window_bars: int = 144            # 12h of 5m closed bars
-    entry_z: float = 3.5              # Z >= 3.5 gives ~2-4 signals/day across 12 pairs
+    entry_z: float = 3.5              # Z >= 3.5 gives ~4-7 signals/day across 22 pairs
     exit_z: float = 0.0               # Revert to spread mean
     min_expected_move: float = 0.006  # Min gross return >= 0.60% on 1,000 U
     hard_stop_pct: float = 0.012      # -1.2% hard stop on 1,000 U gross (-12 U, down from -20 U)
