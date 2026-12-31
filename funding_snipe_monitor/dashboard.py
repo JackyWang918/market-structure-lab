@@ -2999,7 +2999,7 @@ def _render_spot_vhb_live_body(mirror_db: Path, local_db: Path) -> None:
         f"每日触发：`{sv_cfg.schedule_time} (北京时间)` · 标的：`ETH / SOL`（原 BNB 已清仓并将亏损并入 SOL）"
     )
 
-    c1, c2, c3, c4, c5 = st.columns(5)
+    c1, c2, c3, c4 = st.columns(4)
     c1.metric(
         "现货总权益（持仓+账面现金）",
         f"{data['total_equity_usd']:.2f} U",
@@ -3018,12 +3018,6 @@ def _render_spot_vhb_live_body(mirror_db: Path, local_db: Path) -> None:
         f"{data['return_pct']:+.2f}%",
     )
     c4.metric(
-        "累计已兑现损益",
-        f"{data['realized_pnl_usd']:+.2f} U",
-        f"当前浮盈 {data['est_unreal_pnl_usd']:+.2f} U",
-        delta_color="off",
-    )
-    c5.metric(
         "累计成交 / 待核对",
         f"{data['closed_count']} 笔",
         f"待核对 {len(data['pending_orders'])} 笔",
@@ -3036,27 +3030,18 @@ def _render_spot_vhb_live_body(mirror_db: Path, local_db: Path) -> None:
     st.subheader("🪙 分币种持仓与收益明细")
     pos_table = []
     for p in data["positions"]:
-        cyc = p["cycle"]
-        cyc_str = (
-            f"第{cyc.get('id')}轮·档位{int(cyc.get('nextStage', 0)) + 1}/5 (水位 {float(cyc.get('waterline', 0)):.2f})"
-            if isinstance(cyc, dict)
-            else "未触发低位分档"
-        )
         pos_table.append(
             {
                 "币种": p["coin"],
-                "永久目标(U)": round(p["target"], 2),
+                "恒定目标(U)": round(p["target"], 2),
                 "持仓数量": f"{p['quantity']:.6f}",
                 "成本均价(U)": round(p["avg_cost"], 2),
                 "参考现价(U)": round(p["ref_price"], 2),
                 "持仓市值(U)": round(p["market_value"], 2),
                 "账面现金(U)": round(p["cash"], 2),
                 "累计本金(U)": round(p["total_contributed"], 2),
-                "已兑现(U)": round(p["realized_pnl_usd"], 2),
-                "当前浮盈(U)": round(p["unrealized_pnl_usd"], 2),
                 "总盈亏(U)": round(p["total_pnl_usd"], 2),
                 "收益率": f"{p['return_pct']:+.2f}%",
-                "水位周期": cyc_str,
             }
         )
     st.dataframe(pos_table, use_container_width=True, hide_index=True)
@@ -3087,10 +3072,10 @@ def _render_spot_vhb_live_body(mirror_db: Path, local_db: Path) -> None:
             f"""
             - **独立现货账户**：`{data['account']}`，与主合约账户 API 物理隔离
             - **每日定时评估**：北京时间 `{sv_cfg.schedule_time}`（UTC 00:03，日线收盘后 3 分钟）
-            - **水位线**：近 `365` 根连续已收盘日 K 收盘价中位数
-            - **低位分档加目标**：跌破水位线 `95%` 且已兑现利润为正时，分 5 档（`95%/85%/75%/65%/55%`）将 `50%` 利润再投入并永久提高目标
-            - **不对称卖出**：超目标且出现卖出反转（前阳后阴）时按涨幅阶梯降低卖出比例
-            - **现金核对保护**：现货 `USDT` 低于策略现金账面时暂停交易并提醒核对
+            - **恒定维持目标**：单币恒定价值维持（默认 `2,000 U`，不再动态上调目标）
+            - **低于补仓**：市值低于目标且差额 > `5 U`，并在日线出现「前阴后阳」反转确认时补齐差额
+            - **高于不卖出**：市值高于目标时只持有不卖出
+            - **单币总盈亏**：按全周期账本口径计算（`持仓市值 + 账面现金 - 累计投入本金`）
             """
         )
 
@@ -3147,8 +3132,8 @@ def _render_eth_pulse_live_body(mirror_db: Path, local_db: Path) -> None:
         f"日线：{last_run.get('daily_direction') or '—'}" if last_run else "—",
     )
 
-    t1, t2, t3 = st.tabs(["📈 收益曲线与开平仓记录", "📌 当前持仓与运行状态", "📋 1h 扫描日志与策略规则"])
-    with t1:
+    t_pos, t_pnl, t_log = st.tabs(["📌 当前持仓与运行状态", "📈 收益曲线与开平仓记录", "📋 1h 扫描日志与策略规则"])
+    with t_pnl:
         rts = data["round_trips"]
         if rts:
             xs = [
@@ -3212,7 +3197,7 @@ def _render_eth_pulse_live_body(mirror_db: Path, local_db: Path) -> None:
         else:
             st.caption("暂无实盘订单记录。")
 
-    with t2:
+    with t_pos:
         ap = data["active_pos"]
         if ap:
             side_raw = str(ap.get("side") or ap.get("direction") or "").upper()
@@ -3330,7 +3315,7 @@ def _render_eth_pulse_live_body(mirror_db: Path, local_db: Path) -> None:
                 w3.metric("启动时间", _fmt_iso_bj(str(wi.get("started_at") or "")) if wi.get("started_at") else "—")
                 w4.metric("最近心跳", _fmt_iso_bj(str(hb.get("time") or "")) if hb.get("time") else "—")
 
-    with t3:
+    with t_log:
         col_l, col_r = st.columns([3.2, 1.8])
         with col_l:
             st.subheader("最近 1h 评估日志")

@@ -321,7 +321,14 @@ def _make_engine(
     db_path = tmp_path / "spot_vhb.sqlite3"
     store = StateStore(db_path)
     fake_client = client or FakeSpotClient()
-    coin_cfgs = coins or (CoinConfig(coin="ETH", maintain_val=Decimal("1000"), max_maintain_val=Decimal("1000")),)
+    coin_cfgs = coins or (
+        CoinConfig(
+            coin="ETH",
+            maintain_val=Decimal("1000"),
+            max_maintain_val=Decimal("1000"),
+            reinvestment_rate=Decimal("0.5"),
+        ),
+    )
     cfg = RuntimeConfig(
         mode=mode,
         account="honey",
@@ -499,7 +506,7 @@ class TestEngineLiveFlow:
         cfg = RuntimeConfig(
             mode="LIVE",
             account="honey",
-            coins=(CoinConfig(coin="ETH", maintain_val=Decimal("1000")),),
+            coins=(CoinConfig(coin="ETH", maintain_val=Decimal("1000"), reinvestment_rate=Decimal("0.5")),),
             wecom_webhook_url="https://example.invalid/webhook?key=secret-webhook-token",
             db_path=db_path,
         )
@@ -528,6 +535,7 @@ class TestEngineLiveFlow:
         coin_cfg = CoinConfig(
             coin="ETH",
             maintain_val=Decimal("1000"),
+            allow_sell=True,
             require_sell_reversal=False,
             no_sell_reversal_ratio=Decimal("1"),
             sell_ratio_steps=((Decimal("0"), Decimal("1")),),
@@ -550,6 +558,7 @@ class TestEngineLiveFlow:
         coin_cfg = CoinConfig(
             coin="ETH",
             maintain_val=Decimal("1000"),
+            allow_sell=True,
             require_sell_reversal=False,
         )
         client = FakeSpotClient(quantity="20", cash="400")
@@ -680,3 +689,49 @@ class TestConfigExchangeAndCli:
         assert "ETH" in out
         assert "1000.00" in out
         assert "opening_mark" in out
+        assert "已兑现" not in out
+
+    def test_simplified_constant_target_buy_only_behavior(self, tmp_path: Path, monkeypatch):
+        """默认配置：恒定 2000U、不提高目标、低于前阴后阳补仓、高于不卖出、通知无已兑现。"""
+        env_file = tmp_path / ".env"
+        env_file.write_text("", encoding="utf-8")
+        for k in ("SPOT_VHB_COINS", "SPOT_VHB_REINVESTMENT_RATE", "SPOT_VHB_ALLOW_SELL"):
+            monkeypatch.delenv(k, raising=False)
+        default_cfg = load_config(env_path=env_file)
+        assert [(c.coin, c.maintain_val, c.reinvestment_rate, c.allow_sell) for c in default_cfg.coins] == [
+            ("ETH", Decimal("2000"), Decimal("0"), False),
+            ("SOL", Decimal("2000"), Decimal("0"), False),
+        ]
+
+        # 1) 高于目标 2000U 时不卖出（即使出现卖出反转）
+        sell_rows = make_daily_rows()
+        sell_rows[-3][1], sell_rows[-3][4] = "90", "105"  # previous 阳线
+        sell_rows[-2][1], sell_rows[-2][4] = "105", "95"  # current 阴线（卖出反转）
+        sell_rows[-1][4] = "100"
+        coin_cfg = CoinConfig(coin="ETH", maintain_val=Decimal("2000"))
+        client_high = FakeSpotClient(quantity="25", cash="400", rows=sell_rows)
+        engine_high, store_high, _, msgs_high = _make_engine(
+            tmp_path / "high", client=client_high, coins=(coin_cfg,)
+        )
+        old_st = funded_profit_state()
+        old_st["target"] = "1500"
+        store_high.save("honey", "ETH", old_st)
+        res_high = engine_high.run_coin("honey", coin_cfg)
+        assert res_high.status == "hold"
+        assert client_high.calls == 0
+        assert store_high.read("honey", "ETH")["target"] == "2000"
+        assert all("已兑现" not in m for m in msgs_high)
+
+        # 2) 低于目标 2000U 且前阴后阳时补仓至 2000U，目标保持恒定 2000U
+        client_low = FakeSpotClient(quantity="20", cash="500")  # 20 * 80 = 1600U < 2000U，缺口 400U
+        engine_low, store_low, _, msgs_low = _make_engine(
+            tmp_path / "low", client=client_low, coins=(coin_cfg,)
+        )
+        old_st2 = funded_profit_state()
+        old_st2["target"] = "1500"
+        store_low.save("honey", "ETH", old_st2)
+        res_low = engine_low.run_coin("honey", coin_cfg)
+        assert res_low.status == "filled"
+        assert client_low.calls == 1
+        assert store_low.read("honey", "ETH")["target"] == "2000"
+        assert all("已兑现" not in m for m in msgs_low)

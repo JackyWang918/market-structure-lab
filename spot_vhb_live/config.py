@@ -24,11 +24,12 @@ DISPLAY_ZONE = ZoneInfo("Asia/Shanghai")
 
 MANAGED_COINS: tuple[str, ...] = ("ETH", "SOL", "BNB")
 DEFAULT_ACCOUNT = "honey"
-DEFAULT_COINS_SPEC = "ETH:1500,SOL:1500"
+DEFAULT_COINS_SPEC = "ETH:2000,SOL:2000"
 DEFAULT_SCHEDULE_TIME = "08:03"  # 北京时间 08:03 = UTC 00:03（日线收盘后 3 分钟）
 
 DEFAULT_WATERLINE_DAYS = 365
-DEFAULT_REINVESTMENT_RATE = Decimal("0.5")
+DEFAULT_REINVESTMENT_RATE = Decimal("0")
+DEFAULT_ALLOW_SELL = False
 DEFAULT_QUOTE_FEE_BUFFER_RATE = Decimal("0.001")
 DEFAULT_MIN_TRADE_USDT = Decimal("5")
 DEFAULT_MIN_USDT_RESERVE = Decimal("0")
@@ -59,6 +60,7 @@ class CoinConfig:
     min_usdt_reserve: Decimal = DEFAULT_MIN_USDT_RESERVE
     min_hold_quantity: Decimal = DEFAULT_MIN_HOLD_QUANTITY
     require_sell_reversal: bool = DEFAULT_REQUIRE_SELL_REVERSAL
+    allow_sell: bool = DEFAULT_ALLOW_SELL
     no_sell_reversal_ratio: Decimal = DEFAULT_NO_SELL_REVERSAL_RATIO
     sell_reversal_boost: Decimal = DEFAULT_SELL_REVERSAL_BOOST
     sell_ratio_steps: tuple[tuple[Decimal, Decimal], ...] = DEFAULT_SELL_RATIO_STEPS
@@ -79,6 +81,7 @@ class CoinConfig:
             "minUsdtReserve": self.min_usdt_reserve,
             "minHoldQuantity": self.min_hold_quantity,
             "requireSellReversal": self.require_sell_reversal,
+            "allowSell": self.allow_sell,
             "noSellReversalRatio": self.no_sell_reversal_ratio,
             "sellReversalBoost": self.sell_reversal_boost,
             "sellRatioSteps": [
@@ -150,6 +153,7 @@ def parse_coins_spec(
     min_usdt_reserve: Decimal = DEFAULT_MIN_USDT_RESERVE,
     min_hold_quantity: Decimal = DEFAULT_MIN_HOLD_QUANTITY,
     require_sell_reversal: bool = DEFAULT_REQUIRE_SELL_REVERSAL,
+    allow_sell: bool = DEFAULT_ALLOW_SELL,
 ) -> tuple[CoinConfig, ...]:
     text = (raw or DEFAULT_COINS_SPEC).strip()
     items: list[CoinConfig] = []
@@ -182,6 +186,7 @@ def parse_coins_spec(
                 min_usdt_reserve=min_usdt_reserve,
                 min_hold_quantity=min_hold_quantity,
                 require_sell_reversal=require_sell_reversal,
+                allow_sell=allow_sell,
             )
         )
     if not items:
@@ -214,6 +219,7 @@ def load_config(mode_override: str | None = None, env_path: Path = ENV_PATH) -> 
     min_usdt_reserve = get_dec("SPOT_VHB_MIN_USDT_RESERVE", DEFAULT_MIN_USDT_RESERVE)
     min_hold_quantity = get_dec("SPOT_VHB_MIN_HOLD_QUANTITY", DEFAULT_MIN_HOLD_QUANTITY)
     require_sell_reversal = _parse_bool(get("SPOT_VHB_REQUIRE_SELL_REVERSAL", ""), DEFAULT_REQUIRE_SELL_REVERSAL)
+    allow_sell = _parse_bool(get("SPOT_VHB_ALLOW_SELL", ""), DEFAULT_ALLOW_SELL)
 
     coins = parse_coins_spec(
         get("SPOT_VHB_COINS", DEFAULT_COINS_SPEC),
@@ -224,6 +230,7 @@ def load_config(mode_override: str | None = None, env_path: Path = ENV_PATH) -> 
         min_usdt_reserve=min_usdt_reserve,
         min_hold_quantity=min_hold_quantity,
         require_sell_reversal=require_sell_reversal,
+        allow_sell=allow_sell,
     )
 
     schedule_time = parse_schedule_time(get("SPOT_VHB_SCHEDULE_TIME", DEFAULT_SCHEDULE_TIME))

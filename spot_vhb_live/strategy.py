@@ -173,13 +173,19 @@ def plan(
     signal = int(current[0])
     if updated["lastSignal"] is not None and signal <= updated["lastSignal"]:
         return updated, None
-    rate = dec(raw.get("reinvestmentRate", "0.5"))
+    rate = dec(raw.get("reinvestmentRate", "0"))
     if not 0 <= rate <= 1:
         raise ValueError("reinvestmentRate must be between 0 and 1")
     minimum = dec(raw.get("minTradeUsdt", 5))
     reserve = dec(raw.get("minUsdtReserve", 0))
     if minimum < 0 or reserve < 0:
         raise ValueError("Trade threshold/reserve cannot be negative")
+
+    if rate == 0:
+        cfg_target = raw.get("maintainVal")
+        if cfg_target is not None and dec(cfg_target) > 0:
+            updated["target"] = str(dec(cfg_target))
+        updated["cycle"] = None
 
     target, quantity = dec(updated["target"]), dec(updated["quantity"])
     allowance = max(
@@ -228,9 +234,10 @@ def plan(
     deviation = quantity * price_d - desired_target
     side: str | None = None
     amount = Decimal(0)
+    allow_sell = bool(raw.get("allowSell", False))
     if deviation < -minimum and buy_reversal:
         side, amount = "BUY", cents(-deviation)
-    elif quantity * price_d - target > minimum:
+    elif allow_sell and quantity * price_d - target > minimum:
         if not raw.get("requireSellReversal", True) or sell_reversal:
             side, amount = "SELL", cents((quantity * price_d - target) * dec(sell_ratio))
             increment = Decimal(0)

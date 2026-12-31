@@ -55,11 +55,10 @@ def cmd_status(cfg: RuntimeConfig, *, refresh: bool = True) -> None:
         total_equity = Decimal(0)
         total_capital = Decimal(0)
         total_cash = Decimal(0)
-        total_realized = Decimal(0)
         total_profit = Decimal(0)
         print(
-            f"{'币种':5s} {'永久目标U':>9s} {'持仓数量':>12s} {'参考价U':>10s} {'市值U':>9s} "
-            f"{'账面现金U':>9s} {'已兑现U':>9s} {'总盈亏U':>10s} {'收益率':>8s} {'末次动作':>8s} {'信号日':>10s}"
+            f"{'币种':5s} {'恒定目标U':>9s} {'持仓数量':>12s} {'参考价U':>10s} {'市值U':>9s} "
+            f"{'账面现金U':>9s} {'总盈亏U':>10s} {'收益率':>8s} {'末次动作':>8s} {'信号日':>10s}"
         )
         for _, coin, st in positions:
             ref_price = live_prices.get(coin) or dec(st.get("lastPrice") or st.get("openingPrice") or 0)
@@ -68,17 +67,15 @@ def cmd_status(cfg: RuntimeConfig, *, refresh: bool = True) -> None:
                 "capital": dec(st["totalContributed"]),
                 "profit": Decimal(0),
                 "returnPct": Decimal(0),
-                "realized": dec(st["realizedProfit"]),
             }
             mv = dec(st["quantity"]) * ref_price
             total_equity += m["equity"]
             total_capital += m["capital"]
             total_cash += dec(st["cash"])
-            total_realized += m["realized"]
             total_profit += m["profit"]
             print(
                 f"{coin:5s} {dec(st['target']):9.2f} {dec(st['quantity']):12.6f} {ref_price:10.2f} "
-                f"{mv:9.2f} {dec(st['cash']):9.2f} {m['realized']:+9.2f} "
+                f"{mv:9.2f} {dec(st['cash']):9.2f} "
                 f"{m['profit']:+10.2f} {m['returnPct']:+7.2f}% "
                 f"{str(st.get('lastAction') or '-'):>8s} {_fmt_ms(st.get('lastSignal')):>10s}"
             )
@@ -86,8 +83,7 @@ def cmd_status(cfg: RuntimeConfig, *, refresh: bool = True) -> None:
         print("-" * 104)
         print(
             f"合计 | 总权益: {total_equity:.2f}U (含策略现金账面 {total_cash:.2f}U) | "
-            f"累计本金: {total_capital:.2f}U | 累计已兑现: {total_realized:+.2f}U | "
-            f"总盈亏: {total_profit:+.2f}U ({ret_pct:+.2f}%)"
+            f"累计本金: {total_capital:.2f}U | 总盈亏: {total_profit:+.2f}U ({ret_pct:+.2f}%)"
         )
 
     if pendings:

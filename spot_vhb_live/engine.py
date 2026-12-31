@@ -248,13 +248,10 @@ class SpotVhbEngine:
                 coin,
                 f"{outcome}: {pending['side']} / {order['status']}\n"
                 f"成交数量: {order.get('executedQty', 0)}\n"
-                f"永久维持目标: {dec(state['target']):.2f}U\n"
-                f"剩余持仓成本: {dec(state['costBasis']):.2f}U\n"
-                f"水位线: {dec(pending['waterline']):.4f}U\n"
-                f"累计已兑现收益（含持仓减少损失）: {m['realized']:.2f}U\n"
-                f"已加入目标的利润: {dec(state['profitAllocated']):.2f}U\n"
+                f"恒定目标: {dec(state['target']):.2f}U\n"
+                f"当前持仓: {dec(state['quantity'])} {coin}\n"
                 f"累计本金: {m['capital']:.2f}U\n"
-                f"资产总盈亏（含外部转入转出）: {m['profit']:+.2f}U / {m['returnPct']:+.2f}%",
+                f"资产总盈亏: {m['profit']:+.2f}U / {m['returnPct']:+.2f}%",
             )
         return True
 
@@ -306,12 +303,16 @@ class SpotVhbEngine:
                 account,
                 coin,
                 f"以当前为起点建账: {quantity} {coin} × {price}U\n"
-                f"起始本金: {dec(state['totalContributed']):.2f}U；历史利润归零。\n"
-                f"维持目标: {dec(state['target']):.2f}U；利润再投入比例: {coin_cfg.reinvestment_rate * 100:.0f}%",
+                f"起始本金: {dec(state['totalContributed']):.2f}U\n"
+                f"恒定目标: {dec(state['target']):.2f}U（低于补仓，高于不卖出）",
             )
 
         changed_quantity = quantity != dec(state["quantity"])
         state = mark_quantity(state, quantity)
+        if coin_cfg.reinvestment_rate == 0 and dec(state["target"]) != dec(coin_cfg.maintain_val):
+            state["target"] = str(dec(coin_cfg.maintain_val))
+            state["cycle"] = None
+            changed_quantity = True
         if changed_quantity and not dry_run:
             self.store.save(account, coin, state, "wallet_quantity_mark")
 
@@ -382,10 +383,9 @@ class SpotVhbEngine:
             self.notify(
                 account,
                 coin,
-                f"等待交易条件：价格 {price}U，水位线 {line:.4f}U，永久目标 {dec(state['target']):.2f}U。\n"
-                f"实际持仓: {quantity} {coin} / 市值 {quantity * price:.2f}U\n"
-                f"已兑现收益（含持仓减少损失） {m['realized']:.2f}U，已加入目标 {dec(state['profitAllocated']):.2f}U。\n"
-                f"资产总盈亏（含外部转入转出）: {m['profit']:+.2f}U / {m['returnPct']:+.2f}%",
+                f"等待补仓条件：现价 {price}U，恒定目标 {dec(state['target']):.2f}U（高于不卖出）。\n"
+                f"当前持仓: {quantity} {coin} / 市值 {quantity * price:.2f}U\n"
+                f"累计本金: {m['capital']:.2f}U | 资产总盈亏: {m['profit']:+.2f}U / {m['returnPct']:+.2f}%",
             )
             return CoinRunResult(account, coin, "hold", "未触发交易条件")
 
@@ -393,8 +393,7 @@ class SpotVhbEngine:
             self.notify(
                 account,
                 coin,
-                f"模拟计划（未下单、未提高目标）：{proposal['side']} {proposal['amount']}U；"
-                f"目标 {proposal['oldTarget']} → {proposal['newTarget']}U。",
+                f"模拟计划（未下单）：{proposal['side']} {proposal['amount']}U；恒定目标 {proposal['newTarget']}U。",
             )
             return CoinRunResult(account, coin, "dry_run", f"{proposal['side']} {proposal['amount']}U")
 
