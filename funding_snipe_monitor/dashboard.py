@@ -760,7 +760,8 @@ def _render_multi_mm_sim_body(db_path: Path, local_db: Path | None = None) -> No
             port_x.append(datetime.fromtimestamp(t_key / 1000, tz=UTC).astimezone(DISPLAY_ZONE).replace(tzinfo=None))
             port_ret.append((p_eq - total_init) / total_init * 100.0)
 
-        palette = ["#47CEB1", "#5DA5DA", "#F5A623", "#B276B2", "#60BD68", "#F17CB0", "#DECF3F"]
+        # 高对比度 6 色环配色（红 / 亮青 / 明黄 / 亮紫 / 翠绿 / 橘橙），与白色组合线清晰区分
+        palette = ["#00E5FF", "#FF4D4F", "#FACC15", "#A855F7", "#22C55E", "#FF7A00", "#3B82F6"]
         fig = go.Figure()
         fig.add_trace(
             go.Scatter(
