@@ -3141,32 +3141,40 @@ def _render_eth_pulse_live_body(mirror_db: Path, local_db: Path) -> None:
         )
     )
 
-    c1, c2, c3, c4, c5, c6 = st.columns(6)
-    c1.metric("实盘镜像状态", "🇸🇬 LIVE 只读", f"同步于 {fmt_ts(data['mtime_ms'], with_sec=False)}")
+    ap = data["active_pos"]
+    if ap:
+        _side_raw = str(ap.get("side") or ap.get("direction") or "").upper()
+        _is_long = _side_raw in ("LONG", "BUY", "做多")
+        _qty = float(ap.get("quantity") or 0.0)
+        _entry_px = float(ap.get("entry_price") or 0.0)
+        _notional = _entry_px * _qty
+        _unreal = float(data["est_unreal_pnl_usd"] or 0.0)
+        _ret_pct = (_unreal / _notional * 100.0) if _notional > 0 else 0.0
+        pos_val = f"{'🟢 做多' if _is_long else '🔴 做空'} {_qty:g} ETH"
+        pos_sub = f"浮盈 {_unreal:+.2f} U ({_ret_pct:+.2f}%) · 名义 {_notional:,.1f} U"
+    else:
+        pos_val = "空仓"
+        pos_sub = "等待 1m 脉冲信号"
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("当前持仓", pos_val, pos_sub, delta_color="normal" if ap else "off")
     c2.metric(
         "累计已实现净利",
         f"{data['realized_pnl_usd']:+.2f} U",
         f"最大回撤 {data['max_dd_usd']:.2f} U",
+        delta_color="off",
     )
     c3.metric(
         "实盘已平仓回合",
         f"{data['closed_count']} 笔",
         f"胜率 {data['win_rate']*100:.1f}% · PF {data['pf']:.2f}" if data["closed_count"] else "等待首笔平仓",
+        delta_color="off",
     )
     c4.metric(
-        "当前持仓",
-        "持仓中 (1)" if data["active_pos"] else "空仓",
-        f"参考浮盈 {data['est_unreal_pnl_usd']:+.2f} U" if data["active_pos"] else "等待 1m 脉冲信号",
-    )
-    c5.metric(
         "累计手续费",
         f"-{data['total_fee_usd']:.2f} U",
         f"共 {len(data['orders'])} 笔订单",
-    )
-    c6.metric(
-        "ETH 最新参考价",
-        f"{data['last_price']:.2f} U" if data["last_price"] else "—",
-        f"日线：{last_run.get('daily_direction') or '—'}" if last_run else "—",
+        delta_color="off",
     )
 
     t_pos, t_pnl, t_log = st.tabs(["📌 当前持仓与运行状态", "📈 收益曲线与开平仓记录", "📋 1h 扫描日志与策略规则"])
@@ -3235,17 +3243,10 @@ def _render_eth_pulse_live_body(mirror_db: Path, local_db: Path) -> None:
             st.caption("暂无实盘订单记录。")
 
     with t_pos:
-        ap = data["active_pos"]
         if ap:
-            side_raw = str(ap.get("side") or ap.get("direction") or "").upper()
-            is_long = side_raw in ("LONG", "BUY", "做多")
-            side_badge = "🟢 做多 (LONG)" if is_long else "🔴 做空 (SHORT)"
             qty = float(ap.get("quantity") or 0.0)
             entry_px = float(ap.get("entry_price") or 0.0)
             ref_px = float(data["last_price"] or 0.0)
-            notional = entry_px * qty
-            unreal = float(data["est_unreal_pnl_usd"] or 0.0)
-            ret_pct = (unreal / notional * 100.0) if notional > 0 else 0.0
             entry_fee = float(ap.get("entry_fee") or 0.0)
             invalidation = ap.get("invalidation")
             inv_px = float(invalidation) if invalidation is not None else None
@@ -3271,37 +3272,15 @@ def _render_eth_pulse_live_body(mirror_db: Path, local_db: Path) -> None:
             def _dist_txt(target_px: float | None) -> str:
                 if target_px is None or ref_px <= 0:
                     return "—"
-                return f"距现价 {(target_px - ref_px) / ref_px * 100:+.2f}%"
-
-            st.subheader(f"{'🟢' if is_long else '🔴'} 当前 ETHUSDT 实盘持仓")
-
-            with st.container(border=True):
-                m1, m2, m3, m4, m5 = st.columns(5)
-                m1.metric("方向与仓位", f"{'做多' if is_long else '做空'} {qty:g} ETH", f"名义 {notional:,.1f} U", delta_color="off")
-                m2.metric("开仓均价", f"{entry_px:.2f} U", f"开仓 {_fmt_iso_bj(opened_at_str)} · {hold_txt}", delta_color="off")
-                m3.metric(
-                    "参考浮盈",
-                    f"{unreal:+.2f} U",
-                    f"{ret_pct:+.2f}% · 现价 {ref_px:.2f} U" if ref_px > 0 else "—",
-                )
-                m4.metric(
-                    "结构失效位",
-                    f"{inv_px:.2f} U" if inv_px is not None else "—",
-                    _dist_txt(inv_px),
-                    delta_color="off",
-                )
-                m5.metric(
-                    "保本止损价" if be_armed else "灾难硬止损",
-                    f"{stop_px:.2f} U" if stop_px is not None else "未设置",
-                    _dist_txt(stop_px) if stop_px is not None else "未挂单",
-                    delta_color="off",
-                )
+                return f"{(target_px - ref_px) / ref_px * 100:+.2f}%"
 
             col_info, col_orders = st.columns([1.2, 2.0])
             with col_info:
                 st.markdown("**📌 持仓与信号明细**")
+                inv_str = f"{inv_px:.2f} U（距现价 {_dist_txt(inv_px)}）" if inv_px is not None else "—"
                 info_rows = [
-                    {"项目": "方向", "数值": side_badge},
+                    {"项目": "开仓均价", "数值": f"{entry_px:.2f} U" + (f"（现价 {ref_px:.2f} U）" if ref_px > 0 else "")},
+                    {"项目": "结构失效位", "数值": inv_str},
                     {"项目": "开仓信号", "数值": str(ap.get("reason") or "—")},
                     {"项目": "开仓时间 (北京)", "数值": f"{_fmt_iso_bj(opened_at_str)}（已持仓 {hold_txt}）"},
                     {"项目": "开仓手续费", "数值": f"{entry_fee:.4f} U"},
@@ -3321,7 +3300,7 @@ def _render_eth_pulse_live_body(mirror_db: Path, local_db: Path) -> None:
                     {
                         "类型": "保本止损单" if be_armed else "灾难硬止损 (STOP_MARKET)",
                         "触发/目标价": f"{stop_px:.2f} U" if stop_px is not None else "—",
-                        "距现价": _dist_txt(stop_px).replace("距现价 ", ""),
+                        "距现价": _dist_txt(stop_px),
                         "数量(ETH)": f"{qty:g}",
                         "状态": "✅ 已挂单" if stop_oid else "— 未挂单",
                         "币安订单号": str(stop_oid) if stop_oid else "—",
@@ -3329,7 +3308,7 @@ def _render_eth_pulse_live_body(mirror_db: Path, local_db: Path) -> None:
                     {
                         "类型": "分批止盈 (半仓)",
                         "触发/目标价": f"{tp_px:.2f} U" if tp_px is not None else "—",
-                        "距现价": _dist_txt(tp_px).replace("距现价 ", ""),
+                        "距现价": _dist_txt(tp_px),
                         "数量(ETH)": f"{tp_qty:g}" if tp_qty is not None else "—",
                         "状态": tp_status,
                         "币安订单号": str(tp_oid) if tp_oid else "—",
