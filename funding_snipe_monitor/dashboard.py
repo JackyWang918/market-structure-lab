@@ -3020,6 +3020,7 @@ def _render_spot_vhb_live_body(mirror_db: Path, local_db: Path) -> None:
         f"补仓门槛：`缺口 ≥ {default_trigger_gap:.0f} U`"
     )
 
+    net_capital_usd = data["total_capital_usd"] - data["total_cash_usd"]
     c1, c2, c3, c4 = st.columns(4)
     c1.metric(
         "当前持仓总市值",
@@ -3028,9 +3029,9 @@ def _render_spot_vhb_live_body(mirror_db: Path, local_db: Path) -> None:
         delta_color="off",
     )
     c2.metric(
-        "累计投入本金",
-        f"{data['total_capital_usd']:.2f} U",
-        f"累计手续费 {data['total_fee_usd']:.2f} U",
+        "当前净投入本金",
+        f"{net_capital_usd:.2f} U",
+        f"累计投入 {data['total_capital_usd']:.2f} U − 卖回 {data['total_cash_usd']:.2f} U",
         delta_color="off",
     )
     c3.metric(
@@ -3070,7 +3071,7 @@ def _render_spot_vhb_live_body(mirror_db: Path, local_db: Path) -> None:
                 "持仓市值(U)": round(p["market_value"], 2),
                 "距目标缺口(U)": round(gap, 2),
                 "补仓状态": status_txt,
-                "累计本金(U)": round(p["total_contributed"], 2),
+                "净投入本金(U)": round(p["total_contributed"] - p["cash"], 2),
                 "总盈亏(U)": round(p["total_pnl_usd"], 2),
                 "收益率": f"{p['return_pct']:+.2f}%",
             }
@@ -3106,7 +3107,7 @@ def _render_spot_vhb_live_body(mirror_db: Path, local_db: Path) -> None:
             - **恒定维持目标**：单币恒定价值 `{sample_target:,} U`（不再动态上调目标）
             - **低于补仓**：市值低于目标且 **缺口 ≥ `{default_trigger_gap:.0f} U`**（即市值 ≤ `{sample_trigger_mv:,} U`），并在日线出现「前阴后阳」反转确认时补齐至 `{sample_target:,} U`
             - **高于不卖出**：市值高于目标时只持有不卖出
-            - **单币总盈亏**：按全周期账本口径计算
+            - **单币总盈亏**：`当前持仓市值 − 净投入本金`（净投入已扣除前期卖出回笼的现金，一目了然）
             """
         )
 
