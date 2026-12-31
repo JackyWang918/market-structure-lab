@@ -424,3 +424,113 @@ def test_donchian_signed_handles_string_algo_code(monkeypatch) -> None:
     assert client.cancel_algo_order("4000002") is False
 
 
+def test_fetch_funding_fee_sum_and_history_backfill(tmp_path: Path, monkeypatch) -> None:
+    from donchian_short_live.config import RuntimeConfig
+    from donchian_short_live.engine import _reconcile_live_positions, sync_live_funding_history
+    from donchian_short_live.exchange import DonchianFuturesClient
+    from donchian_short_live.storage import get_state
+
+    # 1. 测试 DonchianFuturesClient.fetch_funding_fee_sum 累加
+    client = DonchianFuturesClient(api_key="k", api_secret="s")
+    monkeypatch.setattr(
+        client,
+        "_signed",
+        lambda path, **kw: [
+            {"symbol": "OUSDT", "income": "-0.12", "time": 1_700_000_000_000},
+            {"symbol": "OUSDT", "income": "-0.18", "time": 1_700_003_600_000},
+        ],
+    )
+    assert client.fetch_funding_fee_sum("OUSDT", 1_699_999_000_000, 1_700_004_000_000) == pytest.approx(-0.30)
+
+    # 2. 测试平仓对账与历史回填均使用真实资费
+    db = tmp_path / "backfill.sqlite3"
+    cfg = RuntimeConfig(mode="LIVE", db_path=db)
+
+    p1 = OpenPosition(
+        symbol="OUSDT",
+        entry_price=0.15,
+        stop_price=0.16,
+        initial_stop_price=0.16,
+        lowest_price=0.15,
+        atr14=0.004,
+        notional_usd=100.0,
+        qty=666.0,
+        leverage=10,
+        margin_usd=10.0,
+        opened_at="2026-12-28T09:01:00+00:00",
+        opened_bar_ms=1_798_448_400_000,
+        entry_vol_rank=29,
+        entry_vol_ratio=1.6,
+        entry_tbr=0.40,
+        funding_pnl_usd=-0.10,
+    )
+    upsert_open_position(p1, path=db)
+    close_position_and_record(
+        p1,
+        exit_price=0.16,
+        closed_at="2026-12-29T02:47:00+00:00",
+        hold_hours=17.8,
+        taker_fee_rate=0.0005,
+        reason="HARD_STOP",
+        path=db,
+    )
+
+    p2 = OpenPosition(
+        symbol="OUSDT",
+        entry_price=0.145,
+        stop_price=0.154,
+        initial_stop_price=0.154,
+        lowest_price=0.143,
+        atr14=0.004,
+        notional_usd=100.0,
+        qty=689.0,
+        leverage=10,
+        margin_usd=10.0,
+        opened_at="2026-12-29T16:01:00+00:00",
+        opened_bar_ms=1_798_556_400_000,
+        entry_vol_rank=29,
+        entry_vol_ratio=1.8,
+        entry_tbr=0.41,
+        funding_pnl_usd=-0.20,
+    )
+    upsert_open_position(p2, path=db)
+
+    class _FakeLiveClient:
+        def fetch_funding_fee_sum(self, symbol: str, start_time_ms: int, end_time_ms: int | None = None) -> float:
+            # 区分第一笔已平仓与第二笔持仓
+            return -1.30 if start_time_ms < 1_798_500_000_000 else -1.95
+
+        def get_account_summary(self) -> dict[str, float]:
+            return {"margin_balance": 359.10}
+
+        def get_all_short_positions(self) -> dict[str, dict]:
+            return {}
+
+        def fetch_recent_buy_close_price(self, symbol: str, start_time_ms: int) -> float:
+            return 0.144
+
+        def cancel_algo_order(self, order_id: str | None) -> bool:
+            return True
+
+    fake = _FakeLiveClient()
+    res = sync_live_funding_history(cfg, client=fake)  # type: ignore[arg-type]
+    assert len(res["closed_updates"]) == 1
+    assert res["closed_updates"][0]["new_funding"] == pytest.approx(-1.30)
+    assert len(res["open_updates"]) == 1
+    assert res["open_updates"][0]["new_funding"] == pytest.approx(-1.95)
+    assert get_state("live_equity_usd", path=db) == "359.10000000"
+
+    reloaded = load_open_positions(path=db)
+    assert reloaded["OUSDT"].funding_pnl_usd == pytest.approx(-1.95)
+
+    # 3. 模拟第二笔平仓：应同样拉取真实资费 -1.95 入账
+    now_utc = datetime(2026, 12, 31, 7, 15, tzinfo=UTC)
+    closed = _reconcile_live_positions(
+        cfg, fake, reloaded, {"OUSDT": (0.144, 0.0)}, now_utc, now_utc.isoformat(), send_notify=False  # type: ignore[arg-type]
+    )
+    assert len(closed) == 1
+    real = get_realized_summary(path=db)
+    assert real["count"] == 2.0
+    assert real["funding"] == pytest.approx(-3.25)
+
+

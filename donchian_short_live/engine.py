@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from datetime import UTC, datetime
 from decimal import Decimal
 from time import sleep
@@ -27,6 +28,7 @@ from .storage import (
     get_realized_summary,
     get_state,
     load_open_positions,
+    open_db,
     record_scan_log,
     set_state,
     upsert_open_position,
@@ -89,6 +91,26 @@ def _calc_hold_hours(opened_at_iso: str, now_utc: datetime) -> float:
         return 0.0
 
 
+def _iso_to_ms(iso_str: str, fallback_ms: int) -> int:
+    try:
+        return int(datetime.fromisoformat(iso_str).timestamp() * 1000)
+    except Exception:
+        return fallback_ms
+
+
+def _record_live_equity_state(client: DonchianFuturesClient, now_iso: str, db_path) -> float | None:
+    try:
+        acc = client.get_account_summary()
+        mb = float(acc.get("margin_balance", 0.0))
+        if mb > 0:
+            set_state("live_equity_usd", f"{mb:.8f}", path=db_path)
+            set_state("live_equity_at", now_iso, path=db_path)
+            return mb
+    except ExchangeApiError:
+        pass
+    return None
+
+
 def _make_live_client(cfg: RuntimeConfig) -> DonchianFuturesClient:
     if not cfg.binance_api_key or not cfg.binance_api_secret:
         raise RuntimeError("LIVE 模式缺少 DONCHIAN_BINANCE_API_KEY / HONEY_BINANCE_API_KEY 配置")
@@ -109,17 +131,21 @@ def _reconcile_live_positions(
     now_iso: str,
     *,
     settle_funding: bool = False,
+    sync_funding: bool = False,
     send_notify: bool = True,
 ) -> list[str]:
-    """实盘持仓对账：检测服务端止损成交、执行 72h 超时市价平仓、推进移动止损条件单。"""
+    """实盘持仓对账：检测服务端止损成交、执行 72h 超时市价平仓、推进移动止损条件单与真实资费同步。"""
     if not open_positions:
         return []
 
     ex_positions = client.get_all_short_positions()
     closed_strs: list[str] = []
+    now_ms = int(now_utc.timestamp() * 1000)
+    want_funding_sync = sync_funding or settle_funding
 
     for sym, pos in list(open_positions.items()):
         hold_h = _calc_hold_hours(pos.opened_at, now_utc)
+        opened_ms = _iso_to_ms(pos.opened_at, pos.opened_bar_ms)
         mp, fr = prem_map.get(sym, (pos.last_mark_price or pos.entry_price, 0.0))
         ex_pos = ex_positions.get(sym)
 
@@ -128,6 +154,10 @@ def _reconcile_live_positions(
             exit_px = client.fetch_recent_buy_close_price(sym, pos.opened_bar_ms)
             if exit_px is None or exit_px <= 0:
                 exit_px = pos.stop_price if pos.stop_price > 0 else mp
+            if hasattr(client, "fetch_funding_fee_sum"):
+                real_fr = client.fetch_funding_fee_sum(sym, opened_ms, now_ms)
+                if real_fr is not None:
+                    pos.funding_pnl_usd = real_fr
             if pos.sl_order_id:
                 try:
                     client.cancel_algo_order(pos.sl_order_id)
@@ -164,11 +194,19 @@ def _reconcile_live_positions(
             open_positions.pop(sym, None)
             continue
 
-        # 2. 仍在仓 -> 更新标的价格与资费
+        # 2. 仍在仓 -> 更新标的价格与真实资费流水（兼容 1h/4h/8h 任意结算周期）
         if ex_pos["mark_price"] > 0:
             mp = ex_pos["mark_price"]
-        if settle_funding:
-            pos.funding_pnl_usd += (mp * float(ex_pos["qty"])) * fr
+        if want_funding_sync:
+            real_fr = (
+                client.fetch_funding_fee_sum(sym, opened_ms, now_ms)
+                if hasattr(client, "fetch_funding_fee_sum")
+                else None
+            )
+            if real_fr is not None:
+                pos.funding_pnl_usd = real_fr
+            elif settle_funding:
+                pos.funding_pnl_usd += (mp * float(ex_pos["qty"])) * fr
 
         # 3. 检查 72h 超时强平
         if hold_h >= cfg.max_hold_hours:
@@ -184,6 +222,10 @@ def _reconcile_live_positions(
                     client_order_id=_cid("to", sym),
                 )
                 exit_px = close_res["avg_price"]
+                if hasattr(client, "fetch_funding_fee_sum"):
+                    real_fr = client.fetch_funding_fee_sum(sym, opened_ms, now_ms + 60_000)
+                    if real_fr is not None:
+                        pos.funding_pnl_usd = real_fr
                 net = close_position_and_record(
                     pos,
                     exit_price=exit_px,
@@ -271,6 +313,7 @@ def run_hourly_cycle(cfg: RuntimeConfig, *, force: bool = False, send_notify: bo
                 now_utc,
                 now_iso,
                 settle_funding=False,
+                sync_funding=True,
                 send_notify=send_notify,
             )
         )
@@ -521,12 +564,9 @@ def run_hourly_cycle(cfg: RuntimeConfig, *, force: bool = False, send_notify: bo
     realized = get_realized_summary(cfg.db_path)["net"]
     equity_usd = cfg.initial_capital_usd + realized + tot_unreal - est_open_fee
     if live_client is not None:
-        try:
-            acc_after = live_client.get_account_summary()
-            if acc_after["margin_balance"] > 0:
-                equity_usd = acc_after["margin_balance"]
-        except ExchangeApiError:
-            pass
+        live_eq = _record_live_equity_state(live_client, now_iso, cfg.db_path)
+        if live_eq is not None:
+            equity_usd = live_eq
     signal_detail = ", ".join(f"{s.symbol}(v{s.vol_ratio:.1f}x,tbr{s.tbr*100:.0f}%)" for s in signals)
 
     record_scan_log(
@@ -607,6 +647,10 @@ def poll_once(cfg: RuntimeConfig, *, send_notify: bool = True) -> None:
 
     if cfg.mode == "LIVE":
         live_client = _make_live_client(cfg)
+        hk = current_hour_key(now_utc)
+        last_sync_hk = get_state("last_funding_sync_hour", path=cfg.db_path)
+        # 币安 1h/4h/8h 资金费率在整点结算，过整点 1 分钟后同步一次真实 /fapi/v1/income 流水
+        need_hourly_sync = (now_utc.minute >= 1 and hk != last_sync_hk) or settle_funding
         _reconcile_live_positions(
             cfg,
             live_client,
@@ -615,8 +659,12 @@ def poll_once(cfg: RuntimeConfig, *, send_notify: bool = True) -> None:
             now_utc,
             now_iso,
             settle_funding=settle_funding,
+            sync_funding=need_hourly_sync,
             send_notify=send_notify,
         )
+        if need_hourly_sync:
+            set_state("last_funding_sync_hour", hk, path=cfg.db_path)
+        _record_live_equity_state(live_client, now_iso, cfg.db_path)
         return
 
     for pos in positions.values():
@@ -705,3 +753,79 @@ def run_daemon(cfg: RuntimeConfig) -> None:
         except Exception as exc:
             print(f"[{_fmt_bj(datetime.now(UTC))}] [轮询异常] {exc}", flush=True)
         sleep(POLL_INTERVAL_SECONDS)
+
+
+def sync_live_funding_history(
+    cfg: RuntimeConfig,
+    *,
+    client: DonchianFuturesClient | None = None,
+) -> dict:
+    """从币安 /fapi/v1/income 回填所有已平仓记录与当前持仓的真实资金费率，并重算净盈亏。"""
+    live_client = client or _make_live_client(cfg)
+    now_utc = datetime.now(UTC)
+    now_iso = now_utc.isoformat()
+    now_ms = int(now_utc.timestamp() * 1000)
+
+    closed_updates: list[dict] = []
+    open_updates: list[dict] = []
+
+    with closing(open_db(cfg.db_path)) as db:
+        rows = db.execute("SELECT * FROM closed_trades ORDER BY id ASC").fetchall()
+        for r in rows:
+            sym = str(r["symbol"])
+            opened_ms = _iso_to_ms(str(r["opened_at"]), 0)
+            closed_ms = _iso_to_ms(str(r["closed_at"]), now_ms)
+            if opened_ms <= 0:
+                continue
+            real_fr = live_client.fetch_funding_fee_sum(sym, opened_ms, closed_ms + 60_000)
+            if real_fr is None:
+                continue
+            old_fr = float(r["funding_pnl_usd"])
+            gross = float(r["gross_pnl_usd"])
+            fee = float(r["fee_usd"])
+            notl = float(r["notional_usd"])
+            new_net = gross + real_fr - fee
+            new_pct = new_net / notl if notl > 0 else 0.0
+            db.execute(
+                """
+                UPDATE closed_trades
+                SET funding_pnl_usd = ?, net_pnl_usd = ?, net_pnl_pct = ?
+                WHERE id = ?
+                """,
+                (real_fr, new_net, new_pct, int(r["id"])),
+            )
+            closed_updates.append(
+                {
+                    "id": int(r["id"]),
+                    "symbol": sym,
+                    "old_funding": old_fr,
+                    "new_funding": real_fr,
+                    "old_net": float(r["net_pnl_usd"]),
+                    "new_net": new_net,
+                }
+            )
+        db.commit()
+
+    positions = load_open_positions(cfg.db_path)
+    for sym, pos in positions.items():
+        opened_ms = _iso_to_ms(pos.opened_at, pos.opened_bar_ms)
+        real_fr = live_client.fetch_funding_fee_sum(sym, opened_ms, now_ms)
+        if real_fr is None:
+            continue
+        old_fr = pos.funding_pnl_usd
+        pos.funding_pnl_usd = real_fr
+        upsert_open_position(pos, path=cfg.db_path)
+        open_updates.append(
+            {
+                "symbol": sym,
+                "old_funding": old_fr,
+                "new_funding": real_fr,
+            }
+        )
+
+    live_eq = _record_live_equity_state(live_client, now_iso, cfg.db_path)
+    return {
+        "closed_updates": closed_updates,
+        "open_updates": open_updates,
+        "live_equity_usd": live_eq,
+    }

@@ -595,3 +595,43 @@ class DonchianFuturesClient:
             return None
         tot_quote = sum(float(t.get("price", 0.0)) * float(t.get("qty", 0.0)) for t in buy_trades)
         return tot_quote / tot_qty
+
+    def fetch_funding_fee_sum(
+        self,
+        symbol: str,
+        start_time_ms: int,
+        end_time_ms: int | None = None,
+    ) -> float | None:
+        """从币安 /fapi/v1/income 汇总指定时间窗内该币种的真实资金费率流水（负数=支出，正数=收入）。"""
+        cursor = int(start_time_ms)
+        total = 0.0
+        for _ in range(10):
+            params: dict[str, str | int] = {
+                "symbol": symbol,
+                "incomeType": "FUNDING_FEE",
+                "startTime": str(cursor),
+                "limit": "1000",
+            }
+            if end_time_ms is not None:
+                params["endTime"] = str(int(end_time_ms))
+            try:
+                rows = self._signed("/fapi/v1/income", **params)
+            except ExchangeApiError:
+                return None
+            if not isinstance(rows, list) or not rows:
+                break
+            max_ts = cursor
+            for r in rows:
+                try:
+                    total += float(r.get("income", 0.0))
+                    ts = int(r.get("time", 0))
+                    if ts > max_ts:
+                        max_ts = ts
+                except (TypeError, ValueError):
+                    continue
+            if len(rows) < 1000 or max_ts <= cursor:
+                break
+            cursor = max_ts + 1
+            if end_time_ms is not None and cursor > end_time_ms:
+                break
+        return total

@@ -1162,6 +1162,7 @@ def _render_donchian_short_body(mirror_db: Path, local_db: Path) -> None:
     d_cfg = load_donchian_config()
     real = donchian_realized_summary(db_path)
     runtime_meta: dict = {}
+    live_equity_usd = 0.0
     with closing(open_donchian_db(db_path)) as conn:
         open_rows = [dict(r) for r in conn.execute("SELECT * FROM open_positions ORDER BY opened_at, symbol").fetchall()]
         closed_rows = [dict(r) for r in conn.execute("SELECT * FROM closed_trades ORDER BY id DESC LIMIT 100").fetchall()]
@@ -1172,6 +1173,12 @@ def _render_donchian_short_body(mirror_db: Path, local_db: Path) -> None:
                 runtime_meta = json.loads(meta_row["value"])
             except Exception:
                 runtime_meta = {}
+        eq_row = conn.execute("SELECT value FROM state WHERE key = 'live_equity_usd'").fetchone()
+        if eq_row and eq_row["value"]:
+            try:
+                live_equity_usd = float(eq_row["value"])
+            except (TypeError, ValueError):
+                live_equity_usd = 0.0
 
     run_mode = str(runtime_meta.get("mode", "LIVE")).upper()
     is_live = run_mode == "LIVE"
@@ -1193,7 +1200,10 @@ def _render_donchian_short_body(mirror_db: Path, local_db: Path) -> None:
     tot_margin = sum(float(p["margin_usd"]) for p in open_rows)
     est_open_fee = tot_notional * d_cfg.taker_fee_rate
     last_scan = scan_rows[0] if scan_rows else None
-    if is_live and last_scan and float(last_scan["equity_usd"]) > 0:
+    if is_live and live_equity_usd > 0:
+        equity = live_equity_usd
+        net_total = equity - init_cap
+    elif is_live and last_scan and float(last_scan["equity_usd"]) > 0:
         equity = float(last_scan["equity_usd"])
         net_total = equity - init_cap
     else:
@@ -2184,6 +2194,7 @@ def load_donchian_live_summary(db_path: Path) -> dict | None:
             else None
         )
         runtime_meta: dict = {}
+        live_equity_usd = 0.0
         if "state" in tables:
             meta_row = conn.execute("SELECT value FROM state WHERE key = 'runtime_meta'").fetchone()
             if meta_row and meta_row["value"]:
@@ -2191,13 +2202,24 @@ def load_donchian_live_summary(db_path: Path) -> dict | None:
                     runtime_meta = json.loads(meta_row["value"])
                 except Exception:
                     runtime_meta = {}
+            eq_row = conn.execute("SELECT value FROM state WHERE key = 'live_equity_usd'").fetchone()
+            if eq_row and eq_row["value"]:
+                try:
+                    live_equity_usd = float(eq_row["value"])
+                except (TypeError, ValueError):
+                    live_equity_usd = 0.0
 
     pnls = [float(t["net_pnl_usd"]) for t in reversed(closed_rows)]
     wr, pf, wins = _calc_pf_wr(pnls)
     tot_unreal = sum(float(p["unrealized_pnl_usd"]) for p in open_rows)
     tot_fee = sum(float(t["fee_usd"]) for t in closed_rows)
     init_cap = float(runtime_meta.get("initial_capital_usd", 375.23))
-    sub_equity = float(scan_row["equity_usd"]) if (scan_row and float(scan_row.get("equity_usd") or 0.0) > 0) else (init_cap + sum(pnls) + tot_unreal)
+    if live_equity_usd > 0:
+        sub_equity = live_equity_usd
+    elif scan_row and float(scan_row.get("equity_usd") or 0.0) > 0:
+        sub_equity = float(scan_row["equity_usd"])
+    else:
+        sub_equity = init_cap + sum(pnls) + tot_unreal
 
     return {
         "db_path": db_path,

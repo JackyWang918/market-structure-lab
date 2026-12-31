@@ -7,7 +7,7 @@ from contextlib import closing
 from datetime import datetime
 
 from .config import DISPLAY_ZONE, load_config
-from .engine import _make_live_client, poll_once, run_daemon, run_hourly_cycle
+from .engine import _make_live_client, poll_once, run_daemon, run_hourly_cycle, sync_live_funding_history
 from .storage import get_realized_summary, load_open_positions, open_db
 
 
@@ -112,6 +112,23 @@ def cmd_check() -> None:
     )
 
 
+def cmd_sync_funding() -> None:
+    cfg = load_config()
+    res = sync_live_funding_history(cfg)
+    print(f"已校准已平仓 {len(res['closed_updates'])} 笔、当前持仓 {len(res['open_updates'])} 笔：")
+    for item in res["closed_updates"]:
+        print(
+            f"  [CLOSED #{item['id']}] {item['symbol']:10s} | 资费 {item['old_funding']:+.3f} -> {item['new_funding']:+.3f} U "
+            f"| 净盈亏 {item['old_net']:+.2f} -> {item['new_net']:+.2f} U"
+        )
+    for item in res["open_updates"]:
+        print(
+            f"  [OPEN]      {item['symbol']:10s} | 资费 {item['old_funding']:+.3f} -> {item['new_funding']:+.3f} U"
+        )
+    if res["live_equity_usd"] is not None:
+        print(f"最新实盘净值: {res['live_equity_usd']:.2f} U")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="1h 山寨破位纯空（Donchian Short + DVOL双排雷）服务")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -122,6 +139,7 @@ def main() -> None:
     p_st = sub.add_parser("status", help="查看当前空单持仓、历史流水、门控状态与净值")
     p_st.add_argument("--no-refresh", action="store_true", help="不拉实时价格，直接读本地库")
     sub.add_parser("check", help="校验实盘子账户 API 连通性、余额与持仓模式（只读不下单）")
+    sub.add_parser("sync-funding", help="从币安 /fapi/v1/income 回填所有平仓与持仓的真实资金费率")
 
     args = parser.parse_args()
     cfg = load_config()
@@ -133,6 +151,8 @@ def main() -> None:
         cmd_status(refresh=not args.no_refresh)
     elif args.cmd == "check":
         cmd_check()
+    elif args.cmd == "sync-funding":
+        cmd_sync_funding()
 
 
 if __name__ == "__main__":
