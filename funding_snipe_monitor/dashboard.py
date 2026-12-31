@@ -2384,6 +2384,13 @@ def load_spot_vhb_live_summary(
         total_pnl = equity + withdrawals - capital
         ret_pct = (total_pnl / capital * 100.0) if capital > 0 else 0.0
         avg_cost = (cost_basis / qty) if qty > 0 else 0.0
+        net_capital = max(0.0, capital - withdrawals - cash)
+        breakeven_price = (net_capital / qty) if qty > 0 else 0.0
+        to_breakeven_pct = (
+            ((breakeven_price - ref_px) / ref_px * 100.0)
+            if (breakeven_price > 0 and ref_px > 0)
+            else 0.0
+        )
         last_sig_ms = st_data.get("lastSignal")
         positions.append(
             {
@@ -2393,6 +2400,9 @@ def load_spot_vhb_live_summary(
                 "target": target,
                 "quantity": qty,
                 "avg_cost": avg_cost,
+                "net_capital": net_capital,
+                "breakeven_price": breakeven_price,
+                "to_breakeven_pct": to_breakeven_pct,
                 "ref_price": ref_px,
                 "market_value": mv,
                 "cost_basis": cost_basis,
@@ -3088,17 +3098,22 @@ def _render_spot_vhb_live_body(mirror_db: Path, local_db: Path) -> None:
             status_txt = f"⚪ 未达门槛 (<{trigger_gap:.0f}U)"
         else:
             status_txt = "🟢 高于目标 (不卖)"
+        be_px = p["breakeven_price"]
+        to_be_pct = p["to_breakeven_pct"]
+        be_gap_txt = "—" if be_px <= 0 else ("✅ 已回本" if to_be_pct <= 0 else f"+{to_be_pct:.1f}%")
         pos_table.append(
             {
                 "币种": p["coin"],
                 "恒定目标(U)": round(eff_target, 2),
                 "持仓数量": f"{p['quantity']:.6f}",
                 "成本均价(U)": round(p["avg_cost"], 2),
+                "真实回本价(U)": round(be_px, 2),
                 "参考现价(U)": round(p["ref_price"], 2),
+                "距回本": be_gap_txt,
                 "持仓市值(U)": round(p["market_value"], 2),
                 "距目标缺口(U)": round(gap, 2),
                 "补仓状态": status_txt,
-                "净投入本金(U)": round(p["total_contributed"] - p["cash"], 2),
+                "净投入本金(U)": round(p["net_capital"], 2),
                 "总盈亏(U)": round(p["total_pnl_usd"], 2),
                 "收益率": f"{p['return_pct']:+.2f}%",
             }
@@ -3135,6 +3150,7 @@ def _render_spot_vhb_live_body(mirror_db: Path, local_db: Path) -> None:
             - **低于补仓**：市值低于目标且 **缺口 ≥ `{default_trigger_gap:.0f} U`**（即市值 ≤ `{sample_trigger_mv:,} U`），并在日线出现「前阴后阳」反转确认时补齐至 `{sample_target:,} U`
             - **高于不卖出**：市值高于目标时只持有不卖出
             - **单币总盈亏**：`当前持仓市值 − 净投入本金`（净投入已扣除前期卖出回笼的现金，一目了然）
+            - **真实回本价**：`净投入本金 ÷ 持仓数量`（已包含历史已实现损益及 BNB 并账亏损，涨至该价即彻底回本）
             """
         )
 
