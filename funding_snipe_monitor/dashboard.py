@@ -721,9 +721,9 @@ def _render_multi_mm_sim_body(db_path: Path, local_db: Path | None = None) -> No
         st.metric("组合总净值", f"{total_eq:.2f} U", f"{total_pnl:+.2f} U ｜ {total_ret_pct:+.2f}%")
     with c2:
         st.metric(
-            "当前实际占用资金",
-            f"{total_notional:.2f} U",
-            f"2x保证金 {margin_2x:.1f}U ({margin_util_pct:.1f}%) · {total_abs_inv}份",
+            "当前实际占用本金",
+            f"{margin_2x:.2f} U",
+            f"占净值 {margin_util_pct:.1f}% · 名义 {total_notional:.1f}U · {total_abs_inv}份",
             delta_color="off",
         )
     with c3:
@@ -818,7 +818,7 @@ def _render_multi_mm_sim_body(db_path: Path, local_db: Path | None = None) -> No
                     "手续费(U)": round(-float(last["total_fees"]), 2),
                     "最大回撤": f"{float(last['max_dd_pct']):.2f}%",
                     "当前仓位": f"{int(last['inv_units']):+d} 份",
-                    "占用名义(U)": round(abs(float(last["notional"])), 1),
+                    "占用本金(U)": round(abs(float(last["notional"])) / 2.0, 1),
                     "成交": int(last["trades_count"]),
                     "硬止损": int(ag.get("stops") or 0),
                 }
