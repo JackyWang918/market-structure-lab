@@ -111,10 +111,27 @@ def test_storage_roundtrip(tmp_path: Path) -> None:
     assert summary["wins"] == 1.0
 
 
-def test_wecom_empty_webhook_returns_false() -> None:
+def test_wecom_empty_webhook_returns_false(monkeypatch) -> None:
     from cs_mom_live.notify import send_wecom
 
-    assert send_wecom("", "测试标题", ["行1"]) is False
+    called = []
+
+    class _Resp:
+        status_code = 200
+
+    def _fake_post(*args, **kwargs):
+        called.append((args, kwargs))
+        return _Resp()
+
+    monkeypatch.setattr("cs_mom_live.notify.requests.post", _fake_post)
+
+    assert send_wecom("", "测试标题", ["行1"], mode="LIVE") is False
+    # 模拟盘（DRY_RUN）静默跳过企业微信发送
+    assert send_wecom("https://example.invalid/hook", "测试标题", ["行1"], mode="DRY_RUN") is False
+    assert called == []
+    # 实盘（LIVE）正常发送
+    assert send_wecom("https://example.invalid/hook", "测试标题", ["行1"], mode="LIVE") is True
+    assert len(called) == 1
 
 
 def test_effective_leverage_clamps_to_exchange_cap() -> None:

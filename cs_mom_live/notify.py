@@ -6,10 +6,9 @@ import requests
 
 
 def send_wecom(webhook_url: str, title: str, lines: list[str], mode: str = "DRY_RUN") -> bool:
-    if not webhook_url:
+    if not webhook_url or mode.upper() != "LIVE":
         return False
-    mode_tag = "实盘" if mode.upper() == "LIVE" else "模拟"
-    content = f"**[截面动量轮动·{mode_tag}] {title}**\n" + "\n".join(f"> {line}" for line in lines)
+    content = f"**[截面动量轮动·实盘] {title}**\n" + "\n".join(f"> {line}" for line in lines)
     try:
         resp = requests.post(
             webhook_url,
